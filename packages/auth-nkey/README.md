@@ -3,20 +3,20 @@
 The optional package that implements the core's `Nats.Auth.Signer` seam with
 OpenSSL's Ed25519 and supplies the NKey, seeded-JWT and bearer-JWT credentials.
 
-- **Lake package:** `nats-auth-nkey`
+- **Lake package:** `leanin-nats-auth-nkey`
 - **Lean namespace:** `NatsAuthNKey`
 - **Directory:** `packages/auth-nkey`
-- **Depends on:** the core `nats` by path; OpenSSL only at the native link
+- **Depends on:** the core `leanin-nats` by path; OpenSSL only at the native link
   boundary.
 
-It is not the `nats-auth` package: `packages/auth` keeps token and
+It is not the `leanin-nats-auth` package: `packages/auth` keeps token and
 user/password credentials and has no cryptography. This package is the one that
 signs.
 
 ## Constructors
 
-Each constructor returns the core's `Nats.Connection.Credential`, which a
-transport's `Config` carries beside `NatsAuthNKey.signer`.
+Each constructor returns the core's `Nats.Connection.Credential`, which the
+transport's `Connection.Config` carries beside `NatsAuthNKey.signer`.
 
 | constructor | input | credential | `CONNECT` authentication fields |
 | --- | --- | --- | --- |
@@ -118,8 +118,8 @@ deterministic test vectors. `examples/auth-nkey/scripts/test.sh` observed:
 1. an NKey credential derived from the configured seed subscribing, flushing
    and receiving the exact payload;
 2. an NKey credential from a different seed refused with the broker's fatal
-   `Authorization Violation` - as a startup refusal of `Client.start` on the
-   LeanIn carrier, or a terminal cause after the marker publish - and no
+   `Authorization Violation` - as a startup refusal of `Connection.startOn` on
+   the LeanIn carrier, or a terminal cause after the marker publish - and no
    delivery;
 3. a seeded JWT from `.creds` subscribing, flushing and receiving the exact
    payload;

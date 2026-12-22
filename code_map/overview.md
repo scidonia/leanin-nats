@@ -15,7 +15,7 @@ three `IO` loops, and the three JetStream clients' caller-supplied callbacks.
 Neither the protocol, the client model, the JetStream value and model modules,
 the policy `Model` and `Invariants`, nor the micro encoders name `IO`, read a
 clock, spawn a thread, open a socket or touch a file (`Nats/Wire.lean:1-22`, `Nats/Auth.lean:1-35`,
-`Nats/Connection.lean:1-48`, `Nats/Headers.lean:1-29`,
+`Nats/Connection.lean:1-48`, `Nats/Headers.lean:1-29`, `Nats/Headers/Builder.lean:1-8`,
 `Nats/Client/Session.lean:1-78`, `Nats/Service/Session.lean:1-43`,
 `Nats/JetStream/Consumer.lean:1-19`, `Nats/JetStream/Delivery.lean:1-60`,
 `Nats/JetStream/Submit.lean:1-45`). In the core,
@@ -49,6 +49,7 @@ are outside this map's scope.
 | [Nats/Auth.lean](../Nats/Auth.lean) | credentials and `CONNECT` auth fields | `Nats.Auth.parseCreds` (`Nats/Auth.lean:334`), `Nats.Auth.jwtAuth` (`Nats/Auth.lean:444`) |
 | [Nats/Connection.lean](../Nats/Connection.lean) | the protocol machine | `Nats.Connection.start` (`:335`), `tlsDemandUnmet` (`:361`), `handshake` (`:375`), `deliver` (`:424`), `feed` (`:578`), `publish` (`:628`) |
 | [Nats/Headers.lean](../Nats/Headers.lean) | the `HMSG` header block as ranges of the header view, and its canonical encoder | `Nats.Headers.parseHeaders` (`:371`), `HeaderBlock.encode` (`:520`), `HeaderBlock.encodedSize` (`:397`), `isNoResponders` (`:259`) |
+| [Nats/Headers/Builder.lean](../Nats/Headers/Builder.lean) | the pure checked from-pairs header builder and exact-byte-key default merge helpers | `HeaderBlock.fromPairs` (`:55`), `HeaderBlock.mergeFields` (`:68`), `Nats.Headers.mergeHeaders` (`:80`) |
 | [Nats/Msg.lean](../Nats/Msg.lean) | a delivered message, every byte field a view of its own frame | `Nats.Msg` (`:37`) |
 | [Nats/Subject.lean](../Nats/Subject.lean) | subjects, queue groups and inboxes | `isPublishSubject` (`:121`), `isSubscribeSubject` (`:140`), `inbox` (`:152`) |
 | [Nats/Subscription.lean](../Nats/Subscription.lean) | bounded queue state and options | `Nats.Options` (`:46`), `Nats.Subscription` (`:83`) |
@@ -85,22 +86,24 @@ are outside this map's scope.
 
 The import graph runs one way from bytes to the session. `Nats.Info` imports
 `Nats.Wire`, `Nats.Auth` imports `Nats.Info`, `Nats.Connection` imports
-`Nats.Auth`; `Nats.Headers` imports `Nats.Wire`, `Nats.Msg` imports
+`Nats.Auth`; `Nats.Headers` imports `Nats.Wire`, `Nats.Headers.Builder` imports
+`Nats.Headers`, `Nats.Msg` imports
 `Nats.Headers`, `Nats.Subscription` imports `Nats.Msg`; and the client modules
 stack in order through `Nats/Client/Session.lean:79-84`, with `Nats/Client` as
 the facade. The service model's modules take only the wire, subject and header types:
 `Nats/Service/Handler` imports `Nats/Wire`, `Nats/Subject` and `Nats/Headers`,
 and `Nats/Service/Session` imports the handler and `Nats/Headers`, so the
 responder side holds no connection and no client session.
-`Nats.lean:10-33` imports the core modules together with the four invariant roots. The
+`Nats.lean:10-35` imports the core modules together with the four invariant roots,
+including `Nats.Headers.Builder` at `:16` so the root library exports it. The
 JetStream configuration and administration modules are one-way leaves: they import
 `Nats.Subject`, `Nats.Wire` and each other where their subjects and bytes need them;
-the root imports the two administration leaves (`Nats.lean:26-27`), so the stream and
+the root imports the two administration leaves (`Nats.lean:28-29`), so the stream and
 consumer configuration records, the shared API error, `Nats.JetStream.Types` and the
 acknowledgement module are all in the root's closure. The root's other JetStream
 imports are the group's axiom gate and the five top-level model and exchange modules
 — `Nats/JetStream/Delivery`, `Nats/JetStream/Submit`, `Nats/JetStream/Get`,
-`Nats/JetStream/Kv` and `Nats/JetStream/Object` (`Nats.lean:28-33`). `Get` and the
+`Nats/JetStream/Kv` and `Nats/JetStream/Object` (`Nats.lean:30-35`). `Get` and the
 two administration leaves bring `Lean.Data.Json` and the shared
 `Nats.JetStream.Api.Error` object into the closure, and the gate's own imports bring
 the consumer model, its result modules, the fetch receive machine and the delivery
@@ -129,7 +132,7 @@ same theorem for its own frame walk; and `Nats/Client/Session.lean:84` imports
 the machine bundle for the phase facts its accounting lemmas use. That is what
 lets a production definition's termination be discharged by a proved bound
 rather than an assumption. The library root's imports of `Nats.lean:14`,
-`Nats.lean:24`, `Nats.lean:25` and `Nats.lean:28` are the other direction: the gate
+`Nats.lean:25`, `Nats.lean:27` and `Nats.lean:30` are the other direction: the gate
 runs because the root imports all four gate modules. The connection gate imports the
 two result bundles, the INFO witness bundle and the six ownership bundles
 (`Nats/Connection/Invariants.lean:29-38`), the client gate the
@@ -272,8 +275,8 @@ nix develop -c bash scripts/check.sh
 ```
 
 `lake build` is enough to run the axiom gate: `Nats.lean:14` imports
-`Nats.Connection.Invariants`, `Nats.lean:24` imports `Nats.Client.Invariants`,
-`Nats.lean:25` imports `Nats.Service.Invariants` and `Nats.lean:28` imports
+`Nats.Connection.Invariants`, `Nats.lean:25` imports `Nats.Client.Invariants`,
+`Nats.lean:27` imports `Nats.Service.Invariants` and `Nats.lean:30` imports
 `Nats.JetStream.Invariants`,
 and the gate is an elaborator command that runs whenever a module listing its
 names is elaborated (`Nats/Connection/Invariants.lean:16-27`,
@@ -286,7 +289,7 @@ check whose assertion fails is reported only by `nats-test`, the run
 elaborate fails `lake build`.
 
 `scripts/check.sh` is the workspace gate: it runs the core suite, the
-`transport-leanin` package's five contract drivers and their default selectors,
+`leanin-nats-transport` package's five contract drivers and their default selectors,
 `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure checks, flow
 contract and live script, the echo and JetStream echo builds, the JetStream
 echo's three live scenarios (the round trip, terminal malformed work, and a
@@ -299,10 +302,11 @@ failed-handler redelivery, JS4 pull failure exit), and the queue, push-window,
 service-micro and dead-letter examples' builds and their thirteen live steps
 (JQ1; PW1 and PW1-CAP; SM1–SM7; and JDP1–JDP3, selectors `duplicate`,
 `dead-letter` and `eviction`) as separate steps (`scripts/check.sh:145-259`).
-The `transport-leanin` contract drivers are listed explicitly: a partial selector
+The `leanin-nats-transport` contract drivers are listed explicitly: a partial selector
 list (full list: `scripts/check.sh:74-124,269-289`) — the plain tcp and ws
-channel and client selectors, the fetch run, the service `service`, `machine`,
-`drain` and `failure` selectors, the dispatch `ar`, `ha`, `hc`, `hb`, `hw`, `hf`,
+channel and client selectors, the client `connection-handle` and `client-handle`
+selectors, the fetch run, the service `service`, `machine`, `drain`, `failure`
+and `service-handle` selectors, the dispatch `ar`, `ha`, `hc`, `hb`, `hw`, `hf`,
 `hq`, `hd` and `ec` selectors, and the broker-backed JetStream driver's selectors
 (`c1`–`c6`, `c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`,
 `push`, `broker`) run by default, while the channel TLS/`wss://` selectors and

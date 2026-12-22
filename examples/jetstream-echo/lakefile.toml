@@ -8,11 +8,11 @@ defaultTargets = ["jetstream-echo-server", "jetstream-echo-client"]
 # and the administration/acknowledgement values, the LeanIn transport for the
 # socket and the pull-consumer fetch.  They import only published modules.
 [[require]]
-name = "nats"
+name = "leanin-nats"
 path = "../.."
 
 [[require]]
-name = "transport-leanin"
+name = "leanin-nats-transport"
 path = "../../packages/transport-leanin"
 
 [[lean_lib]]

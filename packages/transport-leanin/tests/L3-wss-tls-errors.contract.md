@@ -1,14 +1,14 @@
 # Typed establishment failures on the verified WebSocket route
 
-Four contracts drive `Nats.Transport.LeanIn.Client.start` over `Endpoint.wss`
+Four contracts drive `Nats.Transport.LeanIn.Connection.startOn e config` over `Endpoint.wss`
 and require each establishment fault to keep its typed layer: an untrusted
 certificate chain, a certificate that does not name the configured address, an
 invalid TLS handshake, and a WebSocket Upgrade refusal after a valid TLS
 handshake. Each fault is read at the public boundary, and each is paired with a
 same-run accepted control on the same listener or on a fresh listener.
 
-Every action is a public `Client.start`, `Client.publish`, `Client.flush` and
-`Client.close`. The local fixtures are a loopback `nats-server` 2.15.3 TLS
+Every action is a public `Connection.startOn e config`, `Client.publish`, `Connection.flush` and
+`Connection.close`. The local fixtures are a loopback `nats-server` 2.15.3 TLS
 WebSocket listener with a certificate signed by a run-generated authority and
 carrying only `IP:127.0.0.1`, an unrelated run-generated authority, a
 controlled loopback TCP peer that answers the client's TLS record header with a
@@ -33,7 +33,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 
 ## WSS2 — an untrusted chain is a TLS establishment failure
 
-- **Actor:** an application caller using public `Client.start` with `.wss`
+- **Actor:** an application caller using public `Connection.startOn e config` with `.wss`
   `{ caFile := some <unrelated CA> }`, and a second caller using the authority
   that signed the listener's certificate.
 - **Boundary:** two public starts against the same loopback TLS WebSocket
@@ -44,7 +44,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   authority.
 - **When:** the failing caller starts, and then the matching-trust caller starts,
   publishes and flushes with a 2000 ms timeout, and closes.
-- **Then:** the failing result is `ClientError.tls (.connect message)` with a
+- **Then:** the failing result is `ConnectionError.tls (.connect message)` with a
   non-empty diagnostic (`wss-untrusted-chain-is-tls`), and the matching-trust
   control starts, publishes, flushes and releases successfully
   (`wss-trusted-control-succeeds`).
@@ -56,7 +56,7 @@ refusal is the trust decision rather than a dead endpoint.
 
 ## WSS3 — a certificate that does not name the address is a TLS failure
 
-- **Actor:** an application caller using public `Client.start` with `.wss` at
+- **Actor:** an application caller using public `Connection.startOn e config` with `.wss` at
   address `0.0.0.0`, and a second caller using the same authority at
   `127.0.0.1`.
 - **Boundary:** two public starts against the same loopback TLS WebSocket
@@ -66,7 +66,7 @@ refusal is the trust decision rather than a dead endpoint.
   certificate does not carry; both callers trust the signing authority.
 - **When:** the failing caller starts, and then the matching-address caller
   starts, publishes and flushes with a 2000 ms timeout, and closes.
-- **Then:** the failing result is `ClientError.tls (.connect message)` with a
+- **Then:** the failing result is `ConnectionError.tls (.connect message)` with a
   non-empty diagnostic (`wss-name-mismatch-is-tls`), and the matching-address
   control starts, publishes, flushes and releases successfully
   (`wss-matching-host-control-succeeds`).
@@ -79,9 +79,9 @@ machine.
 
 ## WSS4 — an invalid TLS handshake is an immediate typed failure
 
-- **Actor:** an application caller using public `Client.start` with `.wss`
+- **Actor:** an application caller using public `Connection.startOn e config` with `.wss`
   against a controlled loopback peer.
-- **Boundary:** public `Client.start` against a peer that accepts one TCP
+- **Boundary:** public `Connection.startOn e config` against a peer that accepts one TCP
   connection, reads the client's TLS record header, and answers one fatal
   alert.
 - **Given:** the peer starts with no certificate and records the TLS record
@@ -89,7 +89,7 @@ machine.
   the same authority serves the control.
 - **When:** the control caller starts, publishes and flushes; then the caller
   starts against the alert peer.
-- **Then:** the failing result is `ClientError.tls (.connect message)` with a
+- **Then:** the failing result is `ConnectionError.tls (.connect message)` with a
   non-empty diagnostic (`wss-invalid-handshake-is-tls`); the peer recorded a
   TLS handshake record from the client
   (`wss-invalid-handshake-peer-observed`); the peer recorded that its fatal
@@ -105,9 +105,9 @@ serves the public route.
 
 ## WSS5 — a refused Upgrade after TLS is a TLS establishment failure
 
-- **Actor:** an application caller using public `Client.start` with `.wss`
+- **Actor:** an application caller using public `Connection.startOn e config` with `.wss`
   `{ caFile := some <run CA> }`.
-- **Boundary:** public `Client.start` against a controlled secure peer that
+- **Boundary:** public `Connection.startOn e config` against a controlled secure peer that
   completes TLS with the run-generated certificate and then answers the
   decrypted WebSocket Upgrade with a deterministic non-101 status.
 - **Given:** the peer relays its accepted socket to a pinned `openssl s_server`
@@ -115,7 +115,7 @@ serves the public route.
   same-run accepted control with the same authority.
 - **When:** the control caller starts, publishes and flushes; then the caller
   starts against the refusing peer.
-- **Then:** the failing result is `ClientError.tls (.connect message)` whose
+- **Then:** the failing result is `ConnectionError.tls (.connect message)` whose
   description names the refused HTTP status (`wss-upgrade-refusal-is-tls`); the
   peer recorded the refusal (`wss-upgrade-refused-observed`); and the accepted
   control completed (`wss-accepted-control-succeeds`).
@@ -128,7 +128,7 @@ answer rather than from an unreachable endpoint.
 
 ## The plaintext Upgrade refusal is a different category
 
-The plaintext `ws://` Upgrade refusal is `ClientError.connect`, and the
+The plaintext `ws://` Upgrade refusal is `ConnectionError.connect`, and the
 plaintext route's success and frame behavior are stated in
 `L3-ws-client.contract.md`. The distinction is the selected layering: on
 `ws://` there is no TLS stage, so the WebSocket establishment failure is the

@@ -1,4 +1,4 @@
-name = "nats-auth"
+name = "leanin-nats-auth"
 version = "0.2.0"
 license = "Apache-2.0"
 defaultTargets = ["NatsAuth", "NatsAuthTest", "nats-auth-test"]
@@ -7,7 +7,7 @@ defaultTargets = ["NatsAuth", "NatsAuthTest", "nats-auth-test"]
 # and no other dependency: a token and a user/password authenticate with a value
 # the caller already holds, so nothing here reaches for a crypto library.
 [[require]]
-name = "nats"
+name = "leanin-nats"
 path = "../.."
 
 # The checks are part of the default targets, so `lake build` compiles them,

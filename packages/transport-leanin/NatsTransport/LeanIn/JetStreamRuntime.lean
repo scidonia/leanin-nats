@@ -23,24 +23,25 @@ the core runtime's decisions, not a second model.
 
 **How a callback reaches the client.**  The core loop runs on a blocking-pool
 thread, because its callbacks are synchronous `IO`.  A client operation is a
-`LeanIn.Task.EAsync`: it has to be started as a step on the executor, and its
-completion arrives through the runtime's shared route.  `runClient` starts the
-operation with `LeanIn.Async.awaitOp` on `Runtime.sharedPush handle.e` and
-waits on an `IO.Promise` the operation's continuation resolves; the core-side
-thread is the only waiter.  The executor is never driven from a callback, and
-no callback creates or shuts down the handle, the pool or the client.
+`LeanIn.Task.EAsync`: it has to run on the worker lane that owns the client's
+connection, so `runClient` spawns the operation through `Runtime.Spawn.spawn`
+on the handle executor's worker lane and waits on an `IO.Promise` the
+operation's continuation resolves; the core-side thread is the only waiter.
+The executor is never driven from a callback, and no callback creates or shuts
+down the handle, the pool or the client.
 
 **Ownership.**  Each entrypoint takes the caller's `Runtime.Handle` and
 `Runtime.BlockingPool`, and the caller-owned `Client`.  The core loop's
 completion ends this module's job; the handle, the pool and the client stay the
 caller's to stop, shut down and close, in that order.  A client failure the
-core surface can carry is the core failure's own typed `ClientError`; a pool
+core surface can carry is the core failure's own typed `ConnectionError`; a pool
 submission failure rides in the entrypoint's outer `Task.EAsync IO.Error`.
 
-The pull loop observes an end without waiting for it.  `Client.waitClosedDetailed`
-blocks until the client ends, so the entrypoint starts it once as its own task
-and each admission reads that task's cell without parking: unresolved is still
-open, a resolved clean end is `none`, and a resolved cause is its text.
+The pull loop observes an end without waiting for it.
+`Connection.waitClosedDetailed` on the handle's connection blocks until the
+connection ends, so the entrypoint starts it once as its own task and each
+admission reads that task's cell without parking: unresolved is still open, a
+resolved clean end is `none`, and a resolved cause is its text.
 
 This is a transport adapter, not an advertised route.
 -/
@@ -65,20 +66,22 @@ private def capture {ε : Type} {α : Type}
     LeanIn.Task.EAsync ε (Except ε α) :=
   ⟨fun k ctx => computation.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
-/-- Start one client computation on the executor and block the calling (core
-loop) thread until its continuation delivers the result.
+/-- Start one client computation on the handle executor's worker lane and block
+the calling (core loop) thread until its continuation delivers the result.
 
-`awaitOp` runs the computation under a fresh cancellation token on the shared
-route, so every step it leaves is delivered to a carrier; the continuation
-resolves the promise, and the calling thread is the only reader of that
-promise.  Nothing here drives the executor or waits on the client from inside a
-callback. -/
+The computation runs with the worker lane's context, so a client operation
+started on that executor's worker lane satisfies its owner-lane check; the
+continuation resolves the promise, and the calling thread is the only reader of
+that promise.  Nothing here drives the executor or waits on the client from
+inside a callback. -/
 private def runClient {α : Type} {cap : Nat}
     (handle : Runtime.Handle LeanIn.Task.Item cap)
     (op : LeanIn.Task.Async α) : IO α := do
   let promise ← (IO.Promise.new (α := Option α) : IO (IO.Promise (Option α)))
-  Async.awaitOp (Runtime.sharedPush handle.e) op
-    (fun value => IO.Promise.resolve (some value) promise)
+  let computation : LeanIn.Task.Async Unit := do
+    let value ← op
+    LeanIn.Task.Async.ofIO (IO.Promise.resolve (some value) promise)
+  let _ ← Runtime.Spawn.spawn handle.e .normal computation
   match ← IO.wait (IO.Promise.result? promise) with
   | some (some value) => pure value
   | _ =>
@@ -106,7 +109,7 @@ error channel in the core surface; `Subscription.next` builds its result with
 one is raised rather than turned into a silent end. -/
 private def ops {cap : Nat} (handle : Runtime.Handle LeanIn.Task.Item cap)
     (nowMs : IO Nat) :
-    Nats.JetStream.Runtime.Push.Ops Client Subscription ClientError where
+    Nats.JetStream.Runtime.Push.Ops Client Subscription ConnectionError where
   subscribe := fun client subject => runClient handle (Client.subscribe client subject)
   unsubscribe := fun client subscription =>
     runClient handle (Client.unsubscribe client subscription)
@@ -118,7 +121,8 @@ private def ops {cap : Nat} (handle : Runtime.Handle LeanIn.Task.Item cap)
   settle := fun client subject settlement =>
     runClient handle (Client.publish client subject (acknowledgementBody settlement))
   nowMs := nowMs
-  flush := fun client timeoutMs => runClient handle (Client.flush client timeoutMs)
+  flush := fun client timeoutMs =>
+    runClient handle (Connection.flush (Client.connection client) timeoutMs)
   errorMessage := fun error => error.message
 
 /-- Run the core push loop's unchanged `run` on `pool`, bridging its transport
@@ -131,7 +135,7 @@ def run {cap : Nat} (handle : Runtime.Handle LeanIn.Task.Item cap)
     (handler : Nats.Msg → Option Nats.JetStream.Ack.AckAddress →
       IO Nats.JetStream.Runtime.Push.Outcome) :
     LeanIn.Task.EAsync IO.Error
-      (Except (Nats.JetStream.Runtime.Push.Failure ClientError) Unit) := do
+      (Except (Nats.JetStream.Runtime.Push.Failure ConnectionError) Unit) := do
   let hooks ← (liftIO Runtime.Hooks.new : LeanIn.Task.EAsync IO.Error Runtime.Hooks)
   Runtime.spawnBlockingE pool hooks
     (Nats.JetStream.Runtime.Push.run (ops handle IO.monoMsNow) client config handler)
@@ -151,13 +155,13 @@ read nonblocking first, so a delivery that was already handed over is returned
 instead of being lost to the cancelled take. -/
 private def ops {cap : Nat} (handle : Runtime.Handle LeanIn.Task.Item cap)
     (clock : Runtime.Clock) (nowMs : IO Nat) :
-    Nats.JetStream.Runtime.Flow.Ops Client Subscription ClientError where
+    Nats.JetStream.Runtime.Flow.Ops Client Subscription ConnectionError where
   push := Push.ops handle nowMs
   reply := fun client subject =>
     runClient handle (Client.publish client subject ByteArray.empty)
   nextWithin := fun subscription timeoutMs => do
-    let bounded : LeanIn.Task.Async (Option (Except ClientError (Option Nats.Msg))) :=
-      Runtime.withTimeout clock
+    let bounded : LeanIn.Task.Async (Option (Except ConnectionError (Option Nats.Msg))) :=
+      Runtime.Time.withTimeout clock
         (Std.Time.Millisecond.Offset.ofNat timeoutMs)
         (Subscription.next subscription)
     match ← runClient handle bounded with
@@ -185,7 +189,7 @@ private def runWith {cap : Nat} (hooks : Runtime.Hooks) (clock : Runtime.Clock)
     (handler : Nats.Msg → Option Nats.JetStream.Ack.AckAddress →
       IO Nats.JetStream.Runtime.Push.Outcome) :
     LeanIn.Task.EAsync IO.Error
-      (Except (Nats.JetStream.Runtime.Flow.Failure ClientError)
+      (Except (Nats.JetStream.Runtime.Flow.Failure ConnectionError)
         Nats.JetStream.Runtime.Flow.Report) :=
   Runtime.spawnBlockingE pool hooks
     (Nats.JetStream.Runtime.Flow.run (ops handle clock nowMs) client config handler)
@@ -200,7 +204,7 @@ def run {cap : Nat} (handle : Runtime.Handle LeanIn.Task.Item cap)
     (handler : Nats.Msg → Option Nats.JetStream.Ack.AckAddress →
       IO Nats.JetStream.Runtime.Push.Outcome) :
     LeanIn.Task.EAsync IO.Error
-      (Except (Nats.JetStream.Runtime.Flow.Failure ClientError)
+      (Except (Nats.JetStream.Runtime.Flow.Failure ConnectionError)
         Nats.JetStream.Runtime.Flow.Report) := do
   let hooks ← (liftIO Runtime.Hooks.new : LeanIn.Task.EAsync IO.Error Runtime.Hooks)
   let clock := Runtime.Clock.live hooks
@@ -227,7 +231,7 @@ def runFlowWithClock {cap : Nat} (clock : Runtime.Clock) (nowMs : IO Nat)
     (handler : Nats.Msg → Option Nats.JetStream.Ack.AckAddress →
       IO Nats.JetStream.Runtime.Push.Outcome) :
     LeanIn.Task.EAsync IO.Error
-      (Except (Nats.JetStream.Runtime.Flow.Failure ClientError)
+      (Except (Nats.JetStream.Runtime.Flow.Failure ConnectionError)
         Nats.JetStream.Runtime.Flow.Report) := do
   let hooks ← (liftIO Runtime.Hooks.new : LeanIn.Task.EAsync IO.Error Runtime.Hooks)
   Flow.runWith hooks clock nowMs handle pool client config handler
@@ -241,7 +245,7 @@ namespace Pull
 /-- Read the end watcher without waiting: an unresolved cell is an open client,
 a resolved clean end is `none`, and a resolved cause is its text. -/
 private def endedValue
-    (watcher : LeanIn.Task.Task (Except ClientError (Option ClientError))) :
+    (watcher : LeanIn.Task.Task (Except ConnectionError (Option ConnectionError))) :
     IO (Option (Option String)) := do
   match ← LeanIn.Task.Join.value? watcher.cell with
   | none => pure none
@@ -253,9 +257,9 @@ private def endedValue
 consumer, the settlement publication, the monotonic clock, and the nonblocking
 end observation. -/
 private def ops {cap : Nat} (handle : Runtime.Handle LeanIn.Task.Item cap)
-    (watcher : LeanIn.Task.Task (Except ClientError (Option ClientError)))
+    (watcher : LeanIn.Task.Task (Except ConnectionError (Option ConnectionError)))
     (stream consumer : String) :
-    Nats.JetStream.Runtime.Pull.Ops Client ClientError where
+    Nats.JetStream.Runtime.Pull.Ops Client ConnectionError where
   fetch := fun client request timeoutMs =>
     runClient handle (Client.fetch client stream consumer request timeoutMs)
   settle := fun client subject settlement =>
@@ -273,13 +277,15 @@ def run {cap : Nat} (handle : Runtime.Handle LeanIn.Task.Item cap)
     (handler : Nats.JetStream.Ack.AckAddress → Nats.Msg →
       IO Nats.JetStream.Runtime.Pull.Outcome) :
     LeanIn.Task.EAsync IO.Error
-      (Except (Nats.JetStream.Runtime.Pull.Failure ClientError)
+      (Except (Nats.JetStream.Runtime.Pull.Failure ConnectionError)
         Nats.JetStream.Runtime.Pull.End) := do
   let hooks ← (liftIO Runtime.Hooks.new : LeanIn.Task.EAsync IO.Error Runtime.Hooks)
   let watcher ← LeanIn.Task.EAsync.ofAsync
-    (LeanIn.Task.Async.spawn (Client.waitClosedDetailed client) :
+    (LeanIn.Task.Async.spawn
+      (Connection.waitClosedDetailed (Client.connection client)) :
       LeanIn.Task.Async
-        (LeanIn.Task.Task (Except ClientError (Option ClientError))))
+        (LeanIn.Task.Task
+          (Except ConnectionError (Option ConnectionError))))
   let outcome ← capture
     (Runtime.spawnBlockingE pool hooks
       (Nats.JetStream.Runtime.Pull.run

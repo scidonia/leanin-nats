@@ -3,12 +3,12 @@
  "packages":
  [{"type": "path",
    "scope": "",
-   "name": "nats",
+   "name": "«leanin-nats»",
    "manifestFile": "lake-manifest.json",
    "inherited": false,
    "dir": "../..",
    "copy": false,
    "configFile": "lakefile.toml"}],
- "name": "«nats-auth»",
+ "name": "«leanin-nats-auth»",
  "lakeDir": ".lake",
  "fixedToolchain": false}

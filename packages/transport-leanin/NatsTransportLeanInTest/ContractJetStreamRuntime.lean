@@ -63,6 +63,7 @@ namespace NatsTransportLeanInTest.ContractJetStreamRuntime
 
 open Lean
 open LeanIn
+open NatsTransportLeanInTest.ContractJetStream
 
 /-! ## Observation lines -/
 
@@ -90,8 +91,8 @@ private def captureIO {α : Type} (a : Task.EAsync IO.Error α) :
 
 /-- Reveal a client computation's typed failure as its `Except` value. -/
 private def captureClient {α : Type}
-    (a : Task.EAsync Nats.Transport.LeanIn.ClientError α) :
-    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ClientError α) :=
+    (a : Task.EAsync Nats.Transport.LeanIn.ConnectionError α) :
+    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ConnectionError α) :=
   ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
 /-- Stop the runtime loop for cleanup. -/
@@ -121,7 +122,7 @@ private def runPeerOnOwnerLoop {P α : Type} {cap : Nat} (tag : String)
 private def awaitTask {α : Type} (clock : Runtime.Clock) (milliseconds : Nat)
     (task : Task.Task α) : Task.EAsync IO.Error (Option α) := do
   match ← Task.EAsync.ofAsync
-      (Runtime.withTimeout clock
+      (Runtime.Time.withTimeout clock
         (Std.Time.Millisecond.Offset.ofNat milliseconds) (Task.Async.await task)) with
   | none => pure none
   | some value => pure (some value)
@@ -129,42 +130,60 @@ private def awaitTask {α : Type} (clock : Runtime.Clock) (milliseconds : Nat)
 /-- Sleep on the installed clock. -/
 private def sleepMs (clock : Runtime.Clock) (milliseconds : Nat) :
     Task.EAsync IO.Error Unit :=
-  Task.EAsync.ofAsync (Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat milliseconds))
+  Task.EAsync.ofAsync (Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat milliseconds))
 
-/-- Run one client operation from a plain `IO` callback: start it as a step on
-the executor's shared route and block the calling (core-runtime) thread until
-its continuation delivers the typed result.
+/-- Run one client operation from a plain `IO` callback: start it on the handle
+executor's worker lane and block the calling (core-runtime) thread until its
+continuation delivers the typed result.
 
 The handler callbacks the core runtimes invoke are synchronous `IO`; a public
-`Client` operation is a task on the executor.  This is the same bridge the
-adapter uses internally, and the runtime's driver is the only reader of the
-promise. -/
+`Client` operation is a task on the executor's worker lane.  The computation is
+spawned on that executor's worker lane so its owner-lane check passes, and the
+calling thread is the only reader of the promise. -/
 private def runClientIO {α : Type} {cap : Nat} (handle : Runtime.Handle Task.Item cap)
     (op : Task.Async α) : IO α := do
   let promise ← (IO.Promise.new (α := Option α) : IO (IO.Promise (Option α)))
-  Async.awaitOp (Runtime.sharedPush handle.e) op
-    (fun value => IO.Promise.resolve (some value) promise)
+  let computation : Task.Async Unit := do
+    let value ← op
+    Task.Async.ofIO (IO.Promise.resolve (some value) promise)
+  let _ ← Runtime.Spawn.spawn handle.e .normal computation
   match ← IO.wait (IO.Promise.result? promise) with
   | some (some value) => pure value
   | _ =>
     throw (IO.userError
       "the JetStream runtime contract bridge was resumed without a result")
 
-/-- Publish on the caller's client from a handler and return the typed result
-instead of throwing it. -/
+/-- A worker-bound connection and its short-lived client handle. -/
+private structure ClientSession where
+  connection : Nats.Transport.LeanIn.Connection
+  client : Nats.Transport.LeanIn.Client
+
+private instance : Coe ClientSession Nats.Transport.LeanIn.Client :=
+  ⟨fun session => session.client⟩
+
+private instance : Coe ClientSession Nats.Transport.LeanIn.Connection :=
+  ⟨fun session => session.connection⟩
+
+/-- Publish on the caller's client handle from a handler and return the typed
+result instead of throwing it. -/
 private def publishText {cap : Nat} (handle : Runtime.Handle Task.Item cap)
-    (client : Nats.Transport.LeanIn.Client) (subject text : String) :
-    IO (Except Nats.Transport.LeanIn.ClientError Unit) :=
+    (client : ClientSession) (subject text : String) :
+    IO (Except Nats.Transport.LeanIn.ConnectionError Unit) :=
   runClientIO handle
     (Nats.Transport.LeanIn.Client.publish client subject text.toUTF8)
 
-/-- Start one public client through the public boundary. -/
-private def startClient (config : Nats.Transport.LeanIn.Config) :
-    Task.EAsync IO.Error Nats.Transport.LeanIn.Client := do
-  match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
-  | .ok client => pure client
+/-- Start one public connection and client handle through the public boundary. -/
+private def startClient {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (config : Nats.Transport.LeanIn.Connection.Config) :
+    Task.EAsync IO.Error ClientSession := do
+  match ← captureClient (Nats.Transport.LeanIn.Connection.startOn executor config) with
   | .error error =>
-    throw (IO.userError s!"the public Client.start failed: {error.message}")
+    throw (IO.userError s!"the public Connection.startOn failed: {error.message}")
+  | .ok connection =>
+    match ← captureClient (Nats.Transport.LeanIn.Connection.client connection {}) with
+    | .ok client => pure { connection, client }
+    | .error error =>
+      throw (IO.userError s!"the public Connection.client failed: {error.message}")
 
 /-! ## The parsed payloads -/
 
@@ -407,7 +426,7 @@ private def messagePayload (msg : Nats.Msg) : String :=
 
 /-- Render a `Subscription.tryNext` result, or the failure it reported. -/
 private def renderTryNext :
-    Except Nats.Transport.LeanIn.ClientError
+    Except Nats.Transport.LeanIn.ConnectionError
       Nats.Transport.LeanIn.Subscription.TryNextResult → String
   | .error error => s!"the read failed: {error.message}"
   | .ok .empty => "empty"
@@ -747,13 +766,13 @@ private def workOf (event : Option Event) : Option (String × String) :=
   event.bind fun message => message.payload.bind parseWork
 
 /-- Render a typed client failure. -/
-private def renderClientError (error : Nats.Transport.LeanIn.ClientError) : String :=
+private def renderClientError (error : Nats.Transport.LeanIn.ConnectionError) : String :=
   error.message
 
 /-- Render the Flow entrypoint's result. -/
 private def renderFlowOutcome
     (outcome : Option (Except IO.Error
-      (Except (Nats.JetStream.Runtime.Flow.Failure Nats.Transport.LeanIn.ClientError)
+      (Except (Nats.JetStream.Runtime.Flow.Failure Nats.Transport.LeanIn.ConnectionError)
         Nats.JetStream.Runtime.Flow.Report))) : String :=
   match outcome with
   | none => "still pending at the observation bound"
@@ -771,7 +790,7 @@ private def renderFlowOutcome
 /-- Render the Pull entrypoint's result. -/
 private def renderPullOutcome
     (outcome : Option (Except IO.Error
-      (Except (Nats.JetStream.Runtime.Pull.Failure Nats.Transport.LeanIn.ClientError)
+      (Except (Nats.JetStream.Runtime.Pull.Failure Nats.Transport.LeanIn.ConnectionError)
         Nats.JetStream.Runtime.Pull.End))) : String :=
   match outcome with
   | none => "still pending at the observation bound"
@@ -790,7 +809,7 @@ private def renderPullOutcome
 /-- Render the Push entrypoint's result. -/
 private def renderPushOutcome
     (outcome : Option (Except IO.Error
-      (Except (Nats.JetStream.Runtime.Push.Failure Nats.Transport.LeanIn.ClientError)
+      (Except (Nats.JetStream.Runtime.Push.Failure Nats.Transport.LeanIn.ConnectionError)
         Unit))) : String :=
   match outcome with
   | none => "still pending at the observation bound"
@@ -806,7 +825,7 @@ private def renderPushOutcome
 
 private def flowRelations (events : List Event)
     (outcome : Option (Except IO.Error
-      (Except (Nats.JetStream.Runtime.Flow.Failure Nats.Transport.LeanIn.ClientError)
+      (Except (Nats.JetStream.Runtime.Flow.Failure Nats.Transport.LeanIn.ConnectionError)
         Nats.JetStream.Runtime.Flow.Report))) : List Relation :=
   let sub := inboundSubject? events "SUB" deliverySubject
   let work := outboundMsg? events deliverySubject
@@ -865,7 +884,7 @@ timeout straight to `silent` stalls the loop; a transport that rechecks the
 subscription before reporting silence hands the queued work to the handler. -/
 private def flowTimeoutRelations (events : List Event)
     (outcome : Option (Except IO.Error
-      (Except (Nats.JetStream.Runtime.Flow.Failure Nats.Transport.LeanIn.ClientError)
+      (Except (Nats.JetStream.Runtime.Flow.Failure Nats.Transport.LeanIn.ConnectionError)
         Nats.JetStream.Runtime.Flow.Report))) : List Relation :=
   let sub := inboundSubject? events "SUB" deliverySubject
   let work := outboundMsg? events deliverySubject
@@ -926,7 +945,7 @@ the queued work MSG was {repr (work.map fun (event : Event) => (event.subject, e
 private def pullRelations (events : List Event) (pongSeen : Bool)
     (entrySeen : Bool)
     (outcome : Option (Except IO.Error
-      (Except (Nats.JetStream.Runtime.Pull.Failure Nats.Transport.LeanIn.ClientError)
+      (Except (Nats.JetStream.Runtime.Pull.Failure Nats.Transport.LeanIn.ConnectionError)
         Nats.JetStream.Runtime.Pull.End))) : List Relation :=
   let requests := inboundOn events "PUB" pullRequestSubject
   let requestOf (inbox : String) : Option Event :=
@@ -1002,7 +1021,7 @@ the first handler reported entry: {entrySeen}; the settlement pairs were {repr [
 
 private def pushRelations (events : List Event)
     (outcome : Option (Except IO.Error
-      (Except (Nats.JetStream.Runtime.Push.Failure Nats.Transport.LeanIn.ClientError)
+      (Except (Nats.JetStream.Runtime.Push.Failure Nats.Transport.LeanIn.ConnectionError)
         Unit))) : List Relation :=
   let delivery1 :=
     events.find? fun (event : Event) =>
@@ -1088,7 +1107,7 @@ private def flowBody {cap : Nat} (peer : Peer)
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-  let client ← startClient
+  let client ← startClient executor
     { endpoint := .tcp "127.0.0.1" peer.port 65536,
       connectTimeoutMs := 5000, inboxId := "l6flow" }
   let handle : Runtime.Handle Task.Item cap := Runtime.handle executor
@@ -1144,7 +1163,7 @@ private def flowTimeoutBody {cap : Nat} (peer : Peer)
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-  let client ← startClient
+  let client ← startClient executor
     { endpoint := .tcp "127.0.0.1" peer.port 65536,
       connectTimeoutMs := 5000, inboxId := "l6flowtimeout",
       allowReconnect := false }
@@ -1187,7 +1206,7 @@ private def pullBody {cap : Nat} (peer : Peer)
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-  let client ← startClient
+  let client ← startClient executor
     { endpoint := .tcp "127.0.0.1" peer.port 65536,
       connectTimeoutMs := 5000, inboxId := pullInboxId }
   let handle : Runtime.Handle Task.Item cap := Runtime.handle executor
@@ -1239,7 +1258,7 @@ private def pushBody {cap : Nat} (peer : Peer)
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-  let client ← startClient
+  let client ← startClient executor
     { endpoint := .tcp "127.0.0.1" peer.port 65536,
       connectTimeoutMs := 5000, inboxId := "l6push",
       allowReconnect := false }
@@ -1247,7 +1266,7 @@ private def pushBody {cap : Nat} (peer : Peer)
   let pool ← liftIOAsync (Runtime.BlockingPool.new 2)
   let failed ← liftIOAsync (IO.mkRef false)
   let publisher : String → ByteArray →
-      IO (Except Nats.Transport.LeanIn.ClientError Unit) :=
+      IO (Except Nats.Transport.LeanIn.ConnectionError Unit) :=
     fun reply payload => do
       let refused ← failed.get
       if refused then
@@ -1289,13 +1308,14 @@ one loopback controlled peer.
 `tryNextOpen` sends its later message only after the read, so the peer's
 ordered record shows the message was emitted after the observation.  The
 queued and ended scripts establish their Given before the single read. -/
-private def tryNextBody (mode : Scenario) :
+private def tryNextBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (mode : Scenario) :
     Task.EAsync IO.Error (List Relation) := do
   let peer ← liftIOAsync (Peer.start mode)
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-  let client ← startClient
+  let client ← startClient executor
     { endpoint := .tcp "127.0.0.1" peer.port 65536,
       connectTimeoutMs := 5000, inboxId := "l6try" }
   let subscription ←
@@ -1816,7 +1836,7 @@ private def c4PollTrace (clock : Runtime.Clock) (broker : Broker)
 private def c4Exchange (client : Nats.Transport.LeanIn.Client) (subject : String)
     (body : String) : Task.EAsync IO.Error (Except String String) := do
   match ← captureClient
-      (Nats.Transport.LeanIn.Client.request client subject body.toUTF8 5000 none) with
+      (Nats.Transport.LeanIn.Client.request client subject body.toUTF8 (some 5000) none) with
   | .error error => pure (.error s!"the request on {subject} was refused: {error.message}")
   | .ok (.ok answer) =>
     match Nats.Wire.viewText? answer.payload with
@@ -1962,7 +1982,7 @@ private def c4AwaitInfo (clock : Runtime.Clock) (client : Nats.Transport.LeanIn.
 /-! ## The broker-backed script -/
 
 /-- Publish one body through the driver client's public publish. -/
-private def publishAsync (client : Nats.Transport.LeanIn.Client) (subject text : String) :
+private def publishAsync (client : ClientSession) (subject text : String) :
     Task.EAsync IO.Error Unit := do
   match ← captureClient
       (Nats.Transport.LeanIn.Client.publish client subject text.toUTF8) with
@@ -1971,23 +1991,23 @@ private def publishAsync (client : Nats.Transport.LeanIn.Client) (subject text :
     throw (IO.userError s!"the driver publish on {subject} failed: {error.message}")
 
 /-- Flush the driver client, so the broker has processed what it was sent. -/
-private def flushAsync (client : Nats.Transport.LeanIn.Client) :
+private def flushAsync (client : ClientSession) :
     Task.EAsync IO.Error Unit := do
-  match ← captureClient (Nats.Transport.LeanIn.Client.flush client 5000) with
+  match ← captureClient (Nats.Transport.LeanIn.Connection.flush client 5000) with
   | .ok () => pure ()
   | .error error =>
     throw (IO.userError s!"the driver flush failed: {error.message}")
 
 /-- Close a client as cleanup; a refusal is ignored because the client may
 already have ended. -/
-private def closeQuiet (client : Nats.Transport.LeanIn.Client) :
+private def closeQuiet (client : ClientSession) :
     Task.EAsync IO.Error Unit := do
-  let _ ← captureClient (Nats.Transport.LeanIn.Client.close client)
+  let _ ← captureClient (Nats.Transport.LeanIn.Connection.close client)
   pure ()
 
 /-- The client configuration for one broker. -/
 private def brokerConfig (broker : Broker) (inboxId : String) :
-    Nats.Transport.LeanIn.Config :=
+    Nats.Transport.LeanIn.Connection.Config :=
   { endpoint := .tcp "127.0.0.1" broker.port
     inboxId := inboxId
     connectTimeoutMs := 5000 }
@@ -2357,197 +2377,241 @@ the matching result PUBs before the retry delivery were {repr (beforeRetry.map f
 
 /-- C4 Flow: one public `Flow.run` over a fresh adapter client, one work
 message from the driver client, and the broker's own trace and consumer info. -/
-private def c4FlowScenario {cap : Nat} (broker : Broker)
-    (driver : Nats.Transport.LeanIn.Client) (clock : Runtime.Clock)
-    (handle : Runtime.Handle Task.Item cap) (pool : Runtime.BlockingPool) :
-    Task.EAsync IO.Error (List Relation × Bool) := do
-  let client ← startClient (brokerConfig broker "c4flow")
-  let outcome ← captureIO do
-    publishAsync driver c4FlowWorkSubject c4FlowPayload
-    flushAsync driver
-    let handler : Nats.Msg → Option Nats.JetStream.Ack.AckAddress →
-        IO Nats.JetStream.Runtime.Push.Outcome :=
-      fun message _ => do
-        match parseWork (bytesText message.payload.toByteArray) with
-        | some (reply, body) =>
-          match ← publishText handle client reply ("flow:" ++ body) with
-          | .ok () => pure .ack
-          | .error _ => pure .nak
-        | none => pure .nak
-    let config : Nats.JetStream.Runtime.Flow.Config :=
-      { push :=
-          { delivery :=
-              { ackPolicy := .explicit, ackWait := 30000,
-                maxDeliver := none, maxAckPending := none },
-            subject := c4FlowDeliverSubject },
-        heartbeatTimeoutMs := some 5000,
-        orderedFrom := none }
-    let runHandle ← Task.MonadAsync.spawn
-      (Nats.Transport.LeanIn.JetStreamRuntime.Flow.run handle pool client config handler)
-    let rows ← c4PollTrace clock broker c4FlowSettled (taskDone runHandle) 15000
-    let seq? :=
-      match c4SubOn rows c4FlowDeliverSubject with
-      | some (cid, sid) =>
-        match c4OutboundWithSid rows cid sid with
-        | delivery :: _ => c4DeliverySeq? delivery
-        | [] => none
-      | none => none
-    closeQuiet client
-    let info? ← c4AwaitInfo clock driver "flow-worker"
-      (fun info => match seq? with
-       | some seq => info.ack_floor.stream_seq >= seq
-       | none => false) 3000
-    let runOutcome ← awaitTask clock 10000 runHandle
-    pure (c4FlowRelations rows info? (renderFlowOutcome runOutcome), runOutcome.isSome)
-  match outcome with
-  | .error error => do
-    closeQuiet client
-    throw error
-  | .ok result => pure result
+private def c4FlowScenario (broker : Broker)
+    (driverLane : JetWorkerLane) (driver : ClientSession)
+    (pool : Runtime.BlockingPool) : IO (List Relation × Bool) :=
+  withJetWorker "C4/flow adapter" fun adapterLane => do
+    JetWorkerLane.run driverLane "C4/flow driver publish" fun _ => do
+      publishAsync driver c4FlowWorkSubject c4FlowPayload
+      flushAsync driver
+    let adapter ← JetWorkerLane.launch adapterLane "C4/flow adapter" fun executor => do
+      let hooks ← liftIOAsync Runtime.Hooks.new
+      let clock := Runtime.Clock.live hooks
+      let client ← startClient executor (brokerConfig broker "c4flow")
+      let handle : Runtime.Handle Task.Item 1024 := Runtime.handle executor
+      let outcome ← captureIO do
+        let handler : Nats.Msg → Option Nats.JetStream.Ack.AckAddress →
+            IO Nats.JetStream.Runtime.Push.Outcome :=
+          fun message _ => do
+            match parseWork (bytesText message.payload.toByteArray) with
+            | some (reply, body) =>
+              match ← publishText handle client reply ("flow:" ++ body) with
+              | .ok () => pure .ack
+              | .error _ => pure .nak
+            | none => pure .nak
+        let config : Nats.JetStream.Runtime.Flow.Config :=
+          { push :=
+              { delivery :=
+                  { ackPolicy := .explicit, ackWait := 30000,
+                    maxDeliver := none, maxAckPending := none },
+                subject := c4FlowDeliverSubject },
+            heartbeatTimeoutMs := some 5000,
+            orderedFrom := none }
+        let runHandle ← Task.MonadAsync.spawn
+          (Nats.Transport.LeanIn.JetStreamRuntime.Flow.run handle pool client config handler)
+        let rows ← c4PollTrace clock broker c4FlowSettled (taskDone runHandle) 15000
+        closeQuiet client
+        let runOutcome ← awaitTask clock 10000 runHandle
+        pure (rows, runOutcome)
+      match outcome with
+      | .error error => do
+        closeQuiet client
+        throw error
+      | .ok result => pure result
+    match ← awaitPromiseWithin "C4/flow adapter" 30000 adapter with
+    | none =>
+      throw (IO.userError "C4/flow: the adapter scenario did not finish within 30000 ms")
+    | some (.error error) => throw error
+    | some (.ok (rows, runOutcome)) => do
+      let seq? :=
+        match c4SubOn rows c4FlowDeliverSubject with
+        | some (cid, sid) =>
+          match c4OutboundWithSid rows cid sid with
+          | delivery :: _ => c4DeliverySeq? delivery
+          | [] => none
+        | none => none
+      let infoPromise ← JetWorkerLane.launch driverLane "C4/flow info" fun _ => do
+        let hooks ← liftIOAsync Runtime.Hooks.new
+        let clock := Runtime.Clock.live hooks
+        c4AwaitInfo clock driver "flow-worker"
+          (fun info => match seq? with
+           | some seq => info.ack_floor.stream_seq >= seq
+           | none => false) 3000
+      let info? ←
+        match ← awaitPromiseWithin "C4/flow info" 15000 infoPromise with
+        | none =>
+          throw (IO.userError "C4/flow: the consumer info query did not finish within 15000 ms")
+        | some (.error error) => throw error
+        | some (.ok info?) => pure info?
+      pure (c4FlowRelations rows info? (renderFlowOutcome runOutcome), runOutcome.isSome)
 
 /-- C4 Pull: two work messages published before one public `Pull.run` over a
 fresh adapter client. -/
-private def c4PullScenario {cap : Nat} (broker : Broker)
-    (driver : Nats.Transport.LeanIn.Client) (clock : Runtime.Clock)
-    (handle : Runtime.Handle Task.Item cap) (pool : Runtime.BlockingPool) :
-    Task.EAsync IO.Error (List Relation × Bool) := do
-  let client ← startClient (brokerConfig broker "c4pull")
-  let outcome ← captureIO do
-    publishAsync driver c4PullWorkSubject c4PullPayload0
-    publishAsync driver c4PullWorkSubject c4PullPayload1
-    flushAsync driver
-    let handler : Nats.JetStream.Ack.AckAddress → Nats.Msg →
-        IO Nats.JetStream.Runtime.Pull.Outcome :=
-      fun _ message => do
-        match parseWork (bytesText message.payload.toByteArray) with
-        | some (reply, body) =>
-          match ← publishText handle client reply ("pull:" ++ body) with
-          | .ok () => pure .ack
-          | .error _ => pure .nak
-        | none => pure .nak
-    let started ← liftIOAsync IO.monoMsNow
-    let config : Nats.JetStream.Runtime.Pull.Config :=
-      { delivery :=
-          { ackPolicy := .explicit, ackWait := 30000,
-            maxDeliver := none, maxAckPending := none },
-        window := 1,
-        deadlineMs := started + 5000 }
-    let runHandle ← Task.MonadAsync.spawn
-      (Nats.Transport.LeanIn.JetStreamRuntime.Pull.run handle pool client
-        c4StreamName "pull-worker" config handler)
-    let rows ← c4PollTrace clock broker c4PullSettled (taskDone runHandle) 15000
-    closeQuiet client
-    let runOutcome ← awaitTask clock 10000 runHandle
-    pure (c4PullRelations rows (renderPullOutcome runOutcome), runOutcome.isSome)
-  match outcome with
-  | .error error => do
-    closeQuiet client
-    throw error
-  | .ok result => pure result
+private def c4PullScenario (broker : Broker)
+    (driverLane : JetWorkerLane) (driver : ClientSession)
+    (pool : Runtime.BlockingPool) : IO (List Relation × Bool) :=
+  withJetWorker "C4/pull adapter" fun adapterLane => do
+    JetWorkerLane.run driverLane "C4/pull driver publish" fun _ => do
+      publishAsync driver c4PullWorkSubject c4PullPayload0
+      publishAsync driver c4PullWorkSubject c4PullPayload1
+      flushAsync driver
+    let adapter ← JetWorkerLane.launch adapterLane "C4/pull adapter" fun executor => do
+      let hooks ← liftIOAsync Runtime.Hooks.new
+      let clock := Runtime.Clock.live hooks
+      let client ← startClient executor (brokerConfig broker "c4pull")
+      let handle : Runtime.Handle Task.Item 1024 := Runtime.handle executor
+      let outcome ← captureIO do
+        let handler : Nats.JetStream.Ack.AckAddress → Nats.Msg →
+            IO Nats.JetStream.Runtime.Pull.Outcome :=
+          fun _ message => do
+            match parseWork (bytesText message.payload.toByteArray) with
+            | some (reply, body) =>
+              match ← publishText handle client reply ("pull:" ++ body) with
+              | .ok () => pure .ack
+              | .error _ => pure .nak
+            | none => pure .nak
+        let started ← liftIOAsync IO.monoMsNow
+        let config : Nats.JetStream.Runtime.Pull.Config :=
+          { delivery :=
+              { ackPolicy := .explicit, ackWait := 30000,
+                maxDeliver := none, maxAckPending := none },
+            window := 1,
+            deadlineMs := started + 5000 }
+        let runHandle ← Task.MonadAsync.spawn
+          (Nats.Transport.LeanIn.JetStreamRuntime.Pull.run handle pool client
+            c4StreamName "pull-worker" config handler)
+        let rows ← c4PollTrace clock broker c4PullSettled (taskDone runHandle) 15000
+        closeQuiet client
+        let runOutcome ← awaitTask clock 10000 runHandle
+        pure (rows, runOutcome)
+      match outcome with
+      | .error error => do
+        closeQuiet client
+        throw error
+      | .ok result => pure result
+    match ← awaitPromiseWithin "C4/pull adapter" 30000 adapter with
+    | none =>
+      throw (IO.userError "C4/pull: the adapter scenario did not finish within 30000 ms")
+    | some (.error error) => throw error
+    | some (.ok (rows, runOutcome)) =>
+      pure (c4PullRelations rows (renderPullOutcome runOutcome), runOutcome.isSome)
 
 /-- C4 Push: one work message and one public `Push.run` over a fresh adapter
 client, with a one-shot result publisher that refuses the first attempt. -/
-private def c4PushScenario {cap : Nat} (broker : Broker)
-    (driver : Nats.Transport.LeanIn.Client) (clock : Runtime.Clock)
-    (handle : Runtime.Handle Task.Item cap) (pool : Runtime.BlockingPool) :
-    Task.EAsync IO.Error (List Relation × Bool) := do
-  let client ← startClient (brokerConfig broker "c4push")
-  let outcome ← captureIO do
-    publishAsync driver c4PushWorkSubject c4PushPayload
-    flushAsync driver
-    let failed ← liftIOAsync (IO.mkRef false)
-    let publisher : String → ByteArray →
-        IO (Except Nats.Transport.LeanIn.ClientError Unit) :=
-      fun reply payload => do
-        let refused ← failed.get
-        if refused then
-          runClientIO handle
-            (Nats.Transport.LeanIn.Client.publish client reply payload)
-        else do
-          failed.set true
-          pure (.error (.command (.connection
-            "the test-only fault publisher refused the result before its PUB")))
-    let handler : Nats.Msg → Option Nats.JetStream.Ack.AckAddress →
-        IO Nats.JetStream.Runtime.Push.Outcome :=
-      fun message _ => do
-        match parseWork (bytesText message.payload.toByteArray) with
-        | some (reply, body) =>
-          match ← publisher reply ("push:" ++ body).toUTF8 with
-          | .ok () => pure .ack
-          | .error _ => pure .nak
-        | none => pure .nak
-    let config : Nats.JetStream.Runtime.Push.Config :=
-      { delivery :=
-          { ackPolicy := .explicit, ackWait := 30000,
-            maxDeliver := none, maxAckPending := none },
-        subject := c4PushDeliverSubject }
-    let runHandle ← Task.MonadAsync.spawn
-      (Nats.Transport.LeanIn.JetStreamRuntime.Push.run handle pool client config handler)
-    let rows ← c4PollTrace clock broker c4PushSettled (taskDone runHandle) 15000
-    closeQuiet client
-    let runOutcome ← awaitTask clock 10000 runHandle
-    pure (c4PushRelations rows (renderPushOutcome runOutcome), runOutcome.isSome)
-  match outcome with
-  | .error error => do
-    closeQuiet client
-    throw error
-  | .ok result => pure result
+private def c4PushScenario (broker : Broker)
+    (driverLane : JetWorkerLane) (driver : ClientSession)
+    (pool : Runtime.BlockingPool) : IO (List Relation × Bool) :=
+  withJetWorker "C4/push adapter" fun adapterLane => do
+    JetWorkerLane.run driverLane "C4/push driver publish" fun _ => do
+      publishAsync driver c4PushWorkSubject c4PushPayload
+      flushAsync driver
+    let adapter ← JetWorkerLane.launch adapterLane "C4/push adapter" fun executor => do
+      let hooks ← liftIOAsync Runtime.Hooks.new
+      let clock := Runtime.Clock.live hooks
+      let client ← startClient executor (brokerConfig broker "c4push")
+      let handle : Runtime.Handle Task.Item 1024 := Runtime.handle executor
+      let outcome ← captureIO do
+        let failed ← liftIOAsync (IO.mkRef false)
+        let publisher : String → ByteArray →
+            IO (Except Nats.Transport.LeanIn.ConnectionError Unit) :=
+          fun reply payload => do
+            let refused ← failed.get
+            if refused then
+              runClientIO handle
+                (Nats.Transport.LeanIn.Client.publish client reply payload)
+            else do
+              failed.set true
+              pure (.error (.command (.connection
+                "the test-only fault publisher refused the result before its PUB")))
+        let handler : Nats.Msg → Option Nats.JetStream.Ack.AckAddress →
+            IO Nats.JetStream.Runtime.Push.Outcome :=
+          fun message _ => do
+            match parseWork (bytesText message.payload.toByteArray) with
+            | some (reply, body) =>
+              match ← publisher reply ("push:" ++ body).toUTF8 with
+              | .ok () => pure .ack
+              | .error _ => pure .nak
+            | none => pure .nak
+        let config : Nats.JetStream.Runtime.Push.Config :=
+          { delivery :=
+              { ackPolicy := .explicit, ackWait := 30000,
+                maxDeliver := none, maxAckPending := none },
+            subject := c4PushDeliverSubject }
+        let runHandle ← Task.MonadAsync.spawn
+          (Nats.Transport.LeanIn.JetStreamRuntime.Push.run handle pool client config handler)
+        let rows ← c4PollTrace clock broker c4PushSettled (taskDone runHandle) 15000
+        closeQuiet client
+        let runOutcome ← awaitTask clock 10000 runHandle
+        pure (rows, runOutcome)
+      match outcome with
+      | .error error => do
+        closeQuiet client
+        throw error
+      | .ok result => pure result
+    match ← awaitPromiseWithin "C4/push adapter" 30000 adapter with
+    | none =>
+      throw (IO.userError "C4/push: the adapter scenario did not finish within 30000 ms")
+    | some (.error error) => throw error
+    | some (.ok (rows, runOutcome)) =>
+      pure (c4PushRelations rows (renderPushOutcome runOutcome), runOutcome.isSome)
 
-/-- The broker selector's runtime body: one runtime, one broker and one driver
-client; the setup exchanges, then Flow, Pull and Push in sequence. -/
-private def c4Body {cap : Nat} (broker : Broker)
-    (executor : Sched.Executor LeanIn.Task.Item cap) :
-    Task.EAsync IO.Error (List Relation) := do
-  let hooks ← liftIOAsync Runtime.Hooks.new
-  let clock := Runtime.Clock.live hooks
-  let handle : Runtime.Handle Task.Item cap := Runtime.handle executor
-  let pool ← liftIOAsync (Runtime.BlockingPool.new 4)
-  let outcome ← captureIO do
-    let driver ← startClient (brokerConfig broker "c4driver")
-    let inner ← captureIO do
-      c4CreateStream driver
-      c4CreateConsumer driver "flow-worker"
-        (c4ConsumerConfig "flow-worker" c4FlowWorkSubject (some c4FlowDeliverSubject) none)
-      c4CreateConsumer driver "pull-worker"
-        (c4ConsumerConfig "pull-worker" c4PullWorkSubject none (some 1))
-      c4CreateConsumer driver "push-worker"
-        (c4ConsumerConfig "push-worker" c4PushWorkSubject (some c4PushDeliverSubject) none)
-      let flowInfo ← c4ConsumerInfoRequired driver "flow-worker"
-      let pullInfo ← c4ConsumerInfoRequired driver "pull-worker"
-      let pushInfo ← c4ConsumerInfoRequired driver "push-worker"
-      liftIOAsync (IO.println c4BrokerPinnedLine)
-      let flow ← c4FlowScenario broker driver clock handle pool
-      let pull ← c4PullScenario broker driver clock handle pool
-      let push ← c4PushScenario broker driver clock handle pool
-      let completed := flow.2 && pull.2 && push.2
-      pure ((c4ConsumerConfigRelation flowInfo pullInfo pushInfo) ::
-              flow.1 ++ pull.1 ++ push.1, completed)
-    closeQuiet driver
-    match inner with
-    | .error error => throw error
-    | .ok result => pure result
-  match outcome with
+/-- The broker selector's body: one broker, one driver client on its own worker
+lane, and the setup exchanges, then Flow, Pull and Push in sequence with each
+adapter client on a worker lane of its own. -/
+private def c4Body (broker : Broker) : IO (List Relation) := do
+  let pool ← Runtime.BlockingPool.new 4
+  let driverLane ← JetWorkerLane.start "C4/broker driver"
+  let driverOutcome : Except IO.Error ClientSession ← try
+      pure (Except.ok (← JetWorkerLane.run driverLane "C4/broker driver start" fun executor =>
+        startClient executor (brokerConfig broker "c4driver")))
+    catch error => pure (Except.error error)
+  match driverOutcome with
   | .error error => do
-    liftIOAsync (Runtime.BlockingPool.shutdown pool)
+    let _ := try driverLane.stop catch _ => pure ()
+    let _ := try Runtime.BlockingPool.shutdown pool catch _ => pure ()
     throw error
-  | .ok (relations, completed) => do
-    if completed then
-      liftIOAsync (Runtime.BlockingPool.shutdownAndWait pool)
-    else
-      liftIOAsync (Runtime.BlockingPool.shutdown pool)
-    pure relations
+  | .ok driver => do
+    let outcome : Except IO.Error (List Relation × Bool) ← try
+        let (flowInfo, pullInfo, pushInfo) ← JetWorkerLane.run driverLane "C4/broker setup" fun _ => do
+          c4CreateStream driver
+          c4CreateConsumer driver "flow-worker"
+            (c4ConsumerConfig "flow-worker" c4FlowWorkSubject (some c4FlowDeliverSubject) none)
+          c4CreateConsumer driver "pull-worker"
+            (c4ConsumerConfig "pull-worker" c4PullWorkSubject none (some 1))
+          c4CreateConsumer driver "push-worker"
+            (c4ConsumerConfig "push-worker" c4PushWorkSubject (some c4PushDeliverSubject) none)
+          let flowInfo ← c4ConsumerInfoRequired driver "flow-worker"
+          let pullInfo ← c4ConsumerInfoRequired driver "pull-worker"
+          let pushInfo ← c4ConsumerInfoRequired driver "push-worker"
+          liftIOAsync (IO.println c4BrokerPinnedLine)
+          pure (flowInfo, pullInfo, pushInfo)
+        let flow ← c4FlowScenario broker driverLane driver pool
+        let pull ← c4PullScenario broker driverLane driver pool
+        let push ← c4PushScenario broker driverLane driver pool
+        JetWorkerLane.run driverLane "C4/broker driver close" fun _ => closeQuiet driver
+        let completed := flow.2 && pull.2 && push.2
+        pure (Except.ok ((c4ConsumerConfigRelation flowInfo pullInfo pushInfo) ::
+                flow.1 ++ pull.1 ++ push.1, completed))
+      catch error => pure (Except.error error)
+    match outcome with
+    | .ok (relations, completed) => do
+      driverLane.stop
+      if completed then
+        Runtime.BlockingPool.shutdownAndWait pool
+      else
+        Runtime.BlockingPool.shutdown pool
+      pure relations
+    | .error error => do
+      let _ := try (JetWorkerLane.run driverLane "C4/broker driver close" fun _ =>
+        closeQuiet driver) catch _ => pure ()
+      let _ := try driverLane.stop catch _ => pure ()
+      let _ := try Runtime.BlockingPool.shutdown pool catch _ => pure ()
+      throw error
 
 /-- The `broker` selector: one loopback `nats-server` 2.15.3 with JetStream,
 the public stream and consumer requests, and the three public adapter runs. -/
 private def scenarioBroker : IO (List Relation) := do
-  withBroker fun broker => do
-    let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-    let outcome ←
-      try Runtime.run executor (c4Body broker executor)
-      finally stopRuntime "C4/broker"
-    match outcome with
-    | .error error => throw (IO.userError s!"C4/broker: {error}")
-    | .ok relations => pure relations
+  withBroker fun broker => c4Body broker
 
 /-! ## Selector entry points -/
 
@@ -2571,7 +2635,7 @@ private def runTryNextScenario (tag : String) (mode : Scenario) :
     IO (List Relation) := do
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
   let outcome ←
-    try Runtime.run executor (tryNextBody mode)
+    try Runtime.run executor (tryNextBody executor mode)
     finally stopRuntime tag
   match outcome with
   | .error error => throw (IO.userError s!"{tag}: {error}")

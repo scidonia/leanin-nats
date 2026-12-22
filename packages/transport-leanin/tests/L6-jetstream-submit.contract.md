@@ -10,8 +10,8 @@ keeps the application's result and the stream's acknowledgement in their own
 delivery cannot settle the outcome and a late acknowledgement cannot replace
 the deadline.
 
-Every action is a public operation: `Client.start`, `Client.subscribe`,
-`Client.publish`, `Client.request`, `Client.flush`, `Client.close`,
+Every action is a public operation: `Connection.startOn e config`, `Client.subscribe`,
+`Client.publish`, `Client.request`, `Connection.flush`, `Connection.close`,
 `Subscription.next`, `JetStream.publishWithAck` and `JetStream.submit`. The
 broker-backed contracts (`c1`, `c2`, `c4`, `c6`, `c8`) use one
 `nats-server` 2.15.3 process per run with `-js -DV`, an OS-chosen loopback port
@@ -70,8 +70,8 @@ identity.
 
 ## C2 — a successful broker acknowledgement is classified as the stored receipt
 
-- **Actor:** an application caller using public `Client.start`,
-  `JetStream.publishWithAck` and `Client.close`.
+- **Actor:** an application caller using public `Connection.startOn e config`,
+  `JetStream.publishWithAck` and `Connection.close`.
 - **Boundary:** the adapter's public result and the real loopback JetStream
   broker that stores the publish.
 - **Given:** a fresh stream `L6A_C2` capturing `l6a.c2.work`, with no prior
@@ -143,15 +143,16 @@ real acknowledgement, so a scenario that refused everything could not pass it.
 - **Actor:** an application caller that starts a client, begins
   `publishWithAck`, and closes that client after the peer confirms the request
   is pending.
-- **Boundary:** public `JetStream.publishWithAck` and `Client.close`, observed
+- **Boundary:** public `JetStream.publishWithAck` and `Connection.close`, observed
   through a controlled loopback NATS peer.
 - **Given:** the peer completes the handshake, parses the request's generated
   reply inbox and publish, and withholds its response.
 - **When:** after the peer's parsed-request event, the caller invokes public
-  `Client.close` while the publish task is still waiting.
-- **Then:** the outer task is not a typed `ClientError`; the inner result is
+  `Connection.close` while the publish task is still waiting.
+- **Then:** the outer task is not a typed `ConnectionError`; the inner result is
   exactly `.ok (.closed _)` (`c5-close-outcome`), and the peer records that the
-  client ended without an acknowledgement (`c5-connection-ended`). The caller's
+  client ended without an acknowledgement (`c5-connection-ended`), observed
+  under a bounded peer-log wait after `Connection.close` returns. The caller's
   public close is the only close trigger.
 
 **Why:** a close that reports a deadline or an outer failure tells the caller
@@ -162,7 +163,7 @@ rather than to a missing answer.
 ## C6 — submit preserves the application result and stream acknowledgement in their intended fields
 
 - **Actor:** an application submitter and its public LeanIn service responder,
-  both using `Client` APIs against one loopback JetStream broker.
+  both using the public `Connection` and `Client` APIs against one loopback JetStream broker.
 - **Boundary:** public `JetStream.submit`, the responder's public
   subscription and publish, and the broker's stored acknowledgement.
 - **Given:** fresh stream `L6A_C6` captures `l6a.c6.work`; the submitter

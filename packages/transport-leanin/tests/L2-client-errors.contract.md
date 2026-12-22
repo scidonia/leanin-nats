@@ -2,17 +2,17 @@
 
 These contracts drive the public client through controlled loopback peers and
 temporary certificates, and they observe only public results: the value
-`Client.start` returns, the value `Client.publish` returns, the value
-`Client.waitClosedDetailed` returns, and the public close/drain outcomes. A
+`Connection.startOn e config` returns, the value `Client.publish` returns, the value
+`Connection.waitClosedDetailed` returns, and the public close/drain outcomes. A
 refused TCP connection must stay a `.connect`; an established read or write that
 fails must stay a `.transport (.transport (.io _))`; a direct-TLS establishment
 failure must stay `.tls`; a malformed server frame must end as `.protocol` with
 the decoder's own reason; and a refused publish command must produce its typed
 refusal without a wire effect. The terminal result is one latched value that
-every concurrent waiter and every later call reads. `Client.waitClosedDetailed`
+every concurrent waiter and every later call reads. `Connection.waitClosedDetailed`
 replays the immutable first terminal cause; a close or drain that initiates
 finalization returns its own typed cleanup outcome; a later public
-`Client.close` replays the stored cleanup error. Other public commands invoked
+`Connection.close` replays the stored cleanup error. Other public commands invoked
 after the terminal result keep the client layer's typed `Phase.closed` refusal
 and write no bytes.
 
@@ -70,10 +70,10 @@ behavior observation.
 
 ## C15 — transport failures retain their typed layer
 
-- **Actor:** an application caller that observes public `Client.start` at a
-  refused endpoint, public `Client.start` on a healthy control endpoint, a
+- **Actor:** an application caller that observes public `Connection.startOn e config` at a
+  refused endpoint, public `Connection.startOn e config` on a healthy control endpoint, a
   public `Client.publish`, and the public terminal result from
-  `Client.waitClosedDetailed`.
+  `Connection.waitClosedDetailed`.
 - **Boundary:** the public client operations against loopback peers: a
   reserved-then-closed TCP port, a controlled plaintext peer, a reset peer that
   stops reading mid-publish, and a direct-TLS peer that retains its accepted
@@ -84,7 +84,7 @@ behavior observation.
 - **When (connect refusal):** the caller starts at the refused port, then starts
   at the healthy peer.
 - **Then (connect refusal):** the refused start returns
-  `ClientError.connect (.connect _)` and the healthy start succeeds
+  `ConnectionError.connect (.connect _)` and the healthy start succeeds
   (`c15-connect-refusal`, with the healthy start as the same-run control
   `c15-connect-control`).
 - **Given (read reset):** the controlled peer has parsed the caller's handshake
@@ -94,7 +94,7 @@ behavior observation.
   prefix, records the positive declared remainder it left unread, waits for the
   public publish to succeed, then calls `Runtime.Io.closeWait` on the accepted
   connection without a shutdown.
-- **Then (read reset):** `Client.waitClosedDetailed` returns
+- **Then (read reset):** `Connection.waitClosedDetailed` returns
   `.some (.transport (.transport (.io _)))` (`c15-read-reset`).
 - **Given (write reset):** the peer's greeting announces
   `max_payload` 33554432. The caller sends a bounded 16 MiB PUB, larger than
@@ -104,14 +104,14 @@ behavior observation.
   task still pending before releasing the peer's `Runtime.Io.closeWait`; the
   peer sends no shutdown and no `Conn.serve` wrapper.
 - **Then (write reset):** the public publish returns
-  `ClientError.transport (.transport (.io _))` (`c15-write-reset`).
+  `ConnectionError.transport (.transport (.io _))` (`c15-write-reset`).
 - **Given (TLS truncation):** a direct-TLS peer completes the plaintext
   `INFO` preface, relays the socket to the pinned child, answers the handshake,
   and retains the accepted front socket.
-- **When (TLS truncation):** only after public `Client.start` succeeded, the peer
+- **When (TLS truncation):** only after public `Connection.startOn e config` succeeded, the peer
   closes the front socket with `Runtime.Io.closeWait` and no TLS
   `close_notify`.
-- **Then (TLS truncation):** `Client.waitClosedDetailed` returns
+- **Then (TLS truncation):** `Connection.waitClosedDetailed` returns
   `.some (.transport (.transport (.io _)))` (`c15-tls-truncation`).
 - **Given (post-open setup failure):** a fresh controlled plaintext peer has
   served one healthy start and close on its first connection, recording the
@@ -159,7 +159,7 @@ behavior observation.
   the failed start's release (`c15-start-tls-pong-channel-released`).
 
 **Why (start release):** once `Channel.connect` returns, the channel belongs to
-`Client.start` until a public client is handed back. A greeting end, a handshake
+`Connection.startOn e config` until a public connection is handed back. A greeting end, a handshake
 `PONG` end, a truncated TLS handshake and a setup failure all leave the socket
 open unless every post-open error path releases it, and the peer's own read is
 where that release is observed. The natural start-error cases bind the typed
@@ -177,11 +177,11 @@ the handshake and the publish that preceded the reset.
 
 ## C16 — TLS establishment refusal remains a TLS error
 
-- **Actor:** an application caller that invokes public `Client.start` on the
+- **Actor:** an application caller that invokes public `Connection.startOn e config` on the
   same direct-TLS endpoint twice, once trusting the peer's certificate and once
   trusting an unrelated self-signed certificate, and once on a plain TCP
   endpoint in the same run.
-- **Boundary:** public `Client.start` against one loopback endpoint served by
+- **Boundary:** public `Connection.startOn e config` against one loopback endpoint served by
   sequential controlled listener passes: a direct-TLS peer for the trusted and
   untrusted TLS starts (the same host and port for both) and a plain TCP peer
   for the raw-detector control. Both record any plaintext `CONNECT` on their raw
@@ -205,7 +205,7 @@ the handshake and the publish that preceded the reset.
   shared raw-byte detector records its plaintext `CONNECT`
   (`c16-tcp-raw-connect-control`), which is the affirmative control for the
   same detector; the untrusted TLS start returns
-  `ClientError.tls (.connect _)` (`c16-tls-establishment-error`); the untrusted
+  `ConnectionError.tls (.connect _)` (`c16-tls-establishment-error`); the untrusted
   connection's peer log records the plaintext `INFO` (`c16-plaintext-info`); no
   parsed NATS `CONNECT` (`c16-no-parsed-connect`) and no raw plaintext `CONNECT`
   (`c16-no-plaintext-connect`) appear for it; and the untrusted pass's TLS peer
@@ -223,8 +223,8 @@ detectors.
 ## C17 — malformed NATS input is a typed protocol terminal
 
 - **Actor:** an application caller that waits on public
-  `Client.waitClosedDetailed` after public `Client.start` succeeded.
-- **Boundary:** public `Client.start` and `Client.waitClosedDetailed` against a
+  `Connection.waitClosedDetailed` after public `Connection.startOn e config` succeeded.
+- **Boundary:** public `Connection.startOn e config` and `Connection.waitClosedDetailed` against a
   controlled loopback peer that completes `INFO`/`CONNECT`/`PING`/`PONG` and
   then sends `BOGUS\r\n`.
 - **Given:** the public start returned the established client; the peer has
@@ -246,8 +246,8 @@ released.
 ## C18 — invalid command returns a typed refusal without a wire effect
 
 - **Actor:** an application caller that publishes a valid control subject, then
-  publishes subject `bad.>`, then calls public `Client.flush`.
-- **Boundary:** public `Client.start`, `Client.publish` and `Client.flush`
+  publishes subject `bad.>`, then calls public `Connection.flush`.
+- **Boundary:** public `Connection.startOn e config`, `Client.publish` and `Connection.flush`
   against a controlled loopback peer that parses PUB frames and the numbered
   `PING`s, and answers the flush's `PONG` when released.
 - **Given:** the peer has parsed the control PUB exactly; no later command has
@@ -255,7 +255,7 @@ released.
 - **When:** the caller publishes `bad.>` and receives its refusal, then starts a
   flush and the peer answers the barrier `PING` with `PONG`.
 - **Then:** the invalid publish returns
-  `ClientError.command (.publishSubject "bad.>")`; the flush succeeds; and in
+  `ConnectionError.command (.publishSubject "bad.>")`; the flush succeeds; and in
   that interval the peer's parsed PUB log is exactly the control PUB, with no
   PUB for `bad.>` (`c18-invalid-command-no-effect`).
 
@@ -268,16 +268,16 @@ barrier were live.
 ## C19 — the public terminal waiter preserves typed causes and clean completion
 
 - **Actor:** one or more application caller tasks that invoke only public
-  `Client.waitClosedDetailed`, plus callers that use public `Client.close`,
-  `Client.drain`, `Client.subscribe`, `Subscription.next` and `Client.publish`.
-- **Boundary:** public `Client` operations against controlled loopback peers
+  `Connection.waitClosedDetailed`, plus callers that use public `Connection.close`,
+  `Connection.drain`, `Client.subscribe`, `Subscription.next` and `Client.publish`.
+- **Boundary:** public `Connection` and `Client` operations against controlled loopback peers
   that supply a peer FIN, a malformed frame, a reset during a pending publish,
   or a clean close/drain. Every terminal read is bounded by the run's own clock.
 - **Given (peer close):** the peer answered the handshake, sends FIN with
   `Runtime.Conn.shutdown`, and arms one `Runtime.Conn.recv` on the same socket;
   the pinned shim leaves the handle open after the shutdown, so that read is the
   client EOF detector.
-- **When (peer close):** the caller awaits public `Client.waitClosedDetailed`
+- **When (peer close):** the caller awaits public `Connection.waitClosedDetailed`
   while the peer's armed read is pending.
 - **Then (peer close):** the result is `.some .peerClosed`; the peer's ordered
   log is `FIN completed` before `recv armed` before the waiter returned before
@@ -315,13 +315,13 @@ barrier were live.
   asserted.
 - **Given (clean close and drain):** the peer keeps the connection open until
   the caller's public operation, and drain receives its own `PONG`.
-- **When (clean close and drain):** the caller invokes public `Client.close` or
-  `Client.drain`.
+- **When (clean close and drain):** the caller invokes public `Connection.close` or
+  `Connection.drain`.
 - **Then (clean close and drain):** the operation succeeds, the detailed result
   is `.none`, and the peer observes an orderly EOF (`c19-clean-close`,
   `c19-clean-drain`).
 - **Given (drain channel-release failure):** a fresh client starts normally and
-  the peer answers its drain `PING`. Only around the public `Client.drain` call
+  the peer answers its drain `PING`. Only around the public `Connection.drain` call
   does the run set
   `NATS_LEANIN_CLIENT_CLOSE_TEST_MODE=inject-after-release`, clearing it in
   `finally`. The close wrapper awaits the real `Channel.close`; on success it
@@ -329,7 +329,7 @@ barrier were live.
   `OperationError.transport (.io "test-injected Channel.close failure")`, and a
   real failure is preserved unchanged.
 - **When (drain channel-release failure):** the caller invokes public
-  `Client.drain` with a 5000 ms bound and the peer releases its `PONG`.
+  `Connection.drain` with a 5000 ms bound and the peer releases its `PONG`.
 - **Then (drain channel-release failure):** drain returns
   `.error (.transport (.transport (.io "test-injected Channel.close
   failure")))` within 5000 ms (`c19-drain-close-error-reported`); the detailed
@@ -339,10 +339,10 @@ barrier were live.
 - **Given (drain effect failure):** a fresh client starts normally against a
   fresh controlled loopback peer that completes the greeting and remains
   read-capable. A caller task signals its launch immediately before public
-  `Client.waitClosedDetailed` and is observed still pending after 100 ms; the
+  `Connection.waitClosedDetailed` and is observed still pending after 100 ms; the
   drain's own flush send fails with the fixed typed
   `.transport (.transport (.io "test-injected drain effect failure"))`.
-- **When (drain effect failure):** the caller invokes public `Client.drain` with
+- **When (drain effect failure):** the caller invokes public `Connection.drain` with
   a 5000 ms bound.
 - **Then (drain effect failure):** drain returns that same typed failure
   (`c19-drain-effect-primary-error-control`), the parked waiter returns `.some`
@@ -352,7 +352,7 @@ barrier were live.
   `Channel.close` and is then reported as the fixed typed
   `.transport (.transport (.io "test-injected Channel.close failure"))`.
 - **When (drain effect and channel-release failure):** the caller invokes public
-  `Client.drain` with a 5000 ms bound while the waiter is parked.
+  `Connection.drain` with a 5000 ms bound while the waiter is parked.
 - **Then (drain effect and channel-release failure):** drain returns the
   channel-release failure (`c19-drain-effect-cleanup-error-reported`), the
   waiter still returns the drain-effect cause
@@ -368,11 +368,11 @@ barrier were live.
   driver's release; after release it performs the real close and reports the
   same fixed typed error.
 - **When (background close channel-release failure):** the caller has parked
-  `Client.waitClosedDetailed`; the peer's ordered log records `FIN completed`,
+  `Connection.waitClosedDetailed`; the peer's ordered log records `FIN completed`,
   then `recv armed`, then the wait returns `.some .peerClosed`, then `close
-  gate entered`. While the gate holds, the caller starts public `Client.close`
+  gate entered`. While the gate holds, the caller starts public `Connection.close`
   and the run observes it pending for 100 ms, then releases the gate; after the
-  peer observes the client EOF, the caller invokes `Client.close` again.
+  peer observes the client EOF, the caller invokes `Connection.close` again.
 - **Then (background close channel-release failure):** the held close returns
   `.error (.transport (.transport (.io "test-injected Channel.close
   failure")))`, and the later close returns the same stored error
@@ -403,8 +403,8 @@ binds it to the mailbox end.
 
 - **Actor:** an application caller that publishes a valid control subject and
   later invokes public `Client.publish` after the client has ended.
-- **Boundary:** public `Client.start`, `Client.publish` and
-  `Client.waitClosedDetailed` against controlled loopback peers that record the
+- **Boundary:** public `Connection.startOn e config`, `Client.publish` and
+  `Connection.waitClosedDetailed` against controlled loopback peers that record the
   caller's parsed PUBs, any raw post-terminal bytes and the client's true EOF.
   A separate `HalfClosePeer` control connection runs the same `collect`
   detector as the transport case.
@@ -424,7 +424,7 @@ binds it to the mailbox end.
 - **When (protocol terminal):** after the typed `.protocol` result and the peer
   EOF, the caller publishes a valid subject.
 - **Then (protocol terminal):** the publish returns
-  `ClientError.command (.phase (.closed (some reason)))` where `reason` is the
+  `ConnectionError.command (.phase (.closed (some reason)))` where `reason` is the
   same protocol reason the detailed wait returned; the peer's parsed PUB log is
   exactly the control PUB (`c20-protocol-terminal-phase-refusal`, with the typed
   result and peer log as `c20-protocol-terminal-result`,
@@ -438,7 +438,7 @@ binds it to the mailbox end.
   `.some .peerClosed` and the armed read returns `none`, the caller publishes a
   valid subject.
 - **Then (transport terminal):** the publish returns
-  `ClientError.command (.phase (.closed (some "the peer closed the
+  `ConnectionError.command (.phase (.closed (some "the peer closed the
   connection")))`; the peer's parsed PUB log remains exactly the control PUB and
   the target log contains no `post-terminal bytes` event
   (`c20-transport-terminal-phase-refusal`, with the typed result, peer EOF, and

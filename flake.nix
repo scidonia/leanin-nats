@@ -1,40 +1,42 @@
 {
-  description = "nats-lean — a NATS client written in Lean 4";
+  description = "leanin-nats — a NATS client and service library written in Lean 4";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    # The `sc-http-lean` v0.20.0 release commit supplies the `http` package
-    # `transport-leanin` uses for its WebSocket codecs. It is a plain source
-    # tree (no flake) so the sandbox check can place each package at the path
-    # Lake is told to use, without a network fetch.
+    # The `sc-http-lean` v0.25.0 release commit (efa698e8, the merge commit the
+    # annotated tag dereferences to) supplies the root `http` package and the
+    # sibling `«transport-leanin»` and `«websocket-leanin»` sub-packages that
+    # carry the WebSocket connection layer (`WebSocketLeanin`) over the LeanIn
+    # carrier. It is a plain source tree (no flake) so the sandbox check can
+    # place the whole tree at the path Lake is told to use, without a network
+    # fetch.
     sc-http-lean = {
-      url = "github:scidonia/sc-http-lean/2f16f23d66283cea27d0a53a0206b89c156cc0bb";
+      url = "github:scidonia/sc-http-lean/efa698e8a5fb8b757a9ee7c09100e88311d090e6";
       flake = false;
     };
     # The verified TLS session the LeanIn carrier uses: the shared `sc_tls`
-    # v0.6.0 at the revision `packages/transport-leanin` resolves. A plain
-    # source tree (no flake), so the offline check can place it at each root's
-    # override path.
-    sc-tls-lean-v06 = {
-      url = "github:scidonia/sc-tls-lean/de0adf131e4ee262e2ec9777b2f5fe9084857970";
+    # v0.7.0 at the commit the tag dereferences to. A plain source tree (no
+    # flake), so the offline check can place it at each root's override path.
+    sc-tls-lean-v07 = {
+      url = "github:scidonia/sc-tls-lean/bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472";
       flake = false;
     };
-    # The LeanIn runtime, pinned to the v0.18.0 release commit. LeanIn v0.18.0
+    # The LeanIn runtime, pinned to the v0.26.0 release commit. LeanIn v0.26.0
     # declares no `sc_tls` dependency of its own; `packages/transport-leanin`
-    # therefore declares `sc_tls` v0.6.0 directly, at the revision
-    # `sc-tls-lean-v06` above names. This root-flake input is a separate
+    # therefore declares `sc_tls` v0.7.0 directly, at the revision
+    # `sc-tls-lean-v07` above names. This root-flake input is a separate
     # declaration from the package's Lake dependency, and its revision is
     # maintained independently. It is a plain source tree (no flake); Lake
     # resolves the package dependency into that package's own `.lake/packages`
     # directory.
     leanin = {
-      url = "github:scidonia/leanin/1fabec32967773c64c25278cb3880c9136f84d5d";
+      url = "github:scidonia/leanin/8e75510b78165c89c7d1f1207c4e1de42dc093f8";
       flake = false;
     };
   };
 
   outputs =
-    { self, nixpkgs, sc-http-lean, sc-tls-lean-v06, leanin }:
+    { self, nixpkgs, sc-http-lean, sc-tls-lean-v07, leanin }:
     let
       lib = nixpkgs.lib;
       # aarch64-linux is deliberately absent: nixpkgs builds Lean from source
@@ -48,14 +50,16 @@
       # `lean-toolchain` names the same version, so a `lake` invocation inside
       # the shell never has to fetch a toolchain of its own. The core has no
       # Lake dependencies; `packages/transport-leanin` declares the shared
-      # `sc_tls` v0.6.0 session, whose OpenSSL bridge this shell's compiler and
-      # OpenSSL build, and also declares `http` and `leanin` as git
-      # dependencies: outside Nix, a `lake` invocation resolves each pin and
-      # fetches it into that package's own `.lake/packages` directory. The dev
-      # shell fetches none itself — Nix fetches the flake's own pinned copies
-      # when it evaluates the flake — and the offline check stages those copies
-      # at the same paths and writes each package's override file, because it
-      # runs without network. Nothing is served from a build cache.
+      # `sc_tls` v0.7.0 session, whose OpenSSL bridge this shell's compiler and
+      # OpenSSL build, and also declares `http`, `«transport-leanin»`,
+      # `«websocket-leanin»` (the three packages of the pinned `sc-http-lean`
+      # tree) and `leanin` as git dependencies: outside Nix, a `lake`
+      # invocation resolves each pin and fetches it into that package's own
+      # `.lake/packages` directory. The dev shell fetches none itself — Nix
+      # fetches the flake's own pinned copies when it evaluates the flake — and
+      # the offline check stages those copies and writes each package's
+      # override file, because it runs without network. Nothing is served from
+      # a build cache.
       shellPackages =
         pkgs: with pkgs; [
           leanPackages.lean4
@@ -89,7 +93,7 @@
       # `nix flake check` sets `NATS_LEAN_SANDBOX=1`, builds the core and the
       # packages under test, and runs the pure checks in a sandbox: the core
       # suite, the auth and auth-nkey package suites and checks, the auth-nkey
-      # pure checks and flow contract, the transport-leanin package and its
+      # pure checks and flow contract, the leanin-nats-transport package and its
       # contract drivers, and every example package's build. The live example
       # scenarios (echo, JetStream echo, KV, object, admin, service,
       # jetstream-queue, jetstream-push-window, service-micro and jetstream-dlq)
@@ -106,7 +110,7 @@
       # rather than waiting for someone to run the gate by hand.
       check =
         pkgs:
-        pkgs.runCommand "nats-lean-check"
+        pkgs.runCommand "leanin-nats-check"
           {
             nativeBuildInputs = with pkgs; [
               leanPackages.lean4
@@ -131,22 +135,29 @@
             cp -r ${self} src
             chmod -R u+w src
             # The check runs without network. `packages/transport-leanin` and
-            # every example pin `http`, `leanin` and `sc_tls` as git
-            # dependencies, so the same sources are committed as flake inputs
-            # and placed where the sandbox-only override files point Lake at
-            # them. Every destination is cleared first so no build can read a
-            # stale seed. The packages' own manifests stay normal git pins for
-            # builds outside Nix; the overrides live only here and are never
-            # committed.
+            # every example pin `http`, `«transport-leanin»`,
+            # `«websocket-leanin»` (the three packages of the pinned
+            # `sc-http-lean` tree), `leanin` and `sc_tls` as git dependencies,
+            # so the same sources are committed as flake inputs and placed
+            # where the sandbox-only override files point Lake at them. Each
+            # root's `.lake/packages/sc-http-lean` holds the whole pinned tree
+            # once, so the sub-packages' sibling path requirements (the root
+            # `http` package at `../..` and `«transport-leanin»` at
+            # `../transport-leanin`) resolve inside it. Every destination is
+            # cleared first so no build can read a stale seed. The packages'
+            # own manifests stay normal git pins for builds outside Nix; the
+            # overrides live only here and are never committed.
             leanin_packages=src/packages/transport-leanin/.lake/packages
             mkdir -p "$leanin_packages"
-            rm -rf "$leanin_packages/http" "$leanin_packages/leanin" \
-                   "$leanin_packages/sc_tls"
-            cp -r ${sc-http-lean} "$leanin_packages/http"
+            rm -rf "$leanin_packages/sc-http-lean" \
+                   "$leanin_packages/http" "$leanin_packages/transport-leanin" \
+                   "$leanin_packages/websocket-leanin" \
+                   "$leanin_packages/leanin" "$leanin_packages/sc_tls"
+            cp -r ${sc-http-lean} "$leanin_packages/sc-http-lean"
             cp -r ${leanin} "$leanin_packages/leanin"
-            cp -r ${sc-tls-lean-v06} "$leanin_packages/sc_tls"
-            chmod -R u+w "$leanin_packages/http" "$leanin_packages/leanin" \
-                         "$leanin_packages/sc_tls"
+            cp -r ${sc-tls-lean-v07} "$leanin_packages/sc_tls"
+            chmod -R u+w "$leanin_packages/sc-http-lean" \
+                         "$leanin_packages/leanin" "$leanin_packages/sc_tls"
             cat > src/packages/transport-leanin/.lake/package-overrides.json <<'EOF'
             {"version": "1.3.0",
              "packages": [
@@ -156,7 +167,23 @@
                 "manifestFile": null,
                 "inherited": false,
                 "type": "path",
-                "dir": ".lake/packages/http",
+                "dir": ".lake/packages/sc-http-lean",
+                "copy": false},
+               {"name": "«transport-leanin»",
+                "scope": "",
+                "configFile": "lakefile.lean",
+                "manifestFile": null,
+                "inherited": false,
+                "type": "path",
+                "dir": ".lake/packages/sc-http-lean/packages/transport-leanin",
+                "copy": false},
+               {"name": "«websocket-leanin»",
+                "scope": "",
+                "configFile": "lakefile.lean",
+                "manifestFile": null,
+                "inherited": false,
+                "type": "path",
+                "dir": ".lake/packages/sc-http-lean/packages/websocket-leanin",
                 "copy": false},
                {"name": "leanin",
                 "scope": "",
@@ -177,17 +204,20 @@
             EOF
             # Every example reaches the transport through
             # `packages/transport-leanin`, and each example is its own Lake
-            # workspace. Stage the three inherited packages and the override
+            # workspace. Stage the five inherited packages and the override
             # entry for each example root.
             stage_leanin_deps() {
               root="$1"
               mkdir -p "$root/.lake/packages"
-              rm -rf "$root/.lake/packages/http" "$root/.lake/packages/leanin" \
-                     "$root/.lake/packages/sc_tls"
-              cp -r ${sc-http-lean} "$root/.lake/packages/http"
+              rm -rf "$root/.lake/packages/sc-http-lean" \
+                     "$root/.lake/packages/http" \
+                     "$root/.lake/packages/transport-leanin" \
+                     "$root/.lake/packages/websocket-leanin" \
+                     "$root/.lake/packages/leanin" "$root/.lake/packages/sc_tls"
+              cp -r ${sc-http-lean} "$root/.lake/packages/sc-http-lean"
               cp -r ${leanin} "$root/.lake/packages/leanin"
-              cp -r ${sc-tls-lean-v06} "$root/.lake/packages/sc_tls"
-              chmod -R u+w "$root/.lake/packages/http" \
+              cp -r ${sc-tls-lean-v07} "$root/.lake/packages/sc_tls"
+              chmod -R u+w "$root/.lake/packages/sc-http-lean" \
                            "$root/.lake/packages/leanin" \
                            "$root/.lake/packages/sc_tls"
               cat > "$root/.lake/package-overrides.json" <<'EOF'
@@ -199,7 +229,23 @@
                   "manifestFile": null,
                   "inherited": false,
                   "type": "path",
-                  "dir": ".lake/packages/http",
+                  "dir": ".lake/packages/sc-http-lean",
+                  "copy": false},
+                 {"name": "«transport-leanin»",
+                  "scope": "",
+                  "configFile": "lakefile.lean",
+                  "manifestFile": null,
+                  "inherited": false,
+                  "type": "path",
+                  "dir": ".lake/packages/sc-http-lean/packages/transport-leanin",
+                  "copy": false},
+                 {"name": "«websocket-leanin»",
+                  "scope": "",
+                  "configFile": "lakefile.lean",
+                  "manifestFile": null,
+                  "inherited": false,
+                  "type": "path",
+                  "dir": ".lake/packages/sc-http-lean/packages/websocket-leanin",
                   "copy": false},
                  {"name": "leanin",
                   "scope": "",
@@ -240,7 +286,7 @@
     {
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
-          name = "nats-lean";
+          name = "leanin-nats";
 
           packages = shellPackages pkgs;
 
@@ -250,7 +296,7 @@
             # every module from source, which is what makes a build here
             # reproducible from the flake alone.
             export LAKE_NO_CACHE=1
-            printf 'nats-lean: %s\n' "$(lean --version)"
+            printf 'leanin-nats: %s\n' "$(lean --version)"
           '';
         };
       });

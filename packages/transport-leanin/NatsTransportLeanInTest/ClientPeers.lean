@@ -148,7 +148,8 @@ partial def SilentPeer.serve (p : SilentPeer) (hooks : Runtime.Hooks) :
 /-! ## The PONG-gated handshake peers
 
 The startup contract binds the peer's parsed `CONNECT` and `PING` to the same
-public `Client.start` return, so the peer that answers the handshake has to be
+public `Connection.startOn` return on its worker executor, so the peer that answers
+the handshake has to be
 controlled: it sends the greeting, parses the two commands, and withholds the
 `PONG` until the driver has observed that `start` is still parked. The plain
 peer speaks TCP; the direct-TLS peer sends its plaintext greeting and then
@@ -234,11 +235,17 @@ touches its handles. -/
 private def finishPeerServing (listener : Runtime.Listener)
     (conns : Task.Registry (Except IO.Error Unit))
     (events : List EventPromise) (serve : Task.EAsync IO.Error Unit)
-    (stop : Task.Join Unit) (cleanup : IO Unit := pure ()) :
+    (stop : Task.Join Unit) (cleanup : IO Unit := pure ())
+    (beforeCancel : IO Unit := pure ()) :
     Task.EAsync IO.Error Unit := do
   let accept ← Task.MonadAsync.spawn serve
   let stopToken ← peerLiftIO (Task.Cancel.new : IO Task.Cancel)
   Task.EAsync.ofAsync (Task.Async.await (show Task.Task Unit from ⟨stop, stopToken⟩))
+  let beforeCancelFailure ←
+    try
+      peerLiftIO beforeCancel
+      pure (none : Option IO.Error)
+    catch error => pure (some error)
   -- The owner's abort sets `acceptStopped` and fails a parked accept through
   -- this owner's route; the close then retires the native listener.
   let abortFailure ←
@@ -282,6 +289,9 @@ private def finishPeerServing (listener : Runtime.Listener)
   | some error => throw error
   | none => do
     let failures : List String :=
+      (match beforeCancelFailure with
+       | some error => [s!"the peer's stop wake failed: {error}"]
+       | none => []) ++
       (match abortFailure with
        | some error => [s!"the listener's accept abort failed: {error}"]
        | none => []) ++
@@ -368,7 +378,7 @@ private partial def PongPeer.handleLines (p : PongPeer) (hooks : Runtime.Hooks)
     else if line == "PING" then do
       peerLiftIO (p.log.note "PING parsed")
       p.pinged.resolve
-      Runtime.awaitPromiseE hooks p.gate
+      Runtime.Leaf.awaitPromiseE hooks p.gate
       match ← captureAs (Runtime.Conn.send conn hooks peerPongLine) with
       | .ok () => peerLiftIO (p.log.note "PONG send completed")
       | .error _ => pure ()
@@ -542,7 +552,7 @@ private def TlsPongPeer.bounded (p : TlsPongPeer) (hooks : Runtime.Hooks)
     (clock : Runtime.Clock) (milliseconds : Nat) (operation : String) (act : IO α) :
     Task.EAsync IO.Error (Option α) := do
   let job := Runtime.spawnBlockingE p.pool hooks act
-  match ← Task.EAsync.ofAsync (Runtime.withTimeout clock
+  match ← Task.EAsync.ofAsync (Runtime.Time.withTimeout clock
       (Std.Time.Millisecond.Offset.ofNat milliseconds) job) with
   | none => pure none
   | some (.ok value) => pure (some value)
@@ -762,7 +772,7 @@ private partial def TlsPongPeer.scanChild (p : TlsPongPeer) (hooks : Runtime.Hoo
     else if line == "PING" then do
       peerLiftIO (p.log.note "PING parsed")
       p.pinged.resolve
-      Runtime.awaitPromiseE hooks p.gate
+      Runtime.Leaf.awaitPromiseE hooks p.gate
       peerLiftIO (p.pongPending.set true)
       TlsPongPeer.writePong p hooks clock child
     else
@@ -832,10 +842,15 @@ private def splitLine (buffer : String) : Option (String × String) :=
   | first :: rest => some (first, String.intercalate "\r\n" rest)
   | [] => none
 
-/-- The subject and declared payload length of a `PUB` command line. -/
+/-- The subject and declared payload length of a `PUB` command line, with the
+reply subject when the line names one. -/
 private def pubHeader? (line : String) : Option (String × Nat) :=
   match line.splitOn " " with
   | ["PUB", subject, sizeText] =>
+    match sizeText.toNat? with
+    | some size => some (subject, size)
+    | none => none
+  | ["PUB", subject, _, sizeText] =>
     match sizeText.toNat? with
     | some size => some (subject, size)
     | none => none
@@ -1593,7 +1608,7 @@ body's stop watchdog, never an observation the scenario's `Then` reads. -/
 private def releasedBoundedRecv (clock : Runtime.Clock) (hooks : Runtime.Hooks)
     (conn : Runtime.Conn) : Task.EAsync IO.Error (Option (Option ByteArray)) := do
   match ← Task.EAsync.ofAsync
-      (Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 20)
+      (Runtime.Time.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 20)
         (Runtime.Conn.recv conn hooks 4096)) with
   | none => pure none
   | some (.ok bytes) => pure (some bytes)
@@ -2020,7 +2035,7 @@ private def TlsPeer.bounded (p : TlsPeer) (hooks : Runtime.Hooks)
     (clock : Runtime.Clock) (milliseconds : Nat) (operation : String) (act : IO α) :
     Task.EAsync IO.Error (Option α) := do
   let job := Runtime.spawnBlockingE p.pool hooks act
-  match ← Task.EAsync.ofAsync (Runtime.withTimeout clock
+  match ← Task.EAsync.ofAsync (Runtime.Time.withTimeout clock
       (Std.Time.Millisecond.Offset.ofNat milliseconds) job) with
   | none => pure none
   | some (.ok value) => pure (some value)
@@ -2280,7 +2295,7 @@ private partial def ProtocolPeer.readLoop (p : ProtocolPeer) (hooks : Runtime.Ho
 completed. -/
 private def ProtocolPeer.sendBogusWhenAsked (p : ProtocolPeer) (hooks : Runtime.Hooks)
     (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
-  Runtime.awaitPromiseE hooks p.bogus
+  Runtime.Leaf.awaitPromiseE hooks p.bogus
   match ← captureAs (Runtime.Conn.send conn hooks bogusFrame) with
   | .ok () => peerLiftIO (p.log.note "BOGUS sent")
   | .error _ => peerLiftIO (p.log.note "BOGUS send failed")
@@ -2390,7 +2405,7 @@ private partial def HalfClosePeer.collect (p : HalfClosePeer) (hooks : Runtime.H
 /-- Shut the write side down, arm the read, and collect until the client ends. -/
 private def HalfClosePeer.finishAndArm (p : HalfClosePeer) (hooks : Runtime.Hooks)
     (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
-  Runtime.awaitPromiseE hooks p.finish
+  Runtime.Leaf.awaitPromiseE hooks p.finish
   match ← captureAs (Runtime.Conn.shutdown conn hooks) with
   | .ok () => peerLiftIO (p.log.note "FIN completed")
   | .error _ => peerLiftIO (p.log.note "FIN failed")
@@ -2466,7 +2481,7 @@ def HalfClosePeer.serveUntil (p : HalfClosePeer) (hooks : Runtime.Hooks)
 
 /-! ## The start-error peer
 
-The `Client.start` cleanup contracts need a peer that serves a healthy
+The `Connection.startOn` worker-connection cleanup contracts need a peer that serves a healthy
 start/close as the positive control on its first connection and one natural
 startup failure on its second. Both connections report the client's end with
 the same `EOF observed` entry, so the control and the failed start are read
@@ -2812,7 +2827,7 @@ no Close frame or close handshake), a refused Upgrade, or an Upgrade whose
 greeting is withheld. The plaintext peers bind a loopback `Runtime.Listener` and
 speak RFC 6455 themselves; the secure peers relay the accepted socket to one
 pinned `openssl s_server` child, whose decrypted stream carries the same frames.
-The peers are fixtures: nats-lean's production client still delegates framing to
+The peers are fixtures: leanin-nats's production client still delegates framing to
 LeanIn and owns no RFC 6455 code.
 
 **A peer records only what it parsed.** Every event is appended to the peer's
@@ -3388,7 +3403,7 @@ private def WssPeer.bounded (p : WssPeer) (hooks : Runtime.Hooks)
     (clock : Runtime.Clock) (milliseconds : Nat) (operation : String) (act : IO α) :
     Task.EAsync IO.Error (Option α) := do
   let job := Runtime.spawnBlockingE p.pool hooks act
-  match ← Task.EAsync.ofAsync (Runtime.withTimeout clock
+  match ← Task.EAsync.ofAsync (Runtime.Time.withTimeout clock
       (Std.Time.Millisecond.Offset.ofNat milliseconds) job) with
   | none => pure none
   | some (.ok value) => pure (some value)
@@ -3492,7 +3507,7 @@ private partial def WssPeer.dialChild (p : WssPeer) (hooks : Runtime.Hooks)
         (LeanIn.Net.Tcp.connectHost "127.0.0.1" p.childPort)) with
     | .error _ => do
       Task.EAsync.ofAsync
-        (Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat 10))
+        (Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat 10))
       WssPeer.dialChild p hooks clock (attempts - 1)
     | .ok client =>
       match ← captureAs (peerLiftTransport (LeanIn.Net.Tcp.claim client)) with
@@ -3524,7 +3539,7 @@ private partial def wsPacedSend (hooks : Runtime.Hooks) (clock : Runtime.Clock)
     | .error error => throw error
     | .ok () => do
       Task.EAsync.ofAsync
-        (Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat wssPaceMs))
+        (Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat wssPaceMs))
       wsPacedSend hooks clock sink rest
 
 /-- Forward the caller's ciphertext to the child, one record at a time. -/
@@ -3817,7 +3832,7 @@ binds the retained `SUB` and the replayed `PUB` to the later replacement and
 requires the failed replacement to have sent none. The fixtures reuse this
 module's loopback, certificate, relay, frame and command helpers; no broker or
 non-loopback service is involved, and the only time source the client reads is
-the contract's own `Client.Testing.RecoveryClock`. -/
+the contract's own `Connection.Testing.RecoveryClock`. -/
 
 /-- One NATS command a reconnect peer parsed, tagged with its connection. -/
 structure ReconnectCommand where
@@ -3947,7 +3962,7 @@ private def ReconnectPeer.boundedIO (p : ReconnectPeer) (hooks : Runtime.Hooks)
     (clock : Runtime.Clock) (milliseconds : Nat) (operation : String) (act : IO α) :
     Task.EAsync IO.Error (Option α) := do
   let job := Runtime.spawnBlockingE p.pool hooks act
-  match ← Task.EAsync.ofAsync (Runtime.withTimeout clock
+  match ← Task.EAsync.ofAsync (Runtime.Time.withTimeout clock
       (Std.Time.Millisecond.Offset.ofNat milliseconds) job) with
   | none => pure none
   | some (.ok value) => pure (some value)
@@ -3990,7 +4005,7 @@ private partial def reconnectDialChild (hooks : Runtime.Hooks) (clock : Runtime.
         (LeanIn.Net.Tcp.connectHost "127.0.0.1" port)) with
     | .error _ => do
       Task.EAsync.ofAsync
-        (Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat 10))
+        (Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat 10))
       reconnectDialChild hooks clock port (attempts - 1)
     | .ok client =>
       match ← captureAs (peerLiftTransport (LeanIn.Net.Tcp.claim client)) with
@@ -4415,6 +4430,617 @@ partial def ReconnectPeer.serve (p : ReconnectPeer) (hooks : Runtime.Hooks)
     (clock : Runtime.Clock) : Task.EAsync IO.Error Unit :=
   ReconnectPeer.serveFrom p hooks clock 0
 
+/-! ### The worker-carrier reconnect peer
+
+One loopback listener for the worker-lane reconnect and carrier contracts. It
+accepts several connections, greets each one with the fixed `INFO` (or withholds
+a replacement's greeting behind a driver gate), parses the connection-tagged
+NATS commands, answers `PING` with `PONG`, and records when the client ends an
+accepted connection. The initial connection withholds the third `PING`'s `PONG`
+and drops the connection; later connections serve the replay and the final
+flush. The direct-TLS and secure-WebSocket peers terminate TLS in pinned
+`openssl s_server` children started with a run-generated certificate, and a
+secure-WebSocket replacement holds its greeting until the driver releases it. -/
+
+inductive WorkerCarrierScheme where
+  | tcp
+  | tls
+  | wss
+  deriving Repr, BEq
+
+/-- One NATS command the worker-carrier peer parsed, tagged with its connection. -/
+structure WorkerCarrierCommand where
+  /-- The zero-based accepted connection the command arrived on. -/
+  connection : Nat
+  /-- The command name. -/
+  kind : String
+  /-- The subject a `SUB` or `PUB` named. -/
+  subject : Option String := none
+  /-- The sid a `SUB` or `UNSUB` named. -/
+  sid : Option String := none
+  /-- The payload a `PUB` carried. -/
+  payload : Option ByteArray := none
+  deriving BEq
+
+/-- What the worker-carrier peer observed across its accepted connections. -/
+structure WorkerCarrierObservation where
+  /-- How many connections the listener accepted. -/
+  accepted : Nat := 0
+  /-- Every parsed command, in arrival order across connections. -/
+  commands : List WorkerCarrierCommand := []
+  /-- Whether the initial session withheld a `PONG` and dropped the carrier. -/
+  dropped : Bool := false
+  /-- The connections whose TLS handshake completed. -/
+  tlsCompleted : List Nat := []
+  /-- The connections that received the peer's greeting. -/
+  greeted : List Nat := []
+  /-- The connections whose client end was observed. -/
+  eofConnections : List Nat := []
+
+/-- One loopback listener for a worker-lane reconnect or carrier contract. -/
+structure WorkerCarrierPeer where
+  scheme : WorkerCarrierScheme
+  /-- Whether a replacement's greeting waits for the driver's gate. -/
+  holdReplacementGreeting : Bool
+  listener : Runtime.Listener
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
+  cert : System.FilePath
+  key : System.FilePath
+  /-- The accept-key derivation the WebSocket peer answers the Upgrade with. -/
+  acceptKey : String → String
+  log : EventLog
+  state : Std.Mutex WorkerCarrierObservation
+  pool : Runtime.BlockingPool
+  children : Std.Mutex (Array (IO Unit))
+  /-- The loopback ports reserved for this peer's secure-WebSocket children. -/
+  reserved : Std.Mutex (List UInt16)
+  /-- The gate that releases a held replacement greeting. -/
+  greetingGate : EventPromise
+  /-- The accepted connection handlers and relays, drained when the peer stops. -/
+  conns : Task.Registry (Except IO.Error Unit)
+
+/-- The data-only view of the worker-carrier peer's run. -/
+structure WorkerCarrierPeerView where
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
+  log : EventLog
+  state : Std.Mutex WorkerCarrierObservation
+  /-- The gate that releases a held replacement greeting. -/
+  greetingGate : EventPromise
+
+/-- Bind one worker-carrier listener. Nothing is served until `serve` runs. -/
+def WorkerCarrierPeer.startAt (scheme : WorkerCarrierScheme)
+    (holdReplacementGreeting : Bool) (cert key : System.FilePath)
+    (acceptKey : String → String) : IO WorkerCarrierPeer := do
+  let reserved ←
+    if scheme == .wss then do
+      let first ← reserveClosedLoopbackPort
+      let second ← reserveClosedLoopbackPort
+      let third ← reserveClosedLoopbackPort
+      let fourth ← reserveClosedLoopbackPort
+      pure [first, second, third, fourth]
+    else pure ([] : List UInt16)
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ClientPeers: the worker-carrier peer was bound to an IPv6 address")
+  return { scheme, holdReplacementGreeting, listener, port, cert, key, acceptKey,
+           log := ← EventLog.new, state := ← Std.Mutex.new {},
+           pool := ← Runtime.BlockingPool.new 4,
+           children := ← Std.Mutex.new (#[] : Array (IO Unit)),
+           reserved := ← Std.Mutex.new reserved,
+           greetingGate := ← EventPromise.new,
+           conns := ← Task.Registry.new }
+
+/-- Bind a plaintext worker-carrier reconnect listener. -/
+def WorkerCarrierPeer.startTcp (holdReplacementGreeting : Bool)
+    (acceptKey : String → String) : IO WorkerCarrierPeer :=
+  WorkerCarrierPeer.startAt .tcp holdReplacementGreeting "" "" acceptKey
+
+/-- Bind a direct-TLS worker-carrier listener. -/
+def WorkerCarrierPeer.startTls (holdReplacementGreeting : Bool)
+    (cert key : System.FilePath) (acceptKey : String → String) : IO WorkerCarrierPeer :=
+  WorkerCarrierPeer.startAt .tls holdReplacementGreeting cert key acceptKey
+
+/-- Bind a secure-WebSocket worker-carrier listener. -/
+def WorkerCarrierPeer.startWss (holdReplacementGreeting : Bool)
+    (cert key : System.FilePath) (acceptKey : String → String) : IO WorkerCarrierPeer :=
+  WorkerCarrierPeer.startAt .wss holdReplacementGreeting cert key acceptKey
+
+/-- The peer's ordered event log so far. -/
+def WorkerCarrierPeer.events (p : WorkerCarrierPeer) : IO (List String) := p.log.read
+
+/-- The peer's parsed observation so far. -/
+def WorkerCarrierPeer.observation (p : WorkerCarrierPeer) : IO WorkerCarrierObservation :=
+  p.state.atomically do return (← get)
+
+/-- The view the run reads while the peer serves on its own loop. -/
+def WorkerCarrierPeer.view (p : WorkerCarrierPeer) : WorkerCarrierPeerView :=
+  { port := p.port, log := p.log, state := p.state, greetingGate := p.greetingGate }
+
+/-- The view's ordered event log so far. -/
+def WorkerCarrierPeerView.events (p : WorkerCarrierPeerView) : IO (List String) :=
+  p.log.read
+
+/-- The view's parsed observation so far. -/
+def WorkerCarrierPeerView.observation (p : WorkerCarrierPeerView) :
+    IO WorkerCarrierObservation :=
+  p.state.atomically do return (← get)
+
+/-- Release a held replacement greeting. Only the first release has an effect. -/
+def WorkerCarrierPeerView.releaseGreeting (p : WorkerCarrierPeerView) : IO Unit :=
+  IO.Promise.resolve (.ok ()) p.greetingGate
+
+private def WorkerCarrierPeer.registerChild (p : WorkerCarrierPeer) (kill : IO Unit) :
+    IO Unit :=
+  p.children.atomically do set ((← get).push kill)
+
+/-- Kill every child and stop the peer's blocking pool. -/
+def WorkerCarrierPeer.shutdown (p : WorkerCarrierPeer) : IO Unit := do
+  let kills ← p.children.atomically do
+    let ks ← get
+    set (#[] : Array (IO Unit))
+    return ks
+  for kill in kills do
+    try kill catch _ => pure ()
+  Runtime.BlockingPool.shutdown p.pool
+
+private def WorkerCarrierPeer.recordAccepted (p : WorkerCarrierPeer) : IO Nat := do
+  p.state.atomically do
+    let s ← get
+    let index := s.accepted
+    set { s with accepted := s.accepted + 1 }
+    return index
+
+private def WorkerCarrierPeer.noteCommand (p : WorkerCarrierPeer)
+    (command : WorkerCarrierCommand) : IO Unit := do
+  p.state.atomically do
+    let s ← get
+    set { s with commands := s.commands ++ [command] }
+
+private def WorkerCarrierPeer.markGreeted (p : WorkerCarrierPeer) (index : Nat) :
+    IO Unit := do
+  p.state.atomically do
+    let s ← get
+    if s.greeted.contains index then pure ()
+    else set { s with greeted := s.greeted ++ [index] }
+
+private def WorkerCarrierPeer.markTlsComplete (p : WorkerCarrierPeer) (index : Nat) :
+    IO Unit := do
+  p.state.atomically do
+    let s ← get
+    if s.tlsCompleted.contains index then pure ()
+    else set { s with tlsCompleted := s.tlsCompleted ++ [index] }
+
+private def WorkerCarrierPeer.markDropped (p : WorkerCarrierPeer) : IO Unit := do
+  p.state.atomically do
+    let s ← get
+    set { s with dropped := true }
+
+private def WorkerCarrierPeer.markEof (p : WorkerCarrierPeer) (index : Nat) :
+    IO Unit := do
+  let first ← p.state.atomically do
+    let s ← get
+    if s.eofConnections.contains index then pure false
+    else
+      set { s with eofConnections := s.eofConnections ++ [index] }
+      pure true
+  if first then p.log.note "EOF observed"
+
+/-- Record the client end of an accepted connection unless the peer is dropping it. -/
+private def WorkerCarrierPeer.recordEof (p : WorkerCarrierPeer) (index : Nat)
+    (suppress : IO.Ref Bool) : IO Unit := do
+  if !(← suppress.get) then p.markEof index
+
+private partial def workerCarrierConsume (p : WorkerCarrierPeer) (index : Nat)
+    (buffer : String) (pending : Option (String × Nat)) (pings : Nat)
+    (respond abort : Task.EAsync IO.Error Unit) :
+    Task.EAsync IO.Error (String × Option (String × Nat) × Nat × Bool) := do
+  match pending with
+  | some (subject, size) =>
+    if buffer.length < size + 2 then
+      pure (buffer, some (subject, size), pings, false)
+    else
+      let payload := String.ofList (buffer.toList.take size)
+      let rest := String.ofList (buffer.toList.drop (size + 2))
+      peerLiftIO (p.noteCommand { connection := index, kind := "PUB",
+                                  subject := some subject,
+                                  payload := some payload.toUTF8 })
+      workerCarrierConsume p index rest none pings respond abort
+  | none =>
+    match splitLine buffer with
+    | none => pure (buffer, none, pings, false)
+    | some (line, rest) =>
+      if line.startsWith "CONNECT " then do
+        peerLiftIO (p.noteCommand { connection := index, kind := "CONNECT" })
+        workerCarrierConsume p index rest none pings respond abort
+      else if line.startsWith "SUB " then do
+        match line.splitOn " " with
+        | ["SUB", subject, sid] =>
+          peerLiftIO (p.noteCommand { connection := index, kind := "SUB",
+                                      subject := some subject, sid := some sid })
+        | ["SUB", subject, _, sid] =>
+          peerLiftIO (p.noteCommand { connection := index, kind := "SUB",
+                                      subject := some subject, sid := some sid })
+        | _ => peerLiftIO (p.noteCommand { connection := index, kind := "SUB" })
+        workerCarrierConsume p index rest none pings respond abort
+      else if line.startsWith "UNSUB " then do
+        match line.splitOn " " with
+        | ["UNSUB", sid] =>
+          peerLiftIO (p.noteCommand { connection := index, kind := "UNSUB",
+                                      sid := some sid })
+        | ["UNSUB", sid, _] =>
+          peerLiftIO (p.noteCommand { connection := index, kind := "UNSUB",
+                                      sid := some sid })
+        | _ => peerLiftIO (p.noteCommand { connection := index, kind := "UNSUB" })
+        workerCarrierConsume p index rest none pings respond abort
+      else if line == "PING" then do
+        peerLiftIO (p.noteCommand { connection := index, kind := "PING" })
+        if index == 0 && pings == 2 then do
+          peerLiftIO (p.markDropped)
+          peerLiftIO (p.log.note s!"connection {index} dropped")
+          abort
+          pure (rest, none, pings, true)
+        else do
+          respond
+          workerCarrierConsume p index rest none (pings + 1) respond abort
+      else if line == "PONG" then do
+        peerLiftIO (p.noteCommand { connection := index, kind := "PONG" })
+        workerCarrierConsume p index rest none pings respond abort
+      else if line.startsWith "PUB " then
+        match pubHeader? line with
+        | some (subject, size) =>
+          workerCarrierConsume p index rest (some (subject, size)) pings respond abort
+        | none =>
+          workerCarrierConsume p index rest none pings respond abort
+      else
+        workerCarrierConsume p index rest none pings respond abort
+
+/-! #### The plaintext worker-carrier session -/
+
+private partial def workerCarrierTcpRead (p : WorkerCarrierPeer) (hooks : Runtime.Hooks)
+    (index : Nat) (conn : Runtime.Conn) (suppress : IO.Ref Bool) (buffer : String)
+    (pending : Option (String × Nat)) (pings : Nat) : Task.EAsync IO.Error Unit := do
+  let respond : Task.EAsync IO.Error Unit := do
+    let _ ← captureAs (Runtime.Conn.send conn hooks peerPongLine)
+    pure ()
+  let abort : Task.EAsync IO.Error Unit := do
+    peerLiftIO (suppress.set true)
+    reconnectClose conn
+  match ← workerCarrierConsume p index buffer pending pings respond abort with
+  | (rest, pending', pings', aborted) =>
+    if aborted then pure ()
+    else
+      match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
+      | .error _ => peerLiftIO (p.recordEof index suppress)
+      | .ok none => peerLiftIO (p.recordEof index suppress)
+      | .ok (some bytes) =>
+        workerCarrierTcpRead p hooks index conn suppress
+          (rest ++ (String.fromUTF8? bytes).getD "") pending' pings'
+
+private def workerCarrierTcpServe (p : WorkerCarrierPeer) (hooks : Runtime.Hooks)
+    (index : Nat) (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  let suppress ← peerLiftIO (IO.mkRef false)
+  if p.holdReplacementGreeting && index == 1 then
+    Runtime.Leaf.awaitPromiseE hooks p.greetingGate
+  match ← captureAs (Runtime.Conn.send conn hooks peerInfoLine) with
+  | .error _ => pure ()
+  | .ok () => do
+    peerLiftIO (p.markGreeted index)
+    peerLiftIO (p.log.note s!"connection {index} greeted")
+    workerCarrierTcpRead p hooks index conn suppress "" none 0
+
+/-! #### The direct-TLS worker-carrier session -/
+
+/-- Forward the caller's bytes to the TLS child and note the caller's end unless
+the peer is dropping the connection itself. -/
+private partial def workerCarrierRelayForward (p : WorkerCarrierPeer)
+    (hooks : Runtime.Hooks) (index : Nat) (suppress : IO.Ref Bool)
+    (front backend : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  match ← captureAs (Runtime.Conn.recv front hooks 65536) with
+  | .error _ => peerLiftIO (p.recordEof index suppress)
+  | .ok none => do
+    peerLiftIO (p.recordEof index suppress)
+    try Runtime.Conn.shutdown backend hooks catch _ => pure ()
+  | .ok (some bytes) =>
+    match ← captureAs (Runtime.Conn.send backend hooks bytes) with
+    | .error _ => pure ()
+    | .ok () => workerCarrierRelayForward p hooks index suppress front backend
+
+private def workerCarrierStartTlsChild (p : WorkerCarrierPeer) :
+    IO (Option (IO.Process.Child childStdio)) := do
+  try
+    let child ← IO.Process.spawn {
+      cmd := "openssl"
+      args := #["s_server", "-accept", "127.0.0.1:0", "-tls1_3",
+                "-ciphersuites", "TLS_AES_256_GCM_SHA384",
+                "-cert", p.cert.toString, "-key", p.key.toString]
+      stdin := .piped
+      stdout := .piped
+      stderr := .null }
+    p.registerChild (do try child.kill catch _ => pure ())
+    return some child
+  catch error => do
+    p.log.note s!"the TLS child could not start: {error}"
+    return none
+
+/-- Run one bounded blocking-pool action for a child pipe under the live clock. -/
+private def taskBound (p : WorkerCarrierPeer) (hooks : Runtime.Hooks)
+    (clock : Runtime.Clock) (milliseconds : Nat) (operation : String) (act : IO α) :
+    Task.EAsync IO.Error (Option α) := do
+  let job := Runtime.spawnBlockingE p.pool hooks act
+  match ← Task.EAsync.ofAsync (Runtime.Time.withTimeout clock
+      (Std.Time.Millisecond.Offset.ofNat milliseconds) job) with
+  | none => pure none
+  | some (.ok value) => pure (some value)
+  | some (.error error) => throw (IO.userError s!"{operation}: {error}")
+
+private partial def workerCarrierTlsRead (p : WorkerCarrierPeer)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock) (index : Nat)
+    (front : Runtime.Conn) (child : IO.Process.Child childStdio)
+    (suppress : IO.Ref Bool) (buffer : String) (pending : Option (String × Nat))
+    (pings : Nat) : Task.EAsync IO.Error Unit := do
+  let kill : IO Unit := do try child.kill catch _ => pure ()
+  let respond : Task.EAsync IO.Error Unit := do
+    match ← taskBound p hooks clock 20000 "the TLS child's PONG write" (do
+        child.stdin.write tlsPongLine
+        child.stdin.flush) with
+    | _ => pure ()
+  let abort : Task.EAsync IO.Error Unit := do
+    peerLiftIO (suppress.set true)
+    reconnectClose front
+    peerLiftIO kill
+  match ← taskBound p hooks clock 20000 "the TLS child's line" (childLine child.stdout) with
+  | none => peerLiftIO kill
+  | some none => do
+    peerLiftIO kill
+    peerLiftIO (p.recordEof index suppress)
+  | some (some line) =>
+    if line.startsWith "CIPHER is " then
+      peerLiftIO (p.markTlsComplete index)
+    let text := buffer ++ line ++ "\r\n"
+    match ← workerCarrierConsume p index text pending pings respond abort with
+    | (rest, pending', pings', aborted) =>
+      if aborted then pure ()
+      else workerCarrierTlsRead p hooks clock index front child suppress rest pending' pings'
+
+private def workerCarrierTlsServe (p : WorkerCarrierPeer) (hooks : Runtime.Hooks)
+    (clock : Runtime.Clock) (index : Nat) (front : Runtime.Conn) :
+    Task.EAsync IO.Error Unit := do
+  let suppress ← peerLiftIO (IO.mkRef false)
+  if p.holdReplacementGreeting && index == 1 then
+    Runtime.Leaf.awaitPromiseE hooks p.greetingGate
+  match ← captureAs (Runtime.Conn.send front hooks peerInfoLine) with
+  | .error _ => reconnectClose front
+  | .ok () => do
+    peerLiftIO (p.markGreeted index)
+    peerLiftIO (p.log.note s!"connection {index} greeted")
+    match ← peerLiftIO (workerCarrierStartTlsChild p) with
+    | none => reconnectClose front
+    | some child =>
+      match ← taskBound p hooks clock 20000 "the TLS child's announcement"
+          (readAcceptPort child.stdout 64) with
+      | none => do
+        peerLiftIO (do try child.kill catch _ => pure ())
+        reconnectClose front
+      | some (.error _) => do
+        peerLiftIO (do try child.kill catch _ => pure ())
+        reconnectClose front
+      | some (.ok port) =>
+        match ← reconnectDialChild hooks clock port 100 with
+        | none => do
+          peerLiftIO (do try child.kill catch _ => pure ())
+          reconnectClose front
+        | some backend => do
+          let forward ← Task.MonadAsync.spawn
+            (workerCarrierRelayForward p hooks index suppress front backend)
+          let backward ← Task.MonadAsync.spawn
+            (reconnectRelayBackward hooks front backend)
+          peerLiftIO (Task.Registry.add p.conns forward)
+          peerLiftIO (Task.Registry.add p.conns backward)
+          workerCarrierTlsRead p hooks clock index front child suppress "" none 0
+
+/-! #### The secure-WebSocket worker-carrier session -/
+
+private structure WorkerCarrierWssChild where
+  child : IO.Process.Child wssChildStdio
+  keep : IO.FS.Handle
+  port : UInt16
+  kill : IO Unit
+
+private def WorkerCarrierPeer.startWssChild (p : WorkerCarrierPeer) :
+    IO (Option WorkerCarrierWssChild) := do
+  try
+    let reservedPort ← p.reserved.atomically do
+      let ports ← get
+      match ports with
+      | port :: rest => do
+        set rest
+        return some port
+      | [] => return none
+    let childPort ← match reservedPort with
+      | some port => pure port
+      | none => throw (IO.userError "ClientPeers: no reserved child port was left")
+    let fifoDir ← IO.FS.createTempDir
+    let fifo := fifoDir / "stdin"
+    let made ← IO.Process.output { cmd := "mkfifo", args := #[fifo.toString] }
+    if made.exitCode != 0 then
+      throw (IO.userError s!"ClientPeers: mkfifo exited {made.exitCode}")
+    let keep ← IO.FS.Handle.mk fifo .readWrite
+    let command :=
+      "exec openssl s_server -quiet -naccept 1 -accept " ++
+        s!"127.0.0.1:{childPort} -tls1_3 -ciphersuites TLS_AES_256_GCM_SHA384 " ++
+        s!"-cert '{p.cert}' -key '{p.key}' < '{fifo}'"
+    let child ← (IO.Process.spawn {
+      cmd := "bash"
+      args := #["-c", command]
+      stdin := .null
+      stdout := .piped
+      stderr := .null } : IO (IO.Process.Child wssChildStdio))
+    let kill : IO Unit := do
+      try child.kill catch _ => pure ()
+      try IO.FS.removeFile fifo catch _ => pure ()
+      try IO.FS.removeDirAll fifoDir catch _ => pure ()
+    p.registerChild kill
+    return some { child, keep, port := childPort, kill }
+  catch error => do
+    p.log.note s!"the secure WebSocket child could not start: {error}"
+    return none
+
+private partial def workerCarrierWssForward (p : WorkerCarrierPeer)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock) (index : Nat)
+    (suppress : IO.Ref Bool) (source sink : Runtime.Conn) (pending : ByteArray) :
+    Task.EAsync IO.Error Unit := do
+  let rest ← wsPacedSend hooks clock sink pending
+  match ← captureAs (Runtime.Conn.recv source hooks 65536) with
+  | .error _ => peerLiftIO (p.recordEof index suppress)
+  | .ok none => do
+    peerLiftIO (p.recordEof index suppress)
+    try Runtime.Conn.shutdown sink hooks catch _ => pure ()
+  | .ok (some bytes) =>
+    workerCarrierWssForward p hooks clock index suppress source sink (rest ++ bytes)
+
+private partial def workerCarrierWssFrames (p : WorkerCarrierPeer)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock) (index : Nat)
+    (front : Runtime.Conn) (wc : WorkerCarrierWssChild) (suppress : IO.Ref Bool)
+    (pending : IO.Ref ByteArray) (commands : IO.Ref String)
+    (pendingPub : Option (String × Nat)) (pings : Nat) : Task.EAsync IO.Error Unit := do
+  let abortNow : Task.EAsync IO.Error Unit := do
+    peerLiftIO (suppress.set true)
+    reconnectClose front
+    peerLiftIO wc.kill
+  let buffer ← Task.EAsync.ofAsync (Task.Async.ofIO pending.get)
+  match wsDecodeFrame buffer with
+  | .error message => do
+    peerLiftIO (p.log.note s!"frame decode failed: {message}")
+    abortNow
+  | .ok none =>
+    match ← taskBound p hooks clock 20000 "the TLS child's byte"
+        (wc.child.stdout.read 1) with
+    | none => abortNow
+    | some chunk =>
+      if chunk.isEmpty then do
+        peerLiftIO (p.recordEof index suppress)
+        reconnectClose front
+        peerLiftIO wc.kill
+      else do
+        peerLiftIO (pending.set (buffer ++ chunk))
+        workerCarrierWssFrames p hooks clock index front wc suppress pending commands
+          pendingPub pings
+  | .ok (some (frame, rest)) => do
+    peerLiftIO (pending.set rest)
+    match frame.opcode with
+    | 0x8 => do
+      peerLiftIO (p.log.note "close frame observed")
+      match ← taskBound p hooks clock 20000 "the close answer write"
+          (do wc.keep.write (wsServerFrame 0x8 true frame.payload); wc.keep.flush) with
+      | _ => pure ()
+      workerCarrierWssFrames p hooks clock index front wc suppress pending commands
+        pendingPub pings
+    | 0x9 => do
+      match ← taskBound p hooks clock 20000 "the pong frame write"
+          (do wc.keep.write (wsServerFrame 0xA true frame.payload); wc.keep.flush) with
+      | _ => pure ()
+      workerCarrierWssFrames p hooks clock index front wc suppress pending commands
+        pendingPub pings
+    | 0xA =>
+      workerCarrierWssFrames p hooks clock index front wc suppress pending commands
+        pendingPub pings
+    | _ => do
+      let current ← Task.EAsync.ofAsync (Task.Async.ofIO commands.get)
+      let respond : Task.EAsync IO.Error Unit := do
+        match ← taskBound p hooks clock 20000 "the PONG frame write"
+            (do wc.keep.write reconnectPongFrame; wc.keep.flush) with
+        | _ => pure ()
+      match ← workerCarrierConsume p index (current ++ bytesText frame.payload)
+          pendingPub pings respond abortNow with
+      | (remaining, pending', pings', aborted) => do
+        peerLiftIO (commands.set remaining)
+        if aborted then pure ()
+        else
+          workerCarrierWssFrames p hooks clock index front wc suppress pending commands
+            pending' pings'
+
+private def workerCarrierWssServe (p : WorkerCarrierPeer) (hooks : Runtime.Hooks)
+    (clock : Runtime.Clock) (index : Nat) (front : Runtime.Conn) :
+    Task.EAsync IO.Error Unit := do
+  let suppress ← peerLiftIO (IO.mkRef false)
+  match ← peerLiftIO (p.startWssChild) with
+  | none => do
+    peerLiftIO (p.log.note "the secure WebSocket child could not start")
+    reconnectClose front
+  | some wc =>
+    match ← reconnectDialChild hooks clock wc.port 100 with
+    | none => do
+      peerLiftIO wc.kill
+      reconnectClose front
+    | some backend => do
+      let forward ← Task.MonadAsync.spawn
+        (workerCarrierWssForward p hooks clock index suppress front backend ByteArray.empty)
+      let backward ← Task.MonadAsync.spawn (wsForward hooks backend front)
+      peerLiftIO (Task.Registry.add p.conns forward)
+      peerLiftIO (Task.Registry.add p.conns backward)
+      match ← taskBound p hooks clock 20000 "the upgrade head read"
+          (wsReadChildHead wc.child.stdout ByteArray.empty) with
+      | none => do
+        peerLiftIO wc.kill
+        reconnectClose front
+      | some (.error message) => do
+        peerLiftIO (p.log.note message)
+        peerLiftIO wc.kill
+        reconnectClose front
+      | some (.ok (head, restHead)) =>
+        peerLiftIO (p.markTlsComplete index)
+        peerLiftIO (p.log.note s!"connection {index} TLS complete")
+        match wsHeaderField (bytesText head) "sec-websocket-key" with
+        | none => do
+          peerLiftIO (p.log.note "upgrade request carried no key")
+          peerLiftIO wc.kill
+          reconnectClose front
+        | some key =>
+          match ← taskBound p hooks clock 20000 "the 101 write"
+              (do wc.keep.write (ws101Response p.acceptKey key); wc.keep.flush) with
+          | _ => pure ()
+          if p.holdReplacementGreeting && index == 1 then
+            Runtime.Leaf.awaitPromiseE hooks p.greetingGate
+          match ← taskBound p hooks clock 20000 "the greeting write"
+              (do wc.keep.write (wsServerFrame 0x2 true wsInfoLine); wc.keep.flush) with
+          | _ => pure ()
+          peerLiftIO (p.markGreeted index)
+          peerLiftIO (p.log.note s!"connection {index} greeted")
+          let pending ← Task.EAsync.ofAsync (Task.Async.ofIO (IO.mkRef restHead))
+          let commands ← Task.EAsync.ofAsync (Task.Async.ofIO (IO.mkRef ""))
+          workerCarrierWssFrames p hooks clock index front wc suppress pending commands
+            none 0
+
+private partial def WorkerCarrierPeer.serveFrom (p : WorkerCarrierPeer)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock) (index : Nat) :
+    Task.EAsync IO.Error Unit := do
+  let conn ← Runtime.Listener.accept p.listener hooks
+  let acceptedIndex ← peerLiftIO (p.recordAccepted)
+  peerLiftIO (p.log.note s!"connection {acceptedIndex} accepted")
+  let handler ← Task.MonadAsync.spawn
+    (match p.scheme with
+     | .tcp => workerCarrierTcpServe p hooks acceptedIndex conn
+     | .tls => workerCarrierTlsServe p hooks clock acceptedIndex conn
+     | .wss => workerCarrierWssServe p hooks clock acceptedIndex conn)
+  peerLiftIO (Task.Registry.add p.conns handler)
+  WorkerCarrierPeer.serveFrom p hooks clock (index + 1)
+
+/-- **Serve until the runtime stops.** One accept at a time; each connection's
+body is spawned so the next accept is already pending while it is open. -/
+partial def WorkerCarrierPeer.serve (p : WorkerCarrierPeer) (hooks : Runtime.Hooks)
+    (clock : Runtime.Clock) : Task.EAsync IO.Error Unit :=
+  WorkerCarrierPeer.serveFrom p hooks clock 0
+
+/-- Serve the worker-carrier peer until the run releases it. -/
+def WorkerCarrierPeer.serveUntil (p : WorkerCarrierPeer) (hooks : Runtime.Hooks)
+    (stop : Task.Join Unit) : Task.EAsync IO.Error Unit :=
+  finishPeerServing p.listener p.conns [p.greetingGate]
+    (p.serve hooks (Runtime.Clock.live hooks)) stop p.shutdown
+
 /-! ### The reconnect-controls peer
 
 The `L6` and `L7` contract drives one public client through the initial-retry
@@ -4809,6 +5435,295 @@ partial def TlsRelay.serve (p : TlsRelay) (hooks : Runtime.Hooks) :
     (p.fronts.atomically do set ((← get) ++ [front])))
   let _ ← Task.MonadAsync.spawn (p.serveConnection hooks front)
   p.serve hooks
+
+/-! ## The worker-lane peer
+
+A plaintext loopback peer for the worker identity and handle-pinning contracts.
+It accepts several concurrent connections, greets each with the fixed `INFO`
+line, parses `CONNECT`, `PING`, `PUB`, `SUB` and `UNSUB`, answers every `PING`
+with `PONG`, can send one scripted `MSG` frame on a named connection when the
+harness requests it, and records each connection's end when its read side
+observes end of stream or a read failure. Every event is appended to one
+ordered list tagged with the zero-based accepted connection it belongs to, at
+the moment the peer learned it. -/
+
+/-- One event the worker peer learned, bound to its accepted connection. -/
+structure WorkerEvent where
+  /-- The zero-based accepted connection the event belongs to. -/
+  connection : Nat
+  /-- The event kind: `accepted`, `greeted`, a parsed NATS command, `MSG`, or
+  `ended`. -/
+  kind : String
+  /-- The subject a `SUB` or `PUB` named. -/
+  subject : Option String := none
+  /-- The sid a `SUB`, `UNSUB` or `MSG` named. -/
+  sid : Option String := none
+  /-- The payload text a `PUB` or sent `MSG` carried, or the read failure text
+  for an `ended` event. -/
+  payload : Option String := none
+  deriving Repr, BEq
+
+/-- What the worker peer observed across its accepted connections. -/
+structure WorkerObservation where
+  /-- How many connections the listener accepted. -/
+  accepted : Nat := 0
+  /-- The ordered connection-tagged event list. -/
+  events : List WorkerEvent := []
+  deriving Repr
+
+/-- One scripted message the run asked the worker peer to send. -/
+structure WorkerPeerRequest where
+  /-- The accepted connection the message is sent on. -/
+  connection : Nat
+  /-- The subject the `MSG` names. -/
+  subject : String
+  /-- The sid the `MSG` names. -/
+  sid : String
+  /-- The message payload. -/
+  payload : ByteArray
+  /-- Resolved once the peer's transport send completed or failed. -/
+  completion : IO.Promise (Except IO.Error Unit)
+
+/-- The scripted-message queue, its wake cell and the observable event state
+shared between the peer's loop and the run's view. -/
+structure WorkerPeerMailbox where
+  requests : List WorkerPeerRequest := []
+  wake : EventPromise
+
+/-- The peer's shared state: its parsed observation and message mailbox. -/
+structure WorkerPeerControl where
+  state : Std.Mutex WorkerObservation
+  mailbox : Std.Mutex WorkerPeerMailbox
+
+/-- One loopback listener that accepts several concurrent connections. -/
+structure WorkerPeer where
+  listener : Runtime.Listener
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
+  log : EventLog
+  control : WorkerPeerControl
+  /-- The accepted connection handlers, awaited when the peer stops. -/
+  conns : Task.Registry (Except IO.Error Unit)
+
+/-- The data-only view of the worker peer's run. -/
+structure WorkerPeerView where
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
+  log : EventLog
+  control : WorkerPeerControl
+
+/-- Bind a loopback listener on an ephemeral port. Nothing is served until
+`serve` runs. -/
+def WorkerPeer.start : IO WorkerPeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ClientPeers: the worker peer was bound to an IPv6 address")
+  let wake ← EventPromise.new
+  let control : WorkerPeerControl :=
+    { state := ← Std.Mutex.new {},
+      mailbox := ← Std.Mutex.new { requests := [], wake := wake } }
+  return { listener, port, log := ← EventLog.new, control,
+           conns := ← Task.Registry.new }
+
+/-- The peer's parsed observation so far. -/
+def WorkerPeer.observation (p : WorkerPeer) : IO WorkerObservation :=
+  p.control.state.atomically do return (← get)
+
+/-- The peer's ordered event log so far. -/
+def WorkerPeer.events (p : WorkerPeer) : IO (List String) := p.log.read
+
+/-- The view the run reads while the peer serves on its own loop. -/
+def WorkerPeer.view (p : WorkerPeer) : WorkerPeerView :=
+  { port := p.port, log := p.log, control := p.control }
+
+/-- The view's parsed observation so far. -/
+def WorkerPeerView.observation (p : WorkerPeerView) : IO WorkerObservation :=
+  p.control.state.atomically do return (← get)
+
+/-- The view's ordered event log so far. -/
+def WorkerPeerView.events (p : WorkerPeerView) : IO (List String) := p.log.read
+
+/-- How many connections the peer accepted so far. -/
+def WorkerPeerView.acceptedCount (p : WorkerPeerView) : IO Nat :=
+  p.control.state.atomically do return (← get).accepted
+
+/-- Ask the peer to send one scripted `MSG` frame on `connection` and await the
+peer's transport-send completion. Any number of requests may be queued. -/
+def WorkerPeerView.requestMessage (p : WorkerPeerView) (connection : Nat)
+    (subject sid : String) (payload : ByteArray) : IO Unit := do
+  let completion ← IO.Promise.new (α := Except IO.Error Unit)
+  let request : WorkerPeerRequest :=
+    { connection := connection, subject := subject, sid := sid, payload := payload,
+      completion := completion }
+  let freshWake ← EventPromise.new
+  let previousWake ← p.control.mailbox.atomically do
+    let box ← get
+    set { box with requests := box.requests ++ [request], wake := freshWake }
+    return box.wake
+  IO.Promise.resolve (.ok ()) previousWake
+  match ← IO.wait completion.result? with
+  | some (.ok ()) => pure ()
+  | some (.error error) => throw error
+  | none =>
+    throw (IO.userError "ClientPeers: the worker peer did not complete its scripted MSG send")
+
+/-- Resolve the mailbox wake cell and fail every pending scripted send, so no
+sender handler or waiting run outlives the peer's teardown. -/
+def WorkerPeerControl.cancelWake (c : WorkerPeerControl) : IO Unit := do
+  let (wake, pending) ← c.mailbox.atomically do
+    let box ← get
+    set { box with requests := [] }
+    pure (box.wake, box.requests)
+  for request in pending do
+    IO.Promise.resolve
+      (.error (IO.userError "the peer stopped before the scripted message was sent"))
+      request.completion
+  wake.cancel
+
+private def WorkerPeer.recordAccepted (p : WorkerPeer) : IO Nat := do
+  p.control.state.atomically do
+    let s ← get
+    let index := s.accepted
+    let event : WorkerEvent := { connection := index, kind := "accepted" }
+    set { s with accepted := s.accepted + 1, events := s.events ++ [event] }
+    return index
+
+private def WorkerPeer.record (p : WorkerPeer) (connection : Nat) (kind : String)
+    (subject : Option String := none) (sid : Option String := none)
+    (payload : Option String := none) : IO Unit := do
+  p.control.state.atomically do
+    let s ← get
+    let event : WorkerEvent :=
+      { connection := connection, kind := kind, subject := subject, sid := sid,
+        payload := payload }
+    set { s with events := s.events ++ [event] }
+
+private def workerPayloadText (payload : ByteArray) : String :=
+  (String.fromUTF8? payload).getD ""
+
+private partial def workerConsume (p : WorkerPeer) (index : Nat) (conn : Runtime.Conn)
+    (hooks : Runtime.Hooks) (buffer : String)
+    (pending : Option (String × Nat)) :
+    Task.EAsync IO.Error (String × Option (String × Nat)) := do
+  match pending with
+  | some (subject, size) =>
+    if buffer.length < size + 2 then
+      pure (buffer, some (subject, size))
+    else
+      let payload := String.ofList (buffer.toList.take size)
+      let rest := String.ofList (buffer.toList.drop (size + 2))
+      peerLiftIO (WorkerPeer.record p index "PUB" (some subject) none (some payload))
+      workerConsume p index conn hooks rest none
+  | none =>
+    match splitLine buffer with
+    | none => pure (buffer, none)
+    | some (line, rest) =>
+      if line.startsWith "CONNECT " then do
+        peerLiftIO (WorkerPeer.record p index "CONNECT")
+        workerConsume p index conn hooks rest none
+      else if line == "PING" then do
+        peerLiftIO (WorkerPeer.record p index "PING")
+        let _ ← captureAs (Runtime.Conn.send conn hooks peerPongLine)
+        workerConsume p index conn hooks rest none
+      else if line == "PONG" then do
+        peerLiftIO (WorkerPeer.record p index "PONG")
+        workerConsume p index conn hooks rest none
+      else if line.startsWith "SUB " then do
+        match line.splitOn " " with
+        | ["SUB", subject, sid] =>
+          peerLiftIO (WorkerPeer.record p index "SUB" (some subject) (some sid))
+        | ["SUB", subject, _, sid] =>
+          peerLiftIO (WorkerPeer.record p index "SUB" (some subject) (some sid))
+        | _ => peerLiftIO (WorkerPeer.record p index "SUB")
+        workerConsume p index conn hooks rest none
+      else if line.startsWith "UNSUB " then do
+        match line.splitOn " " with
+        | ["UNSUB", sid] =>
+          peerLiftIO (WorkerPeer.record p index "UNSUB" none (some sid))
+        | ["UNSUB", sid, _] =>
+          peerLiftIO (WorkerPeer.record p index "UNSUB" none (some sid))
+        | _ => peerLiftIO (WorkerPeer.record p index "UNSUB")
+        workerConsume p index conn hooks rest none
+      else if line.startsWith "PUB " then
+        match pubHeader? line with
+        | some (subject, size) =>
+          workerConsume p index conn hooks rest (some (subject, size))
+        | none => workerConsume p index conn hooks rest none
+      else
+        workerConsume p index conn hooks rest none
+
+private partial def workerRead (p : WorkerPeer) (index : Nat) (conn : Runtime.Conn)
+    (hooks : Runtime.Hooks) (buffer : String)
+    (pending : Option (String × Nat)) : Task.EAsync IO.Error Unit := do
+  match ← workerConsume p index conn hooks buffer pending with
+  | (rest, pending') =>
+    match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
+    | .error error =>
+      peerLiftIO (WorkerPeer.record p index "ended" none none (some (toString error)))
+    | .ok none =>
+      peerLiftIO (WorkerPeer.record p index "ended")
+    | .ok (some bytes) =>
+      workerRead p index conn hooks
+        (rest ++ (String.fromUTF8? bytes).getD "") pending'
+
+private def listDropAt {α : Type} : Nat → List α → List α
+  | _, [] => []
+  | 0, _ :: rest => rest
+  | n + 1, head :: rest => head :: listDropAt n rest
+
+private partial def workerSendWhenAsked (p : WorkerPeer) (index : Nat)
+    (conn : Runtime.Conn) (hooks : Runtime.Hooks) : Task.EAsync IO.Error Unit := do
+  let pick ← peerLiftIO (p.control.mailbox.atomically do
+    let box ← get
+    let indexed := box.requests.zipIdx
+    match indexed.find? (fun (request, _) => request.connection == index) with
+    | some (request, position) =>
+      set { box with requests := listDropAt position box.requests }
+      pure (Sum.inl request)
+    | none => pure (Sum.inr box.wake))
+  match pick with
+  | .inl request =>
+    match ← captureAs (Runtime.Conn.send conn hooks
+        (serverMsg request.subject request.sid request.payload)) with
+    | .ok () => do
+      peerLiftIO (WorkerPeer.record p index "MSG" (some request.subject) (some request.sid)
+        (some (workerPayloadText request.payload)))
+      peerLiftIO (IO.Promise.resolve (.ok ()) request.completion)
+    | .error error =>
+      peerLiftIO (IO.Promise.resolve (.error error) request.completion)
+    workerSendWhenAsked p index conn hooks
+  | .inr wake =>
+    Runtime.Leaf.awaitPromiseE hooks wake
+    workerSendWhenAsked p index conn hooks
+
+private def workerServeConnection (p : WorkerPeer) (index : Nat)
+    (conn : Runtime.Conn) (hooks : Runtime.Hooks) : Task.EAsync IO.Error Unit := do
+  match ← captureAs (Runtime.Conn.send conn hooks peerInfoLine) with
+  | .error error =>
+    peerLiftIO (WorkerPeer.record p index "ended" none none (some (toString error)))
+  | .ok () => do
+    peerLiftIO (WorkerPeer.record p index "greeted")
+    let sender ← Task.MonadAsync.spawn (workerSendWhenAsked p index conn hooks)
+    peerLiftIO (Task.Registry.add p.conns sender)
+    workerRead p index conn hooks "" none
+
+/-- **Serve until the runtime stops.** One accept at a time; each connection's
+body is spawned so the next accept is already pending while it is open. -/
+partial def WorkerPeer.serve (p : WorkerPeer) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit := do
+  let conn ← Runtime.Listener.accept p.listener hooks
+  let index ← peerLiftIO (WorkerPeer.recordAccepted p)
+  let handler ← Task.MonadAsync.spawn (workerServeConnection p index conn hooks)
+  peerLiftIO (Task.Registry.add p.conns handler)
+  p.serve hooks
+
+/-- Serve the worker peer until the run releases it. -/
+def WorkerPeer.serveUntil (p : WorkerPeer) (hooks : Runtime.Hooks) (stop : Task.Join Unit) :
+    Task.EAsync IO.Error Unit :=
+  finishPeerServing p.listener p.conns [] (p.serve hooks) stop (pure ())
+    p.control.cancelWake
 
 end NatsTransportLeanInTest.ClientPeers
 

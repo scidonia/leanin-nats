@@ -8,11 +8,11 @@ defaultTargets = ["JetStreamKv"]
 # the LeanIn transport for the socket.  It imports only published modules, and
 # the transport stays in the example rather than in the core client.
 [[require]]
-name = "nats"
+name = "leanin-nats"
 path = "../.."
 
 [[require]]
-name = "transport-leanin"
+name = "leanin-nats-transport"
 path = "../../packages/transport-leanin"
 
 [[lean_lib]]

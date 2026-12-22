@@ -1,6 +1,6 @@
 # The public LeanIn client over verified WebSocket
 
-Three contracts drive `Nats.Transport.LeanIn.Client` over `Endpoint.wss` from
+Three contracts drive `Nats.Transport.LeanIn.Connection` over `Endpoint.wss` from
 the application caller's side. One starts, publishes and flushes through a real
 loopback `nats-server` 2.15.3 TLS WebSocket listener whose certificate the run
 generated and the client verifies; one observes a post-handshake stream cut
@@ -8,7 +8,7 @@ without a TLS `close_notify`; and one holds the Upgrade after TLS while a fake
 clock advances, then completes the Upgrade while the peer withholds the NATS
 greeting.
 
-Every action is a public `Client` operation. The real broker is one process per
+Every action is a public `Connection` or `Client` operation. The real broker is one process per
 success contract with a temporary configuration, an OS-chosen loopback port, a
 debug/trace log, and a certificate signed by a run-generated authority. The
 controlled peer of the truncation and greeting contracts is a loopback listener
@@ -32,8 +32,12 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client wss'
 ```
 
-The greeting-deadline contract passes `HarnessClock` as `Client.start`'s
-optional clock. The client uses that clock only for the greeting budget that
+The `wss://` carrier's worker-connection behavior is covered by WC8b in
+`L2-client-tls.contract.md`, run through that document's `worker-carriers`
+selector.
+
+The greeting-deadline contract passes `HarnessClock` as `Connection.startOn`'s
+optional clock. The connection uses that clock only for the greeting budget that
 begins after `Channel.connect`; the TLS handshake and the WebSocket Upgrade run
 on their own live clocks below the client. The peer completes TLS and parses
 the Upgrade request, then holds the 101; while it is held the driver advances
@@ -46,9 +50,9 @@ that clock; no WebSocket Close-frame response or close handshake is promised.
 
 ## WSS1 — publication and flush through a verified listener
 
-- **Actor:** an application caller using public `Client.start`, `Client.publish`,
-  `Client.flush` and `Client.close`.
-- **Boundary:** public `Client.start` with
+- **Actor:** an application caller using public `Connection.startOn e config`, `Client.publish`,
+  `Connection.flush` and `Connection.close`.
+- **Boundary:** public `Connection.startOn e config` with
   `endpoint = .wss "127.0.0.1" <port> { caFile := some <run CA> }` and
   `connectTimeoutMs = 5000`, then the same client's publish, flush and release,
   audited through the broker's own debug/trace log.
@@ -58,7 +62,7 @@ that clock; no WebSocket Close-frame response or close handshake is promised.
   connection and every command it parsed.
 - **When:** the caller starts the client, publishes `l3.wss1.payload` with the
   bytes `wss1-payload-8b3d`, flushes with a 2000 ms timeout, and closes.
-- **Then:** `Client.start` returns a client (`wss-start-succeeds`); the publish
+- **Then:** `Connection.startOn e config` returns a connection (`wss-start-succeeds`); the publish
   and the flush both succeed (`wss-publish-and-flush`); the release succeeds
   (`wss-release-succeeds`); and on the one connection the broker names for the
   caller's `PUB`, the trace carries the `CONNECT` it parsed on that same
@@ -74,8 +78,8 @@ application data crossed the verified connection the start established.
 
 ## WSS6 — post-handshake truncation keeps the nested transport cause
 
-- **Actor:** an application caller using public `Client.start` and
-  `Client.waitClosedDetailed`.
+- **Actor:** an application caller using public `Connection.startOn e config` and
+  `Connection.waitClosedDetailed`.
 - **Boundary:** the established public `.wss` client against a controlled
   loopback peer that relays the accepted socket to a pinned TLS child.
 - **Given:** the peer completes TLS and the Upgrade with a run-generated
@@ -85,7 +89,7 @@ application data crossed the verified connection the start established.
 - **When:** after the start returned, the run asks the peer to cut the accepted
   socket without a TLS `close_notify`, and the caller reads the client's
   terminal result.
-- **Then:** `Client.start` returned a client (`wss-start-succeeds`); the
+- **Then:** `Connection.startOn e config` returned a connection (`wss-start-succeeds`); the
   terminal result is
   `.some (.transport (.websocket (.transport (.io message))))`
   (`wss-truncation-keeps-nested-transport`); and the peer recorded the cut it
@@ -93,15 +97,15 @@ application data crossed the verified connection the start established.
 
 **Why:** establishment failures on the secure route are the typed TLS category,
 but a failure after the WebSocket is established is the channel's operation
-failure. Flattening the cut to `ClientError.tls`, or reporting a clean peer
+failure. Flattening the cut to `ConnectionError.tls`, or reporting a clean peer
 end, would misplace the failure; the same-run successful start is the control
 that the peer was trusted and established before the cut.
 
 ## WSS7 — the greeting timeout begins after the Upgrade
 
-- **Actor:** an application caller using public `Client.start` with an injected
+- **Actor:** an application caller using public `Connection.startOn e config` with an injected
   `HarnessClock`.
-- **Boundary:** public `Client.start` with
+- **Boundary:** public `Connection.startOn e config` with
   `endpoint = .wss "127.0.0.1" <port> { caFile := some <run CA> }` and
   `connectTimeoutMs = 5000`, against the controlled secure peer.
 - **Given:** the peer completes TLS and parses the HTTP Upgrade request, then
@@ -119,7 +123,7 @@ that the peer was trusted and established before the cut.
   withheld (`wss-start-pending-while-upgrade-held`); it is still pending at
   4999 ms of the post-connect greeting budget
   (`wss-start-pending-at-4999-ms`); after the final 1 ms it returns
-  `ClientError.connectTimeout 5000` (`wss-greeting-timeout-after-upgrade`); and
+  `ConnectionError.connectTimeout 5000` (`wss-greeting-timeout-after-upgrade`); and
   the peer observed the TLS session's end
   (`wss-greeting-timeout-closes-socket`). No WebSocket Close-frame response or
   close handshake is promised.

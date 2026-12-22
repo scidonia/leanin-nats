@@ -1,6 +1,6 @@
 # The public LeanIn client's initial-retry controls and exhausted replacement deadlines
 
-Two contracts drive `Nats.Transport.LeanIn.Client` through the reconnect
+Two contracts drive `Nats.Transport.LeanIn.Connection` through the reconnect
 controls a caller configures on a plaintext `tcp` endpoint. `L6` covers the
 `retryOnFailedConnect` policy at start: the default reports a retry-eligible
 first handshake failure after one attempt, an explicit opt-in leaves a live
@@ -15,9 +15,9 @@ The four-carrier established-loss replay remains `L5`
 adapter-level check of the policy on `tcp` and add no carrier coverage of their
 own.
 
-Every action is a public `Client` operation: `start` through the test-only
-`Client.Testing.startWithRecoveryClock` seam, `nextReconnectEvent?`, `flush`,
-`waitClosedDetailed` and `close`. The boundary is those results together with
+Every action is a public `Connection` operation: `startOn` through the test-only
+`Connection.Testing.startWithRecoveryClock e config recovery` seam,
+`nextReconnectEvent?`, `flush`, `waitClosedDetailed` and `close`. The boundary is those results together with
 the controlled peer's accepted-connection count and the NATS commands it
 parses. The peer is one loopback listener per scenario in
 `NatsTransportLeanInTest.ClientPeers`; it numbers each accepted connection in
@@ -26,7 +26,8 @@ dialogue its script selects. No case reaches a broker, a non-loopback service,
 or a filesystem outside a temporary directory, and no peer outlives the
 invocation that created it.
 
-The fake recovery clock is supplied through `startWithRecoveryClock`. It reads
+The fake recovery clock is supplied through `startWithRecoveryClock e config
+recovery`. It reads
 a fixed monotonic zero, samples zero jitter, and classifies each duration the
 client asks to sleep against the two configured values: the fixed retry wait is
 a retry arm and the connection budget is a replacement's greeting deadline. It
@@ -64,9 +65,9 @@ The selector `reconnect-controls` without a subselector runs both scenarios.
 ## L6 — the initial-retry control decides whether a retry-eligible failed start retries
 
 - **Actor:** a LeanIn application caller using the public
-  `Nats.Transport.LeanIn` client — `Client.start` through the test-only
-  `Client.Testing.startWithRecoveryClock` seam, `Client.nextReconnectEvent?`,
-  `Client.flush` and `Client.close`.
+  `Nats.Transport.LeanIn` connection — `Connection.startOn e config` through the test-only
+  `Connection.Testing.startWithRecoveryClock e config recovery` seam, `Connection.nextReconnectEvent?`,
+  `Connection.flush` and `Connection.close`.
 - **Boundary:** the public startup, lifecycle-event and flush results of those
   calls, and the loopback peer's cumulative accepted-connection count.
 - **Given:** one scripted loopback TCP/NATS listener, a fresh fake recovery
@@ -111,9 +112,9 @@ is what makes "no second attempt" observable rather than inferred.
 ## L7 — the reconnect budget is exhausted when every replacement misses its greeting deadline
 
 - **Actor:** a LeanIn application caller using the public
-  `Nats.Transport.LeanIn` client — `Client.start` through the test-only
-  `Client.Testing.startWithRecoveryClock` seam, two `Client.flush` calls,
-  `Client.nextReconnectEvent?`, `Client.waitClosedDetailed` and `Client.close`.
+  `Nats.Transport.LeanIn` connection — `Connection.startOn e config` through the test-only
+  `Connection.Testing.startWithRecoveryClock e config recovery` seam, two `Connection.flush` calls,
+  `Connection.nextReconnectEvent?`, `Connection.waitClosedDetailed` and `Connection.close`.
 - **Boundary:** the public startup, lifecycle-event, flush and terminal-wait
   results of those calls, and the loopback peer's accepted-connection count.
 - **Given:** one scripted loopback TCP/NATS listener and a fake recovery clock.
@@ -134,7 +135,7 @@ is what makes "no second attempt" observable rather than inferred.
 - **Then:** the observed sequence is exactly `.reconnecting 1` with the
   retry-eligible `.peerClosed` cause, then `.reconnecting 2` with
   `.connectTimeout 5000`, then the terminal `.closed (some .noServers) 2`.
-  `Client.waitClosedDetailed` returns `some .noServers`, and `2` is the attempt
+  `Connection.waitClosedDetailed` returns `some .noServers`, and `2` is the attempt
   count. Every released retry arm is the configured `17` ms with a zero jitter
   sample, and every released greeting deadline is the configured `5000` ms. At
   the terminal event the peer has accepted exactly three connections — the
@@ -154,7 +155,7 @@ number of attempts, and the peer must see no attempt past the budget.
 
 `NatsTransportLeanInTest/ContractReconnectPolicies.lean` — the two scenarios'
 driver, fake clock and relation reporting. The fake clock, supplied through
-`startWithRecoveryClock`, classifies each sleep duration against the configured
+`startWithRecoveryClock e config recovery`, classifies each sleep duration against the configured
 retry wait and connection budget, records the classification sequence, samples
 zero jitter, and releases exactly the arm the driver names. Both scenarios poll
 their public surfaces under wall-clock bounds and never advance recovery from a

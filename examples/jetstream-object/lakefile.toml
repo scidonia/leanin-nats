@@ -8,11 +8,11 @@ defaultTargets = ["JetStreamObjectTcp"]
 # the transport-neutral object client, the LeanIn transport for the socket.  It
 # imports only published modules.
 [[require]]
-name = "nats"
+name = "leanin-nats"
 path = "../.."
 
 [[require]]
-name = "transport-leanin"
+name = "leanin-nats-transport"
 path = "../../packages/transport-leanin"
 
 [[lean_lib]]

@@ -1,11 +1,11 @@
-# `nats-auth`
+# `leanin-nats-auth`
 
 The credential styles that authenticate with a value the caller already holds:
 a bare token, and a user name with a password.  Neither answers the server's
 nonce, so neither needs a signature, a hash, or a key — and this package has no
 crypto dependency.
 
-The core is the repository root (`nats`).  This package requires it by path and
+The core is the repository root (`leanin-nats`).  This package requires it by path and
 the core never imports this package; the [`packages` boundary](../README.md)
 says what a package owns.
 

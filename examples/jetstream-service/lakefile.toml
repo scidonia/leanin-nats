@@ -10,11 +10,11 @@ defaultTargets = ["jetstream-service-caller", "jetstream-service-push-server",
 # LeanIn transport for the socket, the publish acknowledgement and the submit
 # route.  It imports only published modules.
 [[require]]
-name = "nats"
+name = "leanin-nats"
 path = "../.."
 
 [[require]]
-name = "transport-leanin"
+name = "leanin-nats-transport"
 path = "../../packages/transport-leanin"
 
 [[lean_lib]]

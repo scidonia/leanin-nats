@@ -17,14 +17,15 @@ public section
 /-!
 # A verified TLS stream over the pinned byte carrier
 
-`start` upgrades an already-connected `LeanIn.Net.Tcp.PinnedClient` to TLS and returns a `Stream`. The handle is
-owner-bound and exposes no raw socket, so the adapter composes over the `PinnedClient.transport` dictionary: its
-selectable read supplies ciphertext, its `sendAll` carries the session's output, and its `close` releases the
-connection. `readPreface` is the matching direct-TLS preface reader: it reads the plaintext line on the same
-handle and refuses bytes that arrived after it on the same read, before any TLS byte is produced. That keeps the
-direct-TLS sequence on one connection — the greeting is read from the handle the handshake then uses.
+`startOn` upgrades an already-connected carrier handle, through its `LeanIn.Net.Transport` dictionary, to TLS
+and returns a `Stream`; `readPrefaceOn` is the matching direct-TLS preface reader over the same handle and
+transport. The carrier's selectable read supplies ciphertext, its `sendAll` carries the session's output, and
+its `close` releases the connection. `readPrefaceOn` reads the plaintext line on the handle and refuses bytes
+that arrived after it on the same read, before any TLS byte is produced. That keeps the direct-TLS sequence on
+one connection — the greeting is read from the handle the handshake then uses. `start`, `readPreface` and
+`readPrefaceUntil` are the unchanged `LeanIn.Net.Tcp.PinnedClient` wrappers over `PinnedClient.transport`.
 
-This module is the package's whole TLS boundary. It drives `sc_tls` v0.6.0 directly; nothing here imports or
+This module is the package's whole TLS boundary. It drives `sc_tls` v0.7.0 directly; nothing here imports or
 re-exports the LeanIn TLS adapter.
 
 **The session is shared trusted native code.** The pinned `sc-tls-lean` package owns the OpenSSL session over a
@@ -57,8 +58,9 @@ Exercising it needs a certificate placed in that store (the host or nix CA bundl
 install one reproducibly, and the session does not mutate the host store. A certificate in the bundle would
 cover it.
 
-**Ownership.** The caller hands the connected `PinnedClient` to `start`; the stream owns the handle, the shared
-session, and the read side from then on, and the caller must not use the handle again. One **pump** task reads
+**Ownership.** The caller hands the connected handle to `startOn` (or the `PinnedClient` to `start`); the stream
+owns the handle, the shared session, and the read side from then on, and the caller must not use the handle
+again. One **pump** task reads
 ciphertext through the transport's cancelable read, feeds it to the session under the state lock, and publishes
 decrypted plaintext into one `LeanIn.Net.ReadSlot`; a caller's `recv?` races only the slot's non-consuming readiness wait,
 so a stop or deadline can never swallow plaintext. The pump's read is bounded by a stall interval, so a close is
@@ -75,8 +77,8 @@ around; the calls that cannot queue output (`inputEof`, `free`) take only the st
 clean end only for the peer's `close_notify`; a transport that stops without one reads as a typed I/O error
 naming the truncation.
 
-**Hostname resolution is not here.** The caller resolves and connects the `PinnedClient` before calling
-`start`; this module upgrades the handle it is given.
+**Hostname resolution is not here.** The caller resolves and connects the carrier before calling `startOn`;
+this module upgrades the handle it is given.
 -/
 
 namespace Nats.Transport.LeanIn.Tls
@@ -127,12 +129,21 @@ private inductive CloseState where
   | closing
   | closed (failure : Option String)
 
-/-- One TLS connection over a connected pinned client. -/
+/-- The carrier operations the stream drives, closed over the connected handle and
+its transport dictionary so the public `Stream` stays non-generic and in `Type`. -/
+private structure Carrier where
+  /-- Write every buffer through the carrier. -/
+  sendAll : Array ByteArray → LeanIn.Task.EAsync NetError Unit
+  /-- The cancelable read through the carrier. -/
+  recv? : LeanIn.Runtime.Hooks → LeanIn.Runtime.Clock → LeanIn.Task.Task Unit →
+    Option Std.Time.Millisecond.Offset → LeanIn.Task.EAsync NetError (Option (Option ByteArray))
+  /-- Release the carrier. -/
+  close : LeanIn.Task.EAsync NetError Unit
+
+/-- One TLS connection over a connected carrier handle. -/
 private structure Impl where
-  /-- The connected handle this stream owns from establishment on. -/
-  client : LeanIn.Net.Tcp.PinnedClient
-  /-- The byte carrier over `client`: the session's ciphertext goes in and out here. -/
-  transport : LeanIn.Net.Transport LeanIn.Net.Tcp.PinnedClient
+  /-- The connected handle this stream owns from establishment on, with its transport. -/
+  carrier : Carrier
   /-- A never-resolved stop for the pump's own reads; the pump polls `closing` instead. -/
   stop : LeanIn.Task.Task Unit
   /-- The shared session. `state` serializes every call on it. -/
@@ -156,6 +167,18 @@ private structure Impl where
   pumpDone : Std.Mutex Bool
   hooks : LeanIn.Runtime.Hooks
   clock : LeanIn.Runtime.Clock
+
+private def carrierSendAll (i : Impl) (chunks : Array ByteArray) :
+    LeanIn.Task.EAsync NetError Unit :=
+  i.carrier.sendAll chunks
+
+private def carrierRecv? (i : Impl) (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock)
+    (stop : LeanIn.Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
+    LeanIn.Task.EAsync NetError (Option (Option ByteArray)) :=
+  i.carrier.recv? hooks clock stop deadline
+
+private def carrierClose (i : Impl) : LeanIn.Task.EAsync NetError Unit :=
+  i.carrier.close
 
 /-- **A verified TLS stream.** The shared session and the pump's locks stay private; a caller reads plaintext,
 writes buffers, selects on input, and closes the stream. -/
@@ -276,7 +299,7 @@ private def feedLocked (i : Impl) (bytes : ByteArray) : LeanIn.Task.EAsync NetEr
   | none => return .ok ()
   | some (result, output) =>
       if !output.isEmpty then
-        match ← capture (i.transport.sendAll i.client output) with
+        match ← capture (carrierSendAll i output) with
         | .error e => return .error s!"the TLS pump could not send the session's ciphertext: {netName e}"
         | .ok () => pure ()
       match result with
@@ -302,7 +325,7 @@ private partial def pumpRead (i : Impl) (size : Nat) (fuel : Nat) : LeanIn.Task.
   | none => return .eof
   | some (result, output) =>
       if !output.isEmpty then
-        match ← capture (i.transport.sendAll i.client output) with
+        match ← capture (carrierSendAll i output) with
         | .error e => return .failed s!"the TLS pump could not send the session's ciphertext: {netName e}"
         | .ok () => pure ()
       match result with
@@ -371,7 +394,7 @@ private partial def awaitCloseState (i : Impl) : Nat → LeanIn.Task.EAsync NetE
       match (← liftIO (i.closing.atomically do return (← get)) : CloseState) with
       | CloseState.closed failure => return some failure
       | _ =>
-          LeanIn.Task.EAsync.ofAsync (LeanIn.Runtime.sleep i.clock (Std.Time.Millisecond.Offset.ofNat 10))
+          LeanIn.Task.EAsync.ofAsync (LeanIn.Runtime.Time.sleep i.clock (Std.Time.Millisecond.Offset.ofNat 10))
           awaitCloseState i fuel
 
 /-- Publish one slot outcome, ignoring a refusal: a closed slot is the normal way a stopping pump's publication
@@ -408,7 +431,7 @@ private partial def pumpBody (i : Impl) : LeanIn.Task.EAsync NetError Unit := do
           terminus i (.error (.io "the TLS session asked for input after the transport ended"))
           running := false
         else
-          match ← capture (i.transport.recv? i.hooks i.clock i.client i.stop (some stallMs)) with
+          match ← capture (carrierRecv? i i.hooks i.clock i.stop (some stallMs)) with
           | .ok none =>
               -- The stop is never resolved, so a stop winner cannot be the pump's own wait; fail loudly
               -- instead of treating it as data or as an end of stream.
@@ -533,14 +556,14 @@ private partial def writeChunkGo (i : Impl) (bytes : ByteArray) (offset : USize)
     let output ← liftIO (i.state.atomically do
       let s ← get
       if s.freed then return (#[] : Array ByteArray) else drainOutput i.session)
-    if !output.isEmpty then i.transport.sendAll i.client output
+    if !output.isEmpty then carrierSendAll i output
   else
     match ← liftIO (sessionTurn i (fun session =>
         _root_.Tls.Session.write session bytes offset)) with
     | none => throw (.io "the TLS connection is already closed")
     | some (result, output) =>
         if !output.isEmpty then
-          match ← capture (i.transport.sendAll i.client output) with
+          match ← capture (carrierSendAll i output) with
           | .error e =>
               throw (.io s!"the TLS stream could not send the session's ciphertext: {netName e}")
           | .ok () => pure ()
@@ -623,7 +646,7 @@ private partial def awaitQuiet (i : Impl) : Nat → LeanIn.Task.EAsync NetError 
   | 0 => return false
   | fuel + 1 => do
       if (← liftIO (pumpFinished i)) && (← liftIO (writerFree i)) then return true
-      LeanIn.Task.EAsync.ofAsync (LeanIn.Runtime.sleep i.clock (Std.Time.Millisecond.Offset.ofNat 10))
+      LeanIn.Task.EAsync.ofAsync (LeanIn.Runtime.Time.sleep i.clock (Std.Time.Millisecond.Offset.ofNat 10))
       awaitQuiet i fuel
 
 /-- Release the session and the TCP socket, once, without a `close_notify`. Used by a failed establishment. -/
@@ -670,23 +693,23 @@ private partial def shutdownDrive (i : Impl) (fuel : Nat) : LeanIn.Task.EAsync N
   match (← liftIO (shutdownTurn i) : Option (_root_.Tls.ShutdownOutcome × Array ByteArray)) with
   | none => pure ()
   | some (.queued, output) =>
-      if !output.isEmpty then i.transport.sendAll i.client output else pure ()
+      if !output.isEmpty then carrierSendAll i output else pure ()
   | some (.refused, _) =>
       throw (.io (failureText i.host .record))
   | some (.wantWrite, output) =>
       if output.isEmpty then
         throw (.io "the TLS session asked to write while starting the close but queued no bytes")
       else
-        i.transport.sendAll i.client output
+        carrierSendAll i output
         if fuel = 0 then
           throw (.io "the TLS session kept asking to write without queueing a close_notify")
         else shutdownDrive i (fuel - 1)
   | some (.wantRead, output) =>
-      if !output.isEmpty then i.transport.sendAll i.client output else pure ()
+      if !output.isEmpty then carrierSendAll i output else pure ()
       if fuel = 0 then
         throw (.io "the TLS session kept asking to read without queueing a close_notify")
       else
-        match (← capture (i.transport.recv? i.hooks i.clock i.client i.stop (some stallMs)) :
+        match (← capture (carrierRecv? i i.hooks i.clock i.stop (some stallMs)) :
             Except NetError (Option (Option ByteArray))) with
         | Except.error .deadline =>
             throw (.io "the TLS session asked for input while starting the close but none arrived")
@@ -739,10 +762,10 @@ def close (t : Stream) : LeanIn.Task.EAsync NetError Unit := do
         -- first close parked. A timed-out write is cancelled; the socket close below cancels its native request,
         -- and nothing touches the session after that.
         let notified ← LeanIn.Task.EAsync.ofAsync
-          (LeanIn.Runtime.withTimeout i.clock (Std.Time.Millisecond.Offset.ofNat 1000) notify)
+          (LeanIn.Runtime.Time.withTimeout i.clock (Std.Time.Millisecond.Offset.ofNat 1000) notify)
         match notified with
         | none =>
-            let cut ← capture (i.transport.close i.client)
+            let cut ← capture (carrierClose i)
             liftIO (takeDown i)
             let detail := match cut with
               | .error e => s!"; the socket close also failed: {netName e}"
@@ -750,7 +773,7 @@ def close (t : Stream) : LeanIn.Task.EAsync NetError Unit := do
             finishCloseResult i (some
               s!"Tls.Stream.close: the close_notify could not be sent within the teardown bound{detail}")
         | some result =>
-            let closed ← capture (i.transport.close i.client)
+            let closed ← capture (carrierClose i)
             liftIO (takeDown i)
             let failure : Option String :=
               match result, closed with
@@ -761,7 +784,7 @@ def close (t : Stream) : LeanIn.Task.EAsync NetError Unit := do
       else
         -- A stalled read or write is what kept the connection busy; closing the socket is the only way to
         -- unblock it. The close_notify cannot be sent after that, and the failure says so.
-        let cut ← capture (i.transport.close i.client)
+        let cut ← capture (carrierClose i)
         let settled ← awaitQuiet i 500
         if settled then liftIO (takeDown i) else pure ()
         let detail := match cut with
@@ -806,7 +829,8 @@ so the check is a guard on the greeting read, not a promise about later traffic.
 
 With an absolute deadline the read is the pinned client's cancelable receive, so an expired deadline is
 `.timeout` and its native read stays parked until the caller closes the connection. -/
-private partial def readPrefaceGo (pc : LeanIn.Net.Tcp.PinnedClient) (limit : UInt64) (acc : ByteArray)
+private partial def readPrefaceGo {α : Type} (transport : LeanIn.Net.Transport α) (handle : α)
+    (limit : UInt64) (acc : ByteArray)
     (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock) (deadlineMs : Option Nat) :
     LeanIn.Task.EAsync Error ByteArray := do
   match acc.findIdx? (· == 10) with
@@ -823,7 +847,7 @@ private partial def readPrefaceGo (pc : LeanIn.Net.Tcp.PinnedClient) (limit : UI
       else
         let next ← match deadlineMs with
           | none =>
-              match ← captureTls (LeanIn.Net.Tcp.PinnedClient.recv pc 4096) with
+              match ← captureTls (transport.recv handle 4096) with
               | .ok none => pure (none : Option ByteArray)
               | .ok (some bytes) => pure (some bytes)
               | .error e => throw (.connect (netName e))
@@ -833,7 +857,7 @@ private partial def readPrefaceGo (pc : LeanIn.Net.Tcp.PinnedClient) (limit : UI
               else
                 let stop ← liftIO neverStop
                 let budget := Std.Time.Millisecond.Offset.ofNat (deadline - now)
-                match ← captureTls (LeanIn.Net.Tcp.PinnedClient.recv? pc hooks clock stop (some budget)) with
+                match ← captureTls (transport.recv? hooks clock handle stop (some budget)) with
                 | .ok none =>
                     throw (.io "the preface read's readiness wait reported a stop that was never signalled")
                 | .ok (some none) => pure (none : Option ByteArray)
@@ -842,14 +866,20 @@ private partial def readPrefaceGo (pc : LeanIn.Net.Tcp.PinnedClient) (limit : UI
                 | .error e => throw (.connect (netName e))
         match next with
         | none => throw (.connect "the connection ended before the plaintext line was complete")
-        | some bytes => readPrefaceGo pc limit (acc ++ bytes) hooks clock deadlineMs
+        | some bytes => readPrefaceGo transport handle limit (acc ++ bytes) hooks clock deadlineMs
+
+/-- Read the plaintext greeting over any carrier handle and its transport, waiting for as long as the peer
+takes. -/
+def readPrefaceOn {α : Type} (transport : LeanIn.Net.Transport α) (handle : α)
+    (limit : UInt64 := 65536) : LeanIn.Task.EAsync Error ByteArray := do
+  let hooks ← liftIO LeanIn.Runtime.Hooks.new
+  let clock := LeanIn.Runtime.Clock.live hooks
+  readPrefaceGo transport handle limit ByteArray.empty hooks clock none
 
 /-- Read the plaintext greeting, waiting for as long as the peer takes. -/
 def readPreface (pc : LeanIn.Net.Tcp.PinnedClient) (limit : UInt64 := 65536) :
-    LeanIn.Task.EAsync Error ByteArray := do
-  let hooks ← liftIO LeanIn.Runtime.Hooks.new
-  let clock := LeanIn.Runtime.Clock.live hooks
-  readPrefaceGo pc limit ByteArray.empty hooks clock none
+    LeanIn.Task.EAsync Error ByteArray :=
+  readPrefaceOn LeanIn.Net.Tcp.PinnedClient.transport pc limit
 
 /-- Read the plaintext greeting under an absolute monotonic-millisecond deadline. An expired deadline is
 `.timeout`; the caller closes the pinned client it was reading. -/
@@ -857,11 +887,12 @@ def readPrefaceUntil (pc : LeanIn.Net.Tcp.PinnedClient) (limit : UInt64) (deadli
     LeanIn.Task.EAsync Error ByteArray := do
   let hooks ← liftIO LeanIn.Runtime.Hooks.new
   let clock := LeanIn.Runtime.Clock.live hooks
-  readPrefaceGo pc limit ByteArray.empty hooks clock (some deadlineMs)
+  readPrefaceGo LeanIn.Net.Tcp.PinnedClient.transport pc limit ByteArray.empty hooks clock (some deadlineMs)
 
 /-! ## Establishing a stream -/
 
-private def newImpl (client : LeanIn.Net.Tcp.PinnedClient) (session : _root_.Tls.Session)
+private def newImpl {α : Type} (transport : LeanIn.Net.Transport α) (handle : α)
+    (session : _root_.Tls.Session)
     (host : String) (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock)
     (stop : LeanIn.Task.Task Unit) : IO Impl := do
   let state ← Std.Mutex.new ({} : SessionState)
@@ -872,7 +903,11 @@ private def newImpl (client : LeanIn.Net.Tcp.PinnedClient) (session : _root_.Tls
   let closing ← Std.Mutex.new CloseState.open
   let terminal ← Std.Mutex.new (none : Option (Except NetError (Option ByteArray)))
   let pumpDone ← Std.Mutex.new false
-  return { client, transport := LeanIn.Net.Tcp.PinnedClient.transport, stop, session, host, state, wire, slot,
+  let carrier : Carrier :=
+    { sendAll := fun chunks => transport.sendAll handle chunks
+      recv? := fun hooks clock stop deadline => transport.recv? hooks clock handle stop deadline
+      close := transport.close handle }
+  return { carrier, stop, session, host, state, wire, slot,
            pending, writer, closing, terminal, pumpDone, hooks, clock }
 
 /-- One handshake turn, after any ciphertext it queued has been sent. -/
@@ -895,7 +930,7 @@ private def handshakeStep (i : Impl) : LeanIn.Task.EAsync Error HandshakeTurn :=
         | .error e => return .failed (failureText i.host e)
         | .ok step =>
             if !output.isEmpty then
-              match ← capture (i.transport.sendAll i.client output) with
+              match ← capture (carrierSendAll i output) with
               | .error e =>
                   return .failed s!"the TLS handshake could not send the session's ciphertext: {netName e}"
               | .ok () => pure ()
@@ -918,7 +953,7 @@ private partial def handshakeLoop (i : Impl) (deadlineMs : Nat) : LeanIn.Task.EA
       else
         let remaining := deadlineMs - now
         let d := Std.Time.Millisecond.Offset.ofNat remaining
-        match (← captureTls (i.transport.recv? i.hooks i.clock i.client i.stop (some d)) :
+        match (← captureTls (carrierRecv? i i.hooks i.clock i.stop (some d)) :
             Except NetError (Option (Option ByteArray))) with
         | Except.error .deadline => throw .timeout
         | Except.error e => throw (.io (netName e))
@@ -933,9 +968,10 @@ private partial def handshakeLoop (i : Impl) (deadlineMs : Nat) : LeanIn.Task.EA
 /-- Report a failed establishment. The pinned client's own close is attempted; if that also fails, its message
 is appended to the original failure rather than discarded, so `start` never reports one failure while leaving a
 live connection behind silently. -/
-private def failEstablishment {α : Type} (pc : LeanIn.Net.Tcp.PinnedClient) (original : Error) :
-    LeanIn.Task.EAsync Error α := do
-  match (← captureTls (LeanIn.Net.Tcp.PinnedClient.close pc)) with
+private def failEstablishment {α : Type} {β : Type}
+    (transport : LeanIn.Net.Transport α) (handle : α) (original : Error) :
+    LeanIn.Task.EAsync Error β := do
+  match (← captureTls (transport.close handle)) with
   | Except.ok () => throw original
   | Except.error cleanup =>
       let suffix := s!" (and the connection could not be closed: {netName cleanup})"
@@ -948,19 +984,20 @@ private def failEstablishment {α : Type} (pc : LeanIn.Net.Tcp.PinnedClient) (or
 production entry keeps building its live clock exactly as before; the test-only entry in `Tls.Testing` passes a
 clock whose timers are armed off the calling carrier loop instead. The session, the handshake bound and the pump
 are one sequence, so no path reaches a different establishment. -/
-private def establish (pc : LeanIn.Net.Tcp.PinnedClient) (host : String) (config : Config)
+private def establish {α : Type} (transport : LeanIn.Net.Transport α) (handle : α)
+    (host : String) (config : Config)
     (clockOf : LeanIn.Runtime.Hooks → LeanIn.Runtime.Clock)
     (timeout : Std.Time.Millisecond.Offset) : LeanIn.Task.EAsync Error Stream := do
   let caFile := config.caFile.map toString
   let sessionConfig : _root_.Tls.Config := { host := host, caFile := caFile, alpn := #[] }
   match ← liftIO (_root_.Tls.Session.new sessionConfig) with
   | Except.error e =>
-      failEstablishment pc (.connect (failureText host e))
+      failEstablishment transport handle (.connect (failureText host e))
   | Except.ok session =>
       let hooks ← liftIO LeanIn.Runtime.Hooks.new
       let clock := clockOf hooks
       let stop ← liftIO neverStop
-      let i ← liftIO (newImpl pc session host hooks clock stop)
+      let i ← liftIO (newImpl transport handle session host hooks clock stop)
       let budget := if timeout.toInt <= 0 then 0 else timeout.toInt.toNat
       let deadline ← liftIO do return (← IO.monoMsNow) + budget
       match (← capture (handshakeLoop i deadline) : Except Error Unit) with
@@ -969,7 +1006,19 @@ private def establish (pc : LeanIn.Net.Tcp.PinnedClient) (host : String) (config
           return ⟨i⟩
       | Except.error e =>
           liftIO (takeDown i)
-          failEstablishment pc e
+          failEstablishment transport handle e
+
+/-- **Upgrade an already-connected carrier handle to a verified TLS stream.**
+
+`host` is the identity the peer's certificate must carry — an IP literal is matched as an address, a host name as
+a host name and sent as SNI. `timeout` bounds the whole handshake, including the reads it waits on. The adapter
+drives the session over the supplied `LeanIn.Net.Transport` dictionary for `handle` and owns the handle from
+establishment on; the caller must not use it again. A failed establishment closes the handle and leaves no session
+behind. -/
+def startOn {α : Type} (transport : LeanIn.Net.Transport α) (handle : α) (host : String)
+    (config : Config := {})
+    (timeout : Std.Time.Millisecond.Offset := 10000) : LeanIn.Task.EAsync Error Stream :=
+  establish transport handle host config LeanIn.Runtime.Clock.live timeout
 
 /-- **Upgrade an already-connected `LeanIn.Net.Tcp.PinnedClient` to a verified TLS stream.**
 
@@ -980,7 +1029,7 @@ and owns the handle from establishment on; the caller must not use it again. A f
 handle and leaves no session behind. -/
 def start (pc : LeanIn.Net.Tcp.PinnedClient) (host : String) (config : Config := {})
     (timeout : Std.Time.Millisecond.Offset := 10000) : LeanIn.Task.EAsync Error Stream :=
-  establish pc host config LeanIn.Runtime.Clock.live timeout
+  startOn LeanIn.Net.Tcp.PinnedClient.transport pc host config timeout
 
 /-! ## Test-only seams -/
 
@@ -1024,11 +1073,11 @@ def detachedLiveClock : LeanIn.Runtime.Clock :=
       let retireNow : IO Unit := do
         let retire ← retireRef.atomically do get
         retire
-      match ← LeanIn.Runtime.watchCancel ctx.cancel retireNow with
+      match ← LeanIn.Runtime.Leaf.watchCancel ctx.cancel retireNow with
       | none =>
           pure ()
       | some registration =>
-          let unwatch : IO Unit := LeanIn.Runtime.unwatchCancel ctx.cancel registration
+          let unwatch : IO Unit := LeanIn.Runtime.Leaf.unwatchCancel ctx.cancel registration
           let fire : IO Unit := do
             unwatch
             unless ← LeanIn.Task.Cancel.isSet ctx.cancel do
@@ -1058,7 +1107,7 @@ keep the harness clock. -/
 def startWithClock (pc : LeanIn.Net.Tcp.PinnedClient) (host : String) (config : Config)
     (clock : LeanIn.Runtime.Clock) (timeout : Std.Time.Millisecond.Offset := 10000) :
     LeanIn.Task.EAsync Error Stream :=
-  establish pc host config (fun _ => clock) timeout
+  establish LeanIn.Net.Tcp.PinnedClient.transport pc host config (fun _ => clock) timeout
 
 end Testing
 

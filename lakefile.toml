@@ -1,4 +1,4 @@
-name = "nats"
+name = "leanin-nats"
 version = "0.2.0"
 license = "Apache-2.0"
 licenseFiles = ["LICENSE"]

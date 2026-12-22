@@ -30,11 +30,11 @@ block, subscribes, calls the client, feeds the acknowledgement and each
 application delivery into `Route.step`, and returns the joined
 `SubmitResult`; no correlation or duplicate-window state lives here.
 
-A client operation's typed `ClientError` is the outer failure, because that is
+A client operation's typed `ConnectionError` is the outer failure, because that is
 the client's own channel.  A reply that is not a publish acknowledgement and a
 withdrawal that was refused are the inner `String`, which is the split the TCP
 and WebSocket adapters use: neither is the session ending on bad input, so
-neither is reported as `ClientError.protocol`.
+neither is reported as `ConnectionError.protocol`.
 
 This is a transport adapter, not an advertised route.
 -/
@@ -57,8 +57,8 @@ private def liftIO {ε α : Type} (action : IO α) : Task.EAsync ε α :=
 
 /-- Re-expose a computation's typed failure as its `Except` value, so a failure
 can be handed to a cleanup path without its type being lost. -/
-private def captureClient {α : Type} (computation : Task.EAsync ClientError α) :
-    Task.EAsync ClientError (Except ClientError α) :=
+private def captureClient {α : Type} (computation : Task.EAsync ConnectionError α) :
+    Task.EAsync ConnectionError (Except ConnectionError α) :=
   ⟨fun k ctx => computation.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
 /-- The production live clock the client's own deadlines use.
@@ -67,13 +67,13 @@ private def captureClient {α : Type} (computation : Task.EAsync ClientError α)
 as the client's internal deadlines, so a submit's budget and the request's own
 timeout advance together.  The hooks value is part of `Clock.live`'s signature
 and is not read by it. -/
-private def liveClock : Task.EAsync ClientError Runtime.Clock := do
+private def liveClock : Task.EAsync ConnectionError Runtime.Clock := do
   liftIO do
     let hooks ← Runtime.Hooks.new
     return Runtime.Clock.live hooks
 
 /-- The monotonic-millisecond budget left until an absolute deadline. -/
-private def remainingMs (deadline : Nat) : Task.EAsync ClientError Nat := do
+private def remainingMs (deadline : Nat) : Task.EAsync ConnectionError Nat := do
   let now ← liftIO IO.monoMsNow
   return if deadline ≤ now then 0 else deadline - now
 
@@ -87,15 +87,15 @@ no-responders status or a close.  A reply that is not a publish acknowledgement
 is an error text rather than a guessed outcome. -/
 def publishWithAck (client : Client) (subject : String) (payload : ByteArray)
     (messageId : String) (timeoutMs : Nat := 5000) :
-    Task.EAsync ClientError (Except String Nats.JetStream.Submit.PublishOutcome) := do
+    Task.EAsync ConnectionError (Except String Nats.JetStream.Submit.PublishOutcome) := do
   let headers := Nats.JetStream.Submit.messageIdHeaders messageId
   match ← captureClient
-      (Client.request client subject payload timeoutMs (some headers)) with
+      (Client.request client subject payload (some timeoutMs) (some headers)) with
   | .error error => throw error
   | .ok result => pure (Nats.JetStream.Submit.publishOutcomeOfResult? result)
 
 /-- The text a client's typed failure reports beside a submit's answer. -/
-private def errorText (error : ClientError) : String :=
+private def errorText (error : ConnectionError) : String :=
   error.message
 
 /-- Withdraw the application subscription as the submit's cleanup, reporting a
@@ -110,7 +110,7 @@ is not a cleanup failure either.  Any other refusal — the session rejecting th
 command, or a subject the exact-key lookup cannot match — is returned so the
 submit can report it beside the answer it was already returning. -/
 private def withdrawApplication (client : Client) (subscription : Subscription) :
-    Task.EAsync ClientError (Option String) := do
+    Task.EAsync ConnectionError (Option String) := do
   match ← captureClient (Client.unsubscribe client subscription) with
   | .ok () => return none
   | .error error =>
@@ -120,6 +120,7 @@ private def withdrawApplication (client : Client) (subscription : Subscription) 
     | .tls _ => return none
     | .peerClosed => return none
     | .protocol _ => return none
+    | .handleClosed => return none
     | _ => return some (errorText error)
 
 /-- An operation's failure with the cleanup's own failure appended when the
@@ -149,7 +150,7 @@ so a deadline leaves no `next` parked on the mailbox. -/
 private partial def awaitApplicationResult (clock : Runtime.Clock) (client : Client)
     (subscription : Subscription)
     (deadline : Nat) (route : Nats.JetStream.Submit.Route) :
-    Task.EAsync ClientError Nats.JetStream.Submit.Route := do
+    Task.EAsync ConnectionError Nats.JetStream.Submit.Route := do
   if route.outcome.isSome then
     return route
   -- The deadline is read before the receive: a delivery the client hands over
@@ -158,7 +159,7 @@ private partial def awaitApplicationResult (clock : Runtime.Clock) (client : Cli
   if deadline ≤ now then
     return Nats.JetStream.Submit.Route.step route .resultDeadline
   let bounded ← liftAsync
-    (Runtime.withTimeout clock
+    (Runtime.Time.withTimeout clock
       (Std.Time.Millisecond.Offset.ofNat (deadline - now))
       (Subscription.next subscription))
   match bounded with
@@ -172,7 +173,7 @@ private partial def awaitApplicationResult (clock : Runtime.Clock) (client : Cli
     let now ← liftIO IO.monoMsNow
     if deadline ≤ now then
       return Nats.JetStream.Submit.Route.step route .resultDeadline
-    let cause ← Client.waitClosedDetailed client
+    let cause ← Connection.waitClosedDetailed (Client.connection client)
     return Nats.JetStream.Submit.Route.step route (.closed (cause.map errorText))
   | some (.ok (some message)) =>
     -- The race resolves at the moment the message is taken; that moment is
@@ -218,7 +219,7 @@ value; one supplied at or after it is the deadline.  The application outcome is
 left as the route already holds it. -/
 private def acknowledgementOf (route : Nats.JetStream.Submit.Route)
     (settlement : AcknowledgementSettlement) (deadline : Nat) :
-    Task.EAsync ClientError (Except String Nats.JetStream.Submit.Route) := do
+    Task.EAsync ConnectionError (Except String Nats.JetStream.Submit.Route) := do
   if deadline ≤ settlement.instant then
     pure (.ok (mergeAcknowledgement route .deadline))
   else
@@ -229,8 +230,8 @@ private def acknowledgementOf (route : Nats.JetStream.Submit.Route)
 /-- The settlement the acknowledgement task already supplied, if any, without
 waiting. -/
 private def suppliedSettlement
-    (handle : Task.Task (Except ClientError AcknowledgementSettlement)) :
-    Task.EAsync ClientError (Option AcknowledgementSettlement) := do
+    (handle : Task.Task (Except ConnectionError AcknowledgementSettlement)) :
+    Task.EAsync ConnectionError (Option AcknowledgementSettlement) := do
   match ← liftIO (Task.Join.value? handle.cell) with
   | some (.error error) => throw error
   | some (.ok settlement) => return some settlement
@@ -245,9 +246,9 @@ whether that instant is before the cutoff.  A bounded await that loses to the
 clock is rechecked for the same reason, so a result supplied just before the
 deadline is not dropped merely because the await observed the clock first. -/
 private def awaitAcknowledgement (clock : Runtime.Clock)
-    (handle : Task.Task (Except ClientError AcknowledgementSettlement))
+    (handle : Task.Task (Except ConnectionError AcknowledgementSettlement))
     (deadline : Nat) :
-    Task.EAsync ClientError (Option AcknowledgementSettlement) := do
+    Task.EAsync ConnectionError (Option AcknowledgementSettlement) := do
   match ← suppliedSettlement handle with
   | some settlement => return some settlement
   | none =>
@@ -258,7 +259,7 @@ private def awaitAcknowledgement (clock : Runtime.Clock)
       suppliedSettlement handle
     else
       let waited ← liftAsync
-        (Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat budget)
+        (Runtime.Time.withTimeout clock (Std.Time.Millisecond.Offset.ofNat budget)
           (Task.Async.await handle))
       match waited with
       | none =>
@@ -292,7 +293,7 @@ private def submitBody (clock : Runtime.Clock) (client : Client)
     (subscription : Subscription)
     (submission : Nats.JetStream.Submit.Submission)
     (applicationInbox : String) (deadline : Nat) :
-    Task.EAsync ClientError (Except String Nats.JetStream.Submit.SubmitResult) := do
+    Task.EAsync ConnectionError (Except String Nats.JetStream.Submit.SubmitResult) := do
   let budget ← remainingMs deadline
   -- The request runs in its own task so the application wait starts now rather
   -- than after the request settles; both share the one deadline.  The task
@@ -300,9 +301,9 @@ private def submitBody (clock : Runtime.Clock) (client : Client)
   -- before the cutoff is not mistaken for a late one just because the
   -- application wait consumed until after it.
   let ackHandle ← Task.MonadAsync.spawn
-    (show Task.EAsync ClientError AcknowledgementSettlement from do
+    (show Task.EAsync ConnectionError AcknowledgementSettlement from do
       let result ← captureClient
-        (Client.request client submission.subject submission.payload budget
+        (Client.request client submission.subject submission.payload (some budget)
           (some submission.headers))
       let instant ← liftIO IO.monoMsNow
       match result with
@@ -356,13 +357,15 @@ refusal: the body's typed failure is the actionable one, and the cleanup is
 still attempted before it is rethrown. -/
 def submit (client : Client) (submission : Nats.JetStream.Submit.Submission)
     (applicationInbox : String) (timeoutMs : Nat := 5000) :
-    Task.EAsync ClientError (Except String Nats.JetStream.Submit.SubmitResult) := do
+    Task.EAsync ConnectionError (Except String Nats.JetStream.Submit.SubmitResult) := do
   let subscription ← Client.subscribe client applicationInbox
+  -- Match the effective subscribed subject, including any handle subject prefix.
+  let effectiveInbox := Subscription.subject subscription
   let clock ← liveClock
   let now ← liftIO IO.monoMsNow
   let deadline := now + timeoutMs
   let captured ← captureClient
-    (submitBody clock client subscription submission applicationInbox deadline)
+    (submitBody clock client subscription submission effectiveInbox deadline)
   let cleanup ← withdrawApplication client subscription
   match captured with
   | .error error =>

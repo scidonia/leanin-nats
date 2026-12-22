@@ -246,7 +246,7 @@ private def sendLateAck (p : JetStreamPeer) (hooks : Runtime.Hooks)
     if now < target then
       let clock := Runtime.Clock.live hooks
       Task.EAsync.ofAsync
-        (Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat (target - now)))
+        (Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat (target - now)))
     let sentAt ← liftIOAsync IO.monoMsNow
     liftIOAsync (p.log.note s!"late-ack target {target} at {sentAt} {inbox}")
     match ← liftIOAsync (sidOf p inbox) with

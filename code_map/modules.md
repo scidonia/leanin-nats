@@ -310,17 +310,43 @@ or refuses a block `parseHeaders` could not have produced before writing a byte:
 a code outside 100–999, a description with a byte a line cannot hold, an empty
 key, a key with a non-key byte, or a value with a non-value byte. A parsed block
 always encodes, `parseHeaders` reads the result back as the same block, and the
-bytes are exactly `encodedSize` long. This serializer is the only convenience
-API beyond the typed block; there is no builder or field setter. The header
-checks pin the canonical forms, each refusal and the round trip
-(`NatsTest/Client/Headers.lean:111-241`), and the connection checks observe the same
-bytes inside an `HPUB` frame (`NatsTest/Connection.lean:720`).
+bytes are exactly `encodedSize` long. This serializer remains the canonical
+wire writer, and there is still no field setter; the pure
+`Nats.Headers.Builder` module adds a checked from-pairs constructor and
+exact-byte merge helpers beside it (below). The header checks pin the canonical
+forms, each refusal and the round trip
+(`NatsTest/Client/Headers.lean:111-246`), the builder and merge checks at
+`:249-416`, and the connection checks observe the same bytes inside an `HPUB`
+frame (`NatsTest/Connection.lean:720`).
 
 **Left to other layers.** It does not decide whether a block is fatal or what a
 503 means for a request. `Nats.Client.Session` ends on a parse error and
 `Nats.Client.Request` turns a 503 into `RequestError.noResponders`. The segment
 it receives is a range of the message's own frame, so its output ranges are too;
 that link belongs to the `HMSG` decode-ownership result, not this module.
+
+## `Nats.Headers.Builder` — checked construction and exact-byte merge
+
+`Nats/Headers/Builder.lean` is pure and performs no IO; its module docstring
+states that `HeaderBlock.encode` remains the canonical wire writer while this
+module builds blocks from views and merges call headers over handle defaults.
+
+**Building.** `HeaderBlock.fromPairs` (`:55`) takes `List (View × View)` and
+validates every pair in order with the same rules and order as
+`HeaderBlock.encode`: an empty key is `HeaderError.emptyKey`, a key with a
+non-key byte is `.invalidKey`, and a value with a non-value byte is
+`.invalidValue`. On success it returns a statusless block at the given pairs,
+duplicates and order preserved, without producing wire bytes.
+
+**Merging.** `HeaderBlock.mergeFields` (`:68`) keeps every default field whose
+key does not equal any call key byte for byte, in declared order with duplicates
+preserved, then appends every call field in call order with duplicates included,
+and keeps the call block's status. `Nats.Headers.mergeHeaders` (`:80`) handles
+the optional pair: `none` with `none` stays `none`; a call block without
+defaults is kept; a default block without a call is dropped when it is empty and
+statusless and kept otherwise; two blocks are merged field-wise with the call's
+status kept. The module is exported by `Nats.lean:16` and its checks live in
+`NatsTest/Client/Headers.lean:249-416`.
 
 ## `Nats.Msg` — a delivered message
 
@@ -554,8 +580,8 @@ result-before-settlement order — and `Nats.JetStream.Service.Policy`, which ad
 bounded dedupe, retry and dead letter over a binding through the pure `Model` and
 the by-name `Invariants`; the service namespace also holds `Nats.Service.Micro`,
 the ADR-32 discovery surface. All three are outside `Nats.lean`'s import graph.
-`Nats.lean:26-27` imports the two administration leaves, and
-`Nats.lean:28-33` imports the group's axiom gate and the top-level `Delivery`,
+`Nats.lean:28-29` imports the two administration leaves, and
+`Nats.lean:30-35` imports the group's axiom gate and the top-level `Delivery`,
 `Submit`, `Get`, `Kv` and `Object` modules, so `Get`'s and the administration
 leaves' JSON is in the root's closure along with the stream/consumer configuration
 records, while the three clients, the KV watch, the object metadata and chunk
@@ -1092,8 +1118,8 @@ executor with `LeanIn.Async.awaitOp` on the shared route, and waits on an
 executor or stops the handle, the pool or the client. `Push.run` and `Flow.run`
 forward the core `Config`, handler and typed failure unchanged; `Pull.run` names
 the stream and consumer its one-shot `Client.fetch` requests on a
-`FETCH.<inboxId>.<counter>` inbox and starts `Client.waitClosedDetailed` once
-for the run, reading that task's cell without parking to observe the client's
+`FETCH.<inboxId>.<counter>` inbox and starts `Connection.waitClosedDetailed` on
+the handle's connection once for the run, reading that task's cell without parking to observe the client's
 end. A settlement publishes the core `Settlement`'s body through
 `Nats.JetStream.Ack.AckKind.body`, and Flow's bounded read races the
 subscription against the run's clock and rechecks `Subscription.tryNext` before
@@ -1110,7 +1136,7 @@ The module imports the connection gate for the audit command, the consumer model
 three result modules, the fetch receive result and the delivery engine's result
 module (`:11-17`), then registers six
 theorem names at `:21-27`.
-`Nats.lean:28` imports it, so the default library build audits them with the same
+`Nats.lean:30` imports it, so the default library build audits them with the same
 allowlist and report as the other gates. The delivery theorem is also audited beside
 its model (`Nats/JetStream/Invariants/Delivery.lean:947-948`), so a build reports it
 twice; the [proof map](proofs.md#the-jetstream-model-results) counts it once and
@@ -1371,9 +1397,10 @@ loops are the core's other serving `IO`, mapped above.
 parameterized by the client, the subscription and the error type: `subscribe`,
 `invalidSubject`, `unsubscribe`, `publish` (one typed `Response`, its optional
 header block and bytes), `flush` (with the runtime's own timeout), the
-subscription's `next`, `waitClosed`, and `errorMessage`. Each transport keeps its
-own nominal `ClientError` and supplies `errorMessage` and `invalidSubject`, so
-nothing here unifies the error types.
+subscription's `next`, `waitClosed`, and `errorMessage`. Each transport supplies
+its own nominal error type (`ConnectionError` for the LeanIn transport) with
+`errorMessage` and `invalidSubject`, so `Nats.Service.Runtime.Ops` stays generic
+and unifies no error types.
 
 **The loop.** `serveSubscription` (`:259`) takes the subscription's next message
 until it ends; `serveOne` (`:231`) admits it. Under the model mutex it turns the
@@ -1443,7 +1470,7 @@ wildcard-routing model's (`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:19
 — and four are the wildcard-cover results audited at `:272,275,278,281`. The
 allowlist, the mechanism and the failure behaviour are the connection gate's
 (`Nats/Connection/Invariants.lean:48-81`); this module adds names,
-and `Nats.lean:25` imports it, so the default library build runs all 38.
+and `Nats.lean:27` imports it, so the default library build runs all 38.
 
 The wildcard-routing model is served by the LeanIn transport's
 `Nats.Transport.LeanIn.Service.startWildcard`; the cover results remain unserved,
@@ -1451,9 +1478,13 @@ with no runtime or transport route calling them, and the cover functions are use
 by the subject model and its proofs. The core runtime serves the exact-key model,
 which the LeanIn `start` route keeps.
 
-The service model has no group in `NatsTest`: its concrete evidence is the witness
-beside each theorem, not a check. The LeanIn package's `service` checks exercise
-its own service routes over that model against a broker or a loopback peer (see
+The service model has its own group in `NatsTest`: `NatsTest/Service.lean`
+(`:369`) runs nine checks over the pure `Nats.Service.Session` from the public
+side — literal header blocks and payloads through acceptance and completion,
+the response relation's positive and negative controls, wildcard fulfillment
+and completion, and the service error formatter — inside the nine-group,
+472-check `nats-test` tally. The LeanIn package's `service` checks exercise its
+own service routes over that model against a broker or a loopback peer (see
 [boundaries](boundaries.md)).
 
 ## `Nats.Client.Invariants` — the client axiom gate
@@ -1563,10 +1594,10 @@ module's registrations (`:85-108`, `:112-140`, `:144-152`, `:160-166`, `:170-176
 `:181-183`, `:188`, `:193`, `:198`, `:203`, `:208`, `:213`, `:218`).
 
 There is no module sweep; every audited theorem is named in one of the lists, and the
-gate runs because `Nats.lean:14` imports this module, `Nats.lean:24` imports
+gate runs because `Nats.lean:14` imports this module, `Nats.lean:25` imports
 `Nats.Client.Invariants`, whose nine blocks add the client model's 38 names,
-`Nats.lean:25` imports `Nats.Service.Invariants`, whose 38 blocks add the service
-gate's 38 names, and `Nats.lean:28` imports `Nats.JetStream.Invariants`, whose one
+`Nats.lean:27` imports `Nats.Service.Invariants`, whose 38 blocks add the service
+gate's 38 names, and `Nats.lean:30` imports `Nats.JetStream.Invariants`, whose one
 block adds the six JetStream names. The delivery theorem is also audited beside its
 model, so a build reports that one twice. It is described in detail in
 [proofs.md](proofs.md#the-axiom-gate-c20).
@@ -1616,12 +1647,12 @@ handshake and the service model — and returns 0 only when every check passed.
 | `NatsTest/Auth.lean` | 66 | `:694` | creds blocks, base32/CRC, JWT subject, the public NKey encoder, the field bindings (NKey, seeded and bearer JWT) and their refusals |
 | `NatsTest/Connection.lean` | 81 | `:1090` | handshake bytes, auth-value escaping, the carrier's TLS fact in the handshake, phase refusals, delivery routing, flush order, error classes, close and drain, `CONNECT` composition, header-bearing publishes (exact `HPUB`, missing capability, combined limit, invalid block), a delivery keeping the decoded frame's bytes |
 | `NatsTest/JwtHandshake.lean` | 2 | `:98` | the seeded JWT and bearer CONNECT shapes at the handshake |
-| `NatsTest/Client/Headers.lean` | 14 | `:247` | ordered and exact header fields, 503, wrong version, malformed status and pair, incomplete and trailing blocks; canonical encoding of statusless, statused and empty-description blocks; invalid status and field refusals; encode/parse round trip and agreement with `encodedSize` |
+| `NatsTest/Client/Headers.lean` | 19 | `:397` | ordered and exact header fields, 503, wrong version, malformed status and pair, incomplete and trailing blocks; canonical encoding of statusless, statused and empty-description blocks; invalid status and field refusals; encode/parse round trip and agreement with `encodedSize`; `HeaderBlock.fromPairs` valid/duplicate/order and empty-key/invalid-key/invalid-value refusals; exact-byte merge and optional-block merge behavior |
 | `NatsTest/Client/Inbound.lean` | 3 | `:147` | the exact carried limit, one fatal close on an oversize payload, a later `INFO` moving the limit |
 | `NatsTest/Client/Subject.lean` | 5 | `:85` | wildcard publish refusal, subscription wildcard positions, token refusals, exact inbox bytes |
 | `NatsTest/Client/Queue.lean` | 6 | `:353` | defaults and capacity, the three policies, the byte-cap boundary, block suspension and resumption, the slow-consumer edge, FIFO and closed state |
 | `NatsTest/Client/Request.lean` | 8 | `:233` | the opening `SUB`/`PUB`, the header-bearing opening's `SUB`-then-`HPUB` order, matching answer and timeout, late response and timeout, 503, close settlements |
-| `NatsTest/Client/Session.lean` | 21 | `:850` | invalid commands, typed handshake refusals, malformed and fatal frames, reports and drops, drain and deadline, caller close, dequeue, blocked-arrival drops, header-bearing publish and request, a header answer settling on the request inbox, an aliased answer settling its own request, queued and settled messages keeping their frames |
+| `NatsTest/Client/Session.lean` | 24 | `:923` | invalid commands, typed handshake refusals, malformed and fatal frames, reports and drops, drain and deadline, caller close, dequeue, blocked-arrival drops, header-bearing publish and request, a header answer settling on the request inbox, an aliased answer settling its own request, queued and settled messages keeping their frames |
 | `NatsTest/Recovery.lean` | 28 | `:194` | an established loss under the defaults, `allowReconnect := false` and a drain's precedence; attempt accounting through the default sixtieth and a negative budget; a retry-eligible failed start with and without `retryOnFailedConnect`; the plaintext and TLS jitter bounds, the wait and deadline; the pending-writer threshold at, below and above; and the replay plan's subscription-first order with each absent step omitted |
 | `NatsTest/JetStream/StreamConfig.lean` | 14 | `:307` | literal server-shaped stream JSON, omission and zero-sentinel defaults, the duplicate-window clamp and refusal, policy spellings and refusals, canonical re-encoding |
 | `NatsTest/JetStream/ConsumerConfig.lean` | 9 | `:299` | literal consumer JSON, canonical re-encoding, policy defaults and spellings, zero sentinels, push versus pull names, the name relation, refusals |
@@ -1639,17 +1670,18 @@ handshake and the service model — and returns 0 only when every check passed.
 | `NatsTest/JetStream/RuntimePush.lean` | 9 | `:1482` | the push loop's scripted subscribe, flush, delivery, handler dispatch and settlement: settlement only after the handler returns, the time carried by negative and working decisions, term and no-address deliveries, a refused settlement, a raising handler's withdrawal, a redelivery while its handler runs, `.none` dispatch without settlement, and the cumulative acknowledgement withheld behind an earlier unfinished delivery |
 | `NatsTest/JetStream/RuntimeFlow.lean` | 10 | `:1310` | flow-control and idle-heartbeat replies, the control reply withheld until accepted work finishes, the deferred retry's ticket, the liveness stall, ordered mode's gap refusal, and a reply batch not overlapped by a later one |
 | `NatsTest/JetStream/RuntimePull.lean` | 19 | `:1287` | the bounded window's fill and free-capacity fetch, the window slot held through the settlement, deadline and transport-end draining, a raising handler's negative acknowledgement, a redelivery after a negative acknowledgement starting a fresh handler, and an in-flight redelivery republished on its refreshed subject |
+| `NatsTest/JetStream/Service.lean` | 3 | `:312` | grouped explicit-ack push binding subscriptions and settlements, the no-group control, and forwarding a `.working` outcome as one working settlement without a terminal ack or term |
 | `NatsTest/Service.lean` | 9 | `:369` | exact and wildcard requests copying inbound headers into their pending entries, the handler callback receiving them, `completeWith` projecting the answer's response, no-answer completion, a response relation's positive and negative controls, wildcard fulfillment and completion preserving every typed response, and the service error formatter binding exactly its two fields with no status line and no other field |
 
-467 checks are registered in total, 173 of them in the JetStream group's sixteen
-check modules (seventeen imports including the compile-only `Umbrellas`) — 14
+472 checks are registered in total, 176 of them in the JetStream group's seventeen
+check modules (eighteen imports including the compile-only `Umbrellas`) — 14
 stream config, 9 consumer config, 14 acknowledgement, 14
 stream administration, 12 consumer administration, 11 consumer transitions, 13
 pull request and status, 7 fetch receive, 6 message get, 7 KV, 9 object, 13
-delivery, 6 submit, 9 runtime push, 10 runtime flow and 19 runtime pull. The
-per-group entries in the table above are their last measured counts and total 461;
-the runner's tally is 467 checks in nine groups, including the `NatsTest.Recovery`
-group's 28 checks.
+delivery, 6 submit, 9 runtime push, 10 runtime flow, 19 runtime pull and 3
+service binding. The per-group entries in the table above are their measured
+counts and total 472, matching the runner's tally of 472 checks in nine groups,
+including the `NatsTest.Recovery` group's 28 checks.
 `NatsTest/JetStream/Umbrellas.lean` compiles the two
 JetStream entry points and `#check`s one declaration from each; it registers no check.
 Each check drives the public API with literal bytes or

@@ -3,9 +3,10 @@
   exhaustion under withheld greetings.
 
   Actor: a LeanIn application caller using the public `Nats.Transport.LeanIn`
-  client (`Client.start` through the test-only
-  `Client.Testing.startWithRecoveryClock` seam, `Client.nextReconnectEvent?`,
-  `Client.flush`, `Client.waitClosedDetailed` and `Client.close`).
+  connection (`Connection.startOn e config` through the test-only
+  `Connection.Testing.startWithRecoveryClock e config recovery` seam on the
+  worker's executor, `Connection.nextReconnectEvent?`,
+  `Connection.flush`, `Connection.waitClosedDetailed` and `Connection.close`).
 
   Boundary: the public startup, lifecycle-event, flush and terminal-wait
   results, plus the loopback peer's accepted-connection count.
@@ -42,7 +43,7 @@
   raised action, or a failed teardown), which is not an observation of the
   scenario's outcome; `3` an invalid selector.
 -/
-import NatsTransport.LeanIn.Client
+import NatsTransport.LeanIn.Connection
 import NatsTransportLeanInTest.ClientPeers
 
 namespace NatsTransportLeanInTest.ContractReconnectPolicies
@@ -86,7 +87,7 @@ private def relationsStatus (relations : List Relation) : UInt32 :=
 /-! ## Rendering the values the relations read -/
 
 /-- A typed client failure as its words. -/
-private def describe (error : Nats.Transport.LeanIn.ClientError) : String :=
+private def describe (error : Nats.Transport.LeanIn.ConnectionError) : String :=
   error.message
 
 /-- A lifecycle status in words, so a mismatch shows what was returned. -/
@@ -105,8 +106,8 @@ private def renderEvent (event : Nats.Transport.LeanIn.ReconnectEvent) : String 
 
 /-- Reveal a client computation's typed failure as its `Except` value. -/
 private def captureClient {α : Type}
-    (a : Task.EAsync Nats.Transport.LeanIn.ClientError α) :
-    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ClientError α) :=
+    (a : Task.EAsync Nats.Transport.LeanIn.ConnectionError α) :
+    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ConnectionError α) :=
   ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
 private def liftIOAsync {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
@@ -118,10 +119,11 @@ private def stopRuntime (tag : String) : IO Unit := do
     throw (IO.userError s!"{tag}: the runtime loop could not be stopped: {error}")
 
 /-- Run one scenario on a fresh executor and stop its loop on every path. -/
-private def runClient {α : Type} (tag : String) (body : Task.EAsync IO.Error α) :
+private def runClient {α : Type} (tag : String)
+    (body : (executor : Runtime.Executor 1024) → Task.EAsync IO.Error α) :
     IO (Except IO.Error α) := do
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let outcome ← try Runtime.run executor body finally stopRuntime tag
+  let outcome ← try Runtime.run executor (body executor) finally stopRuntime tag
   pure outcome
 
 /-- Await a handle under a wall-clock bound; `none` is the bound winning. The
@@ -129,7 +131,7 @@ bound only keeps a missing event from hanging the run. -/
 private def awaitHandle {α : Type} (clock : Runtime.Clock) (milliseconds : Nat)
     (handle : Task.Task α) : Task.EAsync IO.Error (Option α) := do
   match ← Task.EAsync.ofAsync
-      (Runtime.withTimeout clock
+      (Runtime.Time.withTimeout clock
         (Std.Time.Millisecond.Offset.ofNat milliseconds) (Task.Async.await handle)) with
   | none => pure none
   | some value => pure (some value)
@@ -240,7 +242,7 @@ private def PolicyClock.takeArm (clock : PolicyClock) (kind : ArmKind)
 
 /-- The clock a client is started with. -/
 private def PolicyClock.recoveryClock (clock : PolicyClock) :
-    Nats.Transport.LeanIn.Client.Testing.RecoveryClock :=
+    Nats.Transport.LeanIn.Connection.Testing.RecoveryClock :=
   { nowMs := clock.now.get
     sleep := fun duration => do
       let gate ← Task.Async.ofIO (clock.arm duration)
@@ -261,7 +263,7 @@ private partial def awaitArmUntil (clock : Runtime.Clock) (policy : PolicyClock)
     if now ≥ deadline then pure false
     else do
       Task.EAsync.ofAsync
-        (Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat 5))
+        (Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat 5))
       awaitArmUntil clock policy push kind ordinal deadline
 
 /-- Release the arm of `kind` with `ordinal`; `false` means it was never armed
@@ -281,23 +283,23 @@ private def PolicyClock.recordedKinds (clock : PolicyClock) : IO (List String) :
 /-- Pop the next lifecycle event, polling under the supplied wall-clock bound.
 A `none` is a setup failure: an absent event is never the scenario's outcome. -/
 private partial def awaitEventUntil (clock : Runtime.Clock)
-    (client : Nats.Transport.LeanIn.Client) (deadline : Nat) : Task.EAsync IO.Error
-      (Option Nats.Transport.LeanIn.ReconnectEvent) := do
-  match ← liftIOAsync (Nats.Transport.LeanIn.Client.nextReconnectEvent? client) with
+    (connection : Nats.Transport.LeanIn.Connection) (deadline : Nat) :
+      Task.EAsync IO.Error (Option Nats.Transport.LeanIn.ReconnectEvent) := do
+  match ← liftIOAsync (Nats.Transport.LeanIn.Connection.nextReconnectEvent? connection) with
   | some event => pure (some event)
   | none =>
     let now ← liftIOAsync IO.monoMsNow
     if now ≥ deadline then pure none
     else do
       Task.EAsync.ofAsync
-        (Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat 5))
-      awaitEventUntil clock client deadline
+        (Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat 5))
+      awaitEventUntil clock connection deadline
 
 private def awaitEvent (clock : Runtime.Clock)
-    (client : Nats.Transport.LeanIn.Client) (milliseconds : Nat) :
+    (connection : Nats.Transport.LeanIn.Connection) (milliseconds : Nat) :
     Task.EAsync IO.Error (Option Nats.Transport.LeanIn.ReconnectEvent) := do
   let deadline ← liftIOAsync (do return (← IO.monoMsNow) + milliseconds)
-  awaitEventUntil clock client deadline
+  awaitEventUntil clock connection deadline
 
 /-- Wait until the peer has accepted at least `atLeast` connections, parking on
 the live clock between polls. -/
@@ -310,7 +312,7 @@ private partial def awaitAcceptsUntil (clock : Runtime.Clock) (peer : PolicyPeer
     if now ≥ deadline then pure false
     else do
       Task.EAsync.ofAsync
-        (Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat 5))
+        (Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat 5))
       awaitAcceptsUntil clock peer atLeast deadline
 
 private def awaitAccepts (clock : Runtime.Clock) (peer : PolicyPeer) (atLeast : Nat)
@@ -320,14 +322,16 @@ private def awaitAccepts (clock : Runtime.Clock) (peer : PolicyPeer) (atLeast : 
 
 /-- Await the public start under a bounded guard.  A task that does not settle
 is a setup failure, never the scenario's outcome. -/
-private def startBounded (clock : Runtime.Clock)
-    (recovery : Nats.Transport.LeanIn.Client.Testing.RecoveryClock)
-    (config : Nats.Transport.LeanIn.Config) :
+private def startBounded {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (clock : Runtime.Clock)
+    (recovery : Nats.Transport.LeanIn.Connection.Testing.RecoveryClock)
+    (config : Nats.Transport.LeanIn.Connection.Config) :
     Task.EAsync IO.Error
-      (Except String (Except Nats.Transport.LeanIn.ClientError
-        Nats.Transport.LeanIn.Client)) := do
+      (Except String (Except Nats.Transport.LeanIn.ConnectionError
+        Nats.Transport.LeanIn.Connection)) := do
   let task ← Task.MonadAsync.spawn
-    (captureClient (Nats.Transport.LeanIn.Client.Testing.startWithRecoveryClock config recovery))
+    (captureClient (Nats.Transport.LeanIn.Connection.Testing.startWithRecoveryClock
+      executor config recovery))
   match ← awaitHandle clock 15000 task with
   | none =>
     pure (.error
@@ -337,22 +341,23 @@ private def startBounded (clock : Runtime.Clock)
 
 /-- Close a client once, reporting a failed release as a setup detail. An ended
 client's own typed closed refusal is the expected answer to that close. -/
-private def closeClient (client : Nats.Transport.LeanIn.Client) :
+private def closeClient (connection : Nats.Transport.LeanIn.Connection) :
     Task.EAsync IO.Error (Option String) := do
-  match ← captureClient (Nats.Transport.LeanIn.Client.close client) with
+  match ← captureClient (Nats.Transport.LeanIn.Connection.close connection) with
   | .ok () => pure none
   | .error error =>
     match error with
     | .command (.phase (.closed _)) => pure none
     | .peerClosed => pure none
     | .noServers => pure none
-    | _ => pure (some s!"teardown: Client.close returned {describe error}")
+    | _ => pure (some s!"teardown: Connection.close returned {describe error}")
 
 /-! ## L6 — the initial-retry controls -/
 
 /-- The retry wait the scenarios configure for the initial-retry row: the
 client's own default fixed wait, with a zero jitter sample. -/
-private def l6RetryWaitMs : Nat := ({} : Nats.Transport.LeanIn.Config).reconnectWaitMs
+private def l6RetryWaitMs : Nat :=
+  ({} : Nats.Transport.LeanIn.Connection.Config).reconnectWaitMs
 
 /-- The connection budget the scenarios configure.  It is distinct from the
 retry wait, so the fake clock can tell a greeting deadline from a retry arm. -/
@@ -361,21 +366,22 @@ private def l6ConnectTimeoutMs : Nat := 5000
 /-- The shared configuration for one row: a local plaintext listener. It names
 only the endpoint and the attempt bound, so the reconnect controls keep their
 public defaults unless a row opts in. -/
-private def policyConfig (port : UInt16) : Nats.Transport.LeanIn.Config :=
+private def policyConfig (port : UInt16) : Nats.Transport.LeanIn.Connection.Config :=
   { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := l6ConnectTimeoutMs }
 
 /-- The same configuration with an initial retry opted in explicitly. -/
-private def retryingConfig (port : UInt16) : Nats.Transport.LeanIn.Config :=
+private def retryingConfig (port : UInt16) : Nats.Transport.LeanIn.Connection.Config :=
   { policyConfig port with retryOnFailedConnect := true }
 
 /-- L6's opt-in row: the peer closes attempt one before its greeting, so the
 retry-enabled start must return a live client. -/
-private def l6OptIn (peer : PolicyPeer) (clock : Runtime.Clock) :
+private def l6OptIn {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (peer : PolicyPeer) (clock : Runtime.Clock) :
     Task.EAsync IO.Error (List Relation) := do
   let policy ← liftIOAsync (PolicyClock.new l6RetryWaitMs l6ConnectTimeoutMs)
   let before ← liftIOAsync (peer.accepted)
   liftIOAsync (peer.selectRow 0)
-  match ← startBounded clock policy.recoveryClock (retryingConfig peer.port) with
+  match ← startBounded executor clock policy.recoveryClock (retryingConfig peer.port) with
   | .error detail => throw (IO.userError detail)
   | .ok (.error error) =>
     pure [relation "L6" "opt-in-start-live" false
@@ -425,7 +431,7 @@ private def l6OptIn (peer : PolicyPeer) (clock : Runtime.Clock) :
               let _ ← closeClient client
               pure [startRelation, eventRelation, armRelation, reconnectedRelation]
             else do
-              match ← captureClient (Nats.Transport.LeanIn.Client.flush client 5000) with
+              match ← captureClient (Nats.Transport.LeanIn.Connection.flush client 5000) with
               | .error error => do
                 let _ ← closeClient client
                 pure [startRelation, eventRelation, armRelation, reconnectedRelation,
@@ -437,19 +443,20 @@ private def l6OptIn (peer : PolicyPeer) (clock : Runtime.Clock) :
                 let _ ← closeClient client
                 pure [startRelation, eventRelation, armRelation, reconnectedRelation,
                   relation "L6" "opt-in-flush" true
-                    "the public Client.flush completed after the replacement's handshake",
+                    "the public Connection.flush completed after the replacement's handshake",
                   relation "L6" "opt-in-two-accepts" (accepted == before + 2)
                     s!"the peer accepted {accepted} connection(s): the initial attempt and the replacement",
                   relation "L6" "opt-in-arms" (arms == ["retry", "greeting"])
                     s!"the client armed {arms} in order: one retry wait and the replacement's greeting deadline"]
 
 /-- L6's default row: the omitted field must not retry. -/
-private def l6Default (peer : PolicyPeer) (clock : Runtime.Clock) :
+private def l6Default {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (peer : PolicyPeer) (clock : Runtime.Clock) :
     Task.EAsync IO.Error (List Relation) := do
   let policy ← liftIOAsync (PolicyClock.new l6RetryWaitMs l6ConnectTimeoutMs)
   let before ← liftIOAsync (peer.accepted)
   liftIOAsync (peer.selectRow 1)
-  match ← startBounded clock policy.recoveryClock (policyConfig peer.port) with
+  match ← startBounded executor clock policy.recoveryClock (policyConfig peer.port) with
   | .error detail => throw (IO.userError detail)
   | .ok (.error error) =>
     match error with
@@ -474,12 +481,13 @@ private def l6Default (peer : PolicyPeer) (clock : Runtime.Clock) :
 
 /-- L6's terminal-auth row: retry is enabled, but the refusal needs a credential
 the caller did not supply. -/
-private def l6Auth (peer : PolicyPeer) (clock : Runtime.Clock) :
+private def l6Auth {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (peer : PolicyPeer) (clock : Runtime.Clock) :
     Task.EAsync IO.Error (List Relation) := do
   let policy ← liftIOAsync (PolicyClock.new l6RetryWaitMs l6ConnectTimeoutMs)
   let before ← liftIOAsync (peer.accepted)
   liftIOAsync (peer.selectRow 2)
-  match ← startBounded clock policy.recoveryClock (retryingConfig peer.port) with
+  match ← startBounded executor clock policy.recoveryClock (retryingConfig peer.port) with
   | .error detail => throw (IO.userError detail)
   | .ok (.error error) =>
     let holds :=
@@ -507,14 +515,15 @@ private def l6Auth (peer : PolicyPeer) (clock : Runtime.Clock) :
 
 /-- L6: the same public start boundary in three configurations, opt-in first so
 the retry lifecycle is observed before the two terminal rows. -/
-private def l6Body : Task.EAsync IO.Error (List Relation) := do
+private def l6Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap) :
+    Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let peer ← liftIOAsync (PolicyPeer.start .initialRetry)
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-  let optIn ← l6OptIn peer clock
-  let default ← l6Default peer clock
-  let auth ← l6Auth peer clock
+  let optIn ← l6OptIn executor peer clock
+  let default ← l6Default executor peer clock
+  let auth ← l6Auth executor peer clock
   pure (optIn ++ default ++ auth)
 
 /-- Run L6 and report each relation, then the family's outcome. -/
@@ -542,19 +551,20 @@ private def l7WaitBoundMs : Nat := 15000
 /-- The refusal the second flush reports when the established session is lost
 under it: any typed error settles the barrier, and the driver never binds its
 text. -/
-private def l7Body : Task.EAsync IO.Error (List Relation) := do
+private def l7Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap) :
+    Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let policy ← liftIOAsync (PolicyClock.new l7RetryWaitMs l7ConnectTimeoutMs)
   let peer ← liftIOAsync (PolicyPeer.start .deadlineExhaustion)
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-  let config : Nats.Transport.LeanIn.Config :=
+  let config : Nats.Transport.LeanIn.Connection.Config :=
     { endpoint := .tcp "127.0.0.1" peer.port 65536
       connectTimeoutMs := l7ConnectTimeoutMs
       allowReconnect := true
       maxReconnect := 2
       reconnectWaitMs := l7RetryWaitMs }
-  match ← startBounded clock policy.recoveryClock config with
+  match ← startBounded executor clock policy.recoveryClock config with
   | .error detail => throw (IO.userError detail)
   | .ok (.error error) =>
     pure [relation "L7" "initial-start-live" false
@@ -563,7 +573,7 @@ private def l7Body : Task.EAsync IO.Error (List Relation) := do
     let startRelation := relation "L7" "initial-start-live" true
       "the initial public start completed against the loopback peer"
     -- The first caller flush is answered; it is the loss barrier's precondition.
-    match ← captureClient (Nats.Transport.LeanIn.Client.flush client 5000) with
+    match ← captureClient (Nats.Transport.LeanIn.Connection.flush client 5000) with
     | .error error =>
       throw (IO.userError
         s!"the first public flush was refused ({describe error}); the loss barrier was not observed")
@@ -571,7 +581,7 @@ private def l7Body : Task.EAsync IO.Error (List Relation) := do
       let barrierRelation := relation "L7" "established-flush" true
         "the first public flush was acknowledged by the initial session"
       let barrier ← Task.MonadAsync.spawn
-        (captureClient (Nats.Transport.LeanIn.Client.flush client 5000))
+        (captureClient (Nats.Transport.LeanIn.Connection.flush client 5000))
       match ← awaitHandle clock l7WaitBoundMs barrier with
       | none =>
         throw (IO.userError
@@ -676,22 +686,22 @@ private def l7Body : Task.EAsync IO.Error (List Relation) := do
                               s!"when the terminal event appeared the client had armed {arms}"
                             let waited ← Task.MonadAsync.spawn
                               (captureClient
-                                (Nats.Transport.LeanIn.Client.waitClosedDetailed client))
+                                (Nats.Transport.LeanIn.Connection.waitClosedDetailed client))
                             match ← awaitHandle clock l7WaitBoundMs waited with
                             | none =>
                               throw (IO.userError
-                                "Client.waitClosedDetailed did not settle within the bounded guard; the scenario's outcome was not observed")
+                                "Connection.waitClosedDetailed did not settle within the bounded guard; the scenario's outcome was not observed")
                             | some (.error error) =>
-                              throw (IO.userError s!"Client.waitClosedDetailed raised {error}")
+                              throw (IO.userError s!"Connection.waitClosedDetailed raised {error}")
                             | some (.ok (.error error)) =>
                               throw (IO.userError
-                                s!"Client.waitClosedDetailed was refused: {describe error}")
+                                s!"Connection.waitClosedDetailed was refused: {describe error}")
                             | some (.ok (.ok cause)) => do
                               let waitedRelation := relation "L7" "wait-closed-detailed"
                                 (match cause with
                                  | some .noServers => true
                                  | _ => false)
-                                s!"Client.waitClosedDetailed returned {(cause.map describe).getD "none"}"
+                                s!"Connection.waitClosedDetailed returned {(cause.map describe).getD "none"}"
                               let _ ← closeClient client
                               pure [startRelation, barrierRelation, firstRelation,
                                 arm1Relation, greeting1Relation, secondRelation, arm2Relation,

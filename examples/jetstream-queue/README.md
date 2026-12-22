@@ -63,8 +63,10 @@ The runtime carries the group in the runtime configuration and subscription
 operation: `Push.Config` has a `deliverGroup`, `Push.Ops` has a
 `subscribeWithQueue` whose default ignores the group and delegates to
 `subscribe`, and `Push.run` calls `subscribeWithQueue`. A transport that can
-join a group overrides it; the LeanIn client's `Client.subscribeWithQueue` puts
-the group in its `SUB` ([`NatsTransport/LeanIn/Client.lean`](../../packages/transport-leanin/NatsTransport/LeanIn/Client.lean)).
+join a group overrides it; the LeanIn transport's `Client.subscribe` takes an
+optional queue-group argument and puts the group in its `SUB`, and this
+example's bridge exposes `Client.subscribeWithQueue` over it
+([`NatsTransport/LeanIn/Client.lean`](../../packages/transport-leanin/NatsTransport/LeanIn/Client.lean)).
 The JQ1 driver builds its `Push.Config` from a consumer that names
 `deliver_group = some "s2-workers"` and supplies its own fresh `Push.Ops` literal
 that sets both subscription routes through the LeanIn client; it is the direct
