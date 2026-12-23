@@ -11,12 +11,14 @@ open System Lake DSL
   smoke whose subject is `LeanIn.Net.Tcp` driven from a LeanIn executor and
   scheduler, and the channel contract driver is a non-default target.
 
-  LeanIn builds its transitive `netuv` extern library itself. LeanIn v0.26.0
+  LeanIn builds its transitive `netuv` extern library itself. LeanIn v0.34.0
   declares no `sc_tls` dependency of its own, so this package requires the
-  shared `sc_tls` v0.7.0 TLS session directly. The WebSocket connection layer
-  comes from the pinned `sc-http-lean` tree: its root `http` package and its
-  sibling `«transport-leanin»` and `«websocket-leanin»` sub-packages are all
-  required at the same revision.
+  shared `sc_tls` v0.8.0 TLS session directly. LeanIn v0.34.0 splits its core
+  into the package-relative `leanin-core` package, which resolves as an
+  inherited path package under this package's staged `leanin` tree. The
+  WebSocket connection layer comes from the pinned `sc-http-lean` tree: its
+  root `http` package and its sibling `«transport-leanin»` and
+  `«websocket-leanin»` sub-packages are all required at the same revision.
   Lake 4.35 links a dependency's transitive extern archives into a downstream
   executable, so the only link arguments named here are the system libraries
   those archives wrap.  LeanIn's own package-relative `-L .lake/build/lib`
@@ -34,8 +36,6 @@ pin, fetched once into this package's own `.lake/packages` directory outside
 Nix. -/
 require «leanin-nats» from "../.."
 
-require leanin from git "https://github.com/scidonia/leanin" @ "8e75510b78165c89c7d1f1207c4e1de42dc093f8"
-
 /-! The shared `sc-http-lean` tree is pinned at one revision and consumed as
 three packages: the root `http` package, plus the sibling `«transport-leanin»`
 and `«websocket-leanin»` sub-packages that carry the RFC 6455 WebSocket client
@@ -46,16 +46,23 @@ Each sub-directory requirement materializes the full sc-http-lean tree into its
 own `.lake/packages` directory, where its sibling path requirements (`http` at
 `../..` and `«transport-leanin»` at `../transport-leanin`) resolve inside that
 checked-out tree. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "efa698e8a5fb8b757a9ee7c09100e88311d090e6"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b"
 
-require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "efa698e8a5fb8b757a9ee7c09100e88311d090e6" / "packages/transport-leanin"
+require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b" / "packages/transport-leanin"
 
-require «websocket-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "efa698e8a5fb8b757a9ee7c09100e88311d090e6" / "packages/websocket-leanin"
+require «websocket-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b" / "packages/websocket-leanin"
 
 /-! `sc_tls` is the shared verified TLS session the LeanIn carrier's TLS paths
-use. LeanIn v0.26.0 declares no `sc_tls` dependency of its own, so this package
+use. LeanIn v0.34.0 declares no `sc_tls` dependency of its own, so this package
 requires it directly. -/
-require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git" @ "v0.7.0"
+require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git" @ "v0.8.0"
+
+/-! LeanIn is the concurrency runtime this package builds against, pinned to the
+v0.34.0 release commit. It is required after the sc-http-lean packages so the
+inherited `«leanin-core»` path entry from LeanIn's own manifest takes priority
+over the copy each sc-http-lean sub-package carries, resolving
+package-relatively at `.lake/packages/leanin/leanin-core`. -/
+require leanin from git "https://github.com/scidonia/leanin" @ "49e73fd50da0d53ab2f9dbf07b659b24ef84397d"
 
 /-! ## The transport library
 
