@@ -594,6 +594,7 @@ private def relationRows (env : Environment) :
       let driverUnsafeRec :=
         `Nats.Transport.LeanIn.WorkerEngine.Client.clientDriverLoop._unsafe_rec
       let recvAsync := `LeanIn.Runtime.PinnedConn.recvAsync
+      let awaitEagerRecvAsync := `LeanIn.Runtime.PinnedConn.awaitEagerRecvAsync
       let sendAsync := `LeanIn.Runtime.PinnedConn.sendAsync
       let awaitLeaf := `LeanIn.Runtime.PinnedConn.awaitLeaf
       let sendAll := `LeanIn.Runtime.PinnedConn.sendAll
@@ -700,10 +701,10 @@ private def relationRows (env : Environment) :
         let recvCheck :=
           match carrierRecvBody with
           | some (v, name) =>
-            let ok := hasAppWithArgHeadIndex env routeAwaitOp 3 recvAsync v
-            (ok, s!"{name}(value-app)->{dispName routeAwaitOp}(op-arg={dispName recvAsync})=" ++
+            let ok := hasApp env awaitEagerRecvAsync v
+            (ok, s!"{name}(value-app)->{dispName awaitEagerRecvAsync}=" ++
               (if ok then "found" else "missing"))
-          | none => (false, s!"carrierRecv.step(value-app)->{dispName routeAwaitOp}(op-arg={dispName recvAsync})=missing-body")
+          | none => (false, s!"carrierRecv.step(value-app)->{dispName awaitEagerRecvAsync}=missing-body")
         let sendCheck :=
           match carrierSendBody with
           | some (v, name) =>
