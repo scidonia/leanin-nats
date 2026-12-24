@@ -1,8 +1,8 @@
 # Dependency pin declarations, package build and selector accounting
 
 The package pins LeanIn v0.34.0 at commit
-`49e73fd50da0d53ab2f9dbf07b659b24ef84397d` and `sc-http-lean` v0.27.0 at commit
-`fba6003f499a8cd7fc6deeeb9bb158f2c369b27b`, and requires the shared `sc_tls`
+`49e73fd50da0d53ab2f9dbf07b659b24ef84397d` and `sc-http-lean` v0.28.0 at commit
+`bf55551a257b6e5f16b24fe1b19098efdf725bb9`, and requires the shared `sc_tls`
 v0.8.0 directly because LeanIn v0.34.0 declares no `sc_tls` dependency of its
 own. Six contracts cover those declarations, the package build and driver
 load, the example packages' builds against the pinned declarations, the
@@ -35,7 +35,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch <selector>'
 ```
 
-## M1 — the manifest and root flake pin LeanIn v0.34.0, sc-http v0.27.0 and a direct sc_tls v0.8.0
+## M1 — the manifest and root flake pin LeanIn v0.34.0, sc-http v0.28.0 and a direct sc_tls v0.8.0
 
 - **Actor:** a package maintainer reading the package's dependency declarations.
 - **Boundary:** the package manifest
@@ -53,7 +53,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
        .[0].rev == "49e73fd50da0d53ab2f9dbf07b659b24ef84397d") and
     ([.packages[] | select(.name == "http")] |
        length == 1 and
-       .[0].rev == "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b") and
+       .[0].rev == "bf55551a257b6e5f16b24fe1b19098efdf725bb9") and
     ([.packages[] | select(.name == "sc_tls")] |
        length == 1 and
        .[0].rev == "766d720d0cc55416b634772b192f807265c2e6c2" and
@@ -62,7 +62,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   ' packages/transport-leanin/lake-manifest.json
 
   grep -q 'url = "github:scidonia/leanin/49e73fd50da0d53ab2f9dbf07b659b24ef84397d";' flake.nix &&
-  grep -q 'url = "github:scidonia/sc-http-lean/fba6003f499a8cd7fc6deeeb9bb158f2c369b27b";' flake.nix &&
+  grep -q 'url = "github:scidonia/sc-http-lean/bf55551a257b6e5f16b24fe1b19098efdf725bb9";' flake.nix &&
   grep -q 'url = "github:scidonia/sc-tls-lean/766d720d0cc55416b634772b192f807265c2e6c2";' flake.nix &&
   grep -q 'sc-tls-lean-v08 = {' flake.nix &&
   ! grep -q 'sc-tls-lean-v07' flake.nix &&
@@ -70,8 +70,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   jq -e '
     (.nodes.leanin.original.rev == "49e73fd50da0d53ab2f9dbf07b659b24ef84397d") and
     (.nodes.leanin.locked.rev == "49e73fd50da0d53ab2f9dbf07b659b24ef84397d") and
-    (.nodes["sc-http-lean"].original.rev == "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b") and
-    (.nodes["sc-http-lean"].locked.rev == "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b") and
+    (.nodes["sc-http-lean"].original.rev == "bf55551a257b6e5f16b24fe1b19098efdf725bb9") and
+    (.nodes["sc-http-lean"].locked.rev == "bf55551a257b6e5f16b24fe1b19098efdf725bb9") and
     (.nodes["sc-tls-lean-v08"].original.rev == "766d720d0cc55416b634772b192f807265c2e6c2") and
     (.nodes["sc-tls-lean-v08"].locked.rev == "766d720d0cc55416b634772b192f807265c2e6c2") and
     (.nodes["sc-tls-lean-v07"] == null)
@@ -80,7 +80,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 
 - **Then:** the manifest contains exactly one `leanin` package at rev
   `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, exactly one `http` package at
-  `fba6003f499a8cd7fc6deeeb9bb158f2c369b27b`, and exactly one `sc_tls` at rev
+  `bf55551a257b6e5f16b24fe1b19098efdf725bb9`, and exactly one `sc_tls` at rev
   `766d720d0cc55416b634772b192f807265c2e6c2` with `inputRev` `v0.8.0` and
   `inherited: false`; root `flake.nix` URLs carry the three new revs, declares
   `sc-tls-lean-v08` and carries no `sc-tls-lean-v07`; root `flake.lock` nodes
@@ -326,15 +326,15 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
          .[0].rev == "49e73fd50da0d53ab2f9dbf07b659b24ef84397d") and
       ([.packages[] | select(.name == "http")] |
          length == 1 and
-         .[0].rev == "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b") and
+         .[0].rev == "bf55551a257b6e5f16b24fe1b19098efdf725bb9") and
       ([.packages[] | select(.name == "«transport-leanin»")] |
          length == 1 and
          .[0].subDir == "packages/transport-leanin" and
-         .[0].rev == "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b") and
+         .[0].rev == "bf55551a257b6e5f16b24fe1b19098efdf725bb9") and
       ([.packages[] | select(.name == "«websocket-leanin»")] |
          length == 1 and
          .[0].subDir == "packages/websocket-leanin" and
-         .[0].rev == "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b") and
+         .[0].rev == "bf55551a257b6e5f16b24fe1b19098efdf725bb9") and
       ([.packages[] | select(.name == "sc_tls")] |
          length == 1 and
          .[0].rev == "766d720d0cc55416b634772b192f807265c2e6c2" and
@@ -351,7 +351,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 - **Then:** each example `lake build` exits `0`; each manifest resolves exactly
   one `leanin` (rev `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`), one `http` and
   the two sc-http sub-packages (rev
-  `fba6003f499a8cd7fc6deeeb9bb158f2c369b27b`, matching `subDir`s), one
+  `bf55551a257b6e5f16b24fe1b19098efdf725bb9`, matching `subDir`s), one
   `sc_tls` (rev `766d720d0cc55416b634772b192f807265c2e6c2`, `inputRev`
   `v0.8.0`), and one inherited `«leanin-core»` path entry with dir
   `.lake/packages/leanin/leanin-core`.
@@ -394,8 +394,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
        .[0].type == "git" and
        .[0].url == "https://github.com/scidonia/sc-http-lean.git" and
        .[0].subDir == null and
-       .[0].rev == "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b" and
-       .[0].inputRev == "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b" and
+       .[0].rev == "bf55551a257b6e5f16b24fe1b19098efdf725bb9" and
+       .[0].inputRev == "bf55551a257b6e5f16b24fe1b19098efdf725bb9" and
        .[0].inherited == false) and
     ([.packages[] | select(.name == "sc_tls")] |
        length == 1 and
@@ -410,16 +410,16 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
        .[0].type == "git" and
        .[0].url == "https://github.com/scidonia/sc-http-lean.git" and
        .[0].subDir == "packages/transport-leanin" and
-       .[0].rev == "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b" and
-       .[0].inputRev == "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b" and
+       .[0].rev == "bf55551a257b6e5f16b24fe1b19098efdf725bb9" and
+       .[0].inputRev == "bf55551a257b6e5f16b24fe1b19098efdf725bb9" and
        .[0].inherited == false) and
     ([.packages[] | select(.name == "«websocket-leanin»")] |
        length == 1 and
        .[0].type == "git" and
        .[0].url == "https://github.com/scidonia/sc-http-lean.git" and
        .[0].subDir == "packages/websocket-leanin" and
-       .[0].rev == "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b" and
-       .[0].inputRev == "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b" and
+       .[0].rev == "bf55551a257b6e5f16b24fe1b19098efdf725bb9" and
+       .[0].inputRev == "bf55551a257b6e5f16b24fe1b19098efdf725bb9" and
        .[0].inherited == false) and
     ([.packages[] | select(.name == "«leanin-core»")] |
        length == 1 and
@@ -441,8 +441,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
          .[0].type == "git" and
          .[0].url == "https://github.com/scidonia/sc-http-lean.git" and
          .[0].subDir == null and
-         .[0].rev == "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b" and
-         .[0].inputRev == "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b" and
+         .[0].rev == "bf55551a257b6e5f16b24fe1b19098efdf725bb9" and
+         .[0].inputRev == "bf55551a257b6e5f16b24fe1b19098efdf725bb9" and
          .[0].inherited == true) and
       ([.packages[] | select(.name == "sc_tls")] |
          length == 1 and
@@ -457,16 +457,16 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
          .[0].type == "git" and
          .[0].url == "https://github.com/scidonia/sc-http-lean.git" and
          .[0].subDir == "packages/transport-leanin" and
-         .[0].rev == "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b" and
-         .[0].inputRev == "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b" and
+         .[0].rev == "bf55551a257b6e5f16b24fe1b19098efdf725bb9" and
+         .[0].inputRev == "bf55551a257b6e5f16b24fe1b19098efdf725bb9" and
          .[0].inherited == true) and
       ([.packages[] | select(.name == "«websocket-leanin»")] |
          length == 1 and
          .[0].type == "git" and
          .[0].url == "https://github.com/scidonia/sc-http-lean.git" and
          .[0].subDir == "packages/websocket-leanin" and
-         .[0].rev == "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b" and
-         .[0].inputRev == "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b" and
+         .[0].rev == "bf55551a257b6e5f16b24fe1b19098efdf725bb9" and
+         .[0].inputRev == "bf55551a257b6e5f16b24fe1b19098efdf725bb9" and
          .[0].inherited == true) and
       ([.packages[] | select(.name == "«leanin-core»")] |
          length == 1 and
@@ -521,17 +521,17 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   printf '%s\n' "$example_loop" | grep -Eq '^[[:space:]]*stage_leanin_deps "src/examples/\$example"$'
   grep -Eq '^[[:space:]]*stage_leanin_deps\(\) \{$' flake.nix
 
-  grep -Fxq 'require http from git "https://github.com/scidonia/sc-http-lean.git" @ "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b"' packages/transport-leanin/lakefile.lean
-  grep -Fxq 'require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b" / "packages/transport-leanin"' packages/transport-leanin/lakefile.lean
-  grep -Fxq 'require «websocket-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b" / "packages/websocket-leanin"' packages/transport-leanin/lakefile.lean
+  grep -Fxq 'require http from git "https://github.com/scidonia/sc-http-lean.git" @ "bf55551a257b6e5f16b24fe1b19098efdf725bb9"' packages/transport-leanin/lakefile.lean
+  grep -Fxq 'require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "bf55551a257b6e5f16b24fe1b19098efdf725bb9" / "packages/transport-leanin"' packages/transport-leanin/lakefile.lean
+  grep -Fxq 'require «websocket-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "bf55551a257b6e5f16b24fe1b19098efdf725bb9" / "packages/websocket-leanin"' packages/transport-leanin/lakefile.lean
   grep -Fxq 'require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git" @ "v0.8.0"' packages/transport-leanin/lakefile.lean
   grep -Fxq 'require leanin from git "https://github.com/scidonia/leanin" @ "49e73fd50da0d53ab2f9dbf07b659b24ef84397d"' packages/transport-leanin/lakefile.lean
 
   jq -e '
     (.nodes.leanin.original.rev == "49e73fd50da0d53ab2f9dbf07b659b24ef84397d") and
     (.nodes.leanin.locked.rev == "49e73fd50da0d53ab2f9dbf07b659b24ef84397d") and
-    (.nodes["sc-http-lean"].original.rev == "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b") and
-    (.nodes["sc-http-lean"].locked.rev == "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b") and
+    (.nodes["sc-http-lean"].original.rev == "bf55551a257b6e5f16b24fe1b19098efdf725bb9") and
+    (.nodes["sc-http-lean"].locked.rev == "bf55551a257b6e5f16b24fe1b19098efdf725bb9") and
     (.nodes["sc-tls-lean-v08"].original.rev == "766d720d0cc55416b634772b192f807265c2e6c2") and
     (.nodes["sc-tls-lean-v08"].locked.rev == "766d720d0cc55416b634772b192f807265c2e6c2") and
     (.nodes["sc-tls-lean-v07"] == null)
