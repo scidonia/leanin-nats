@@ -6829,12 +6829,14 @@ private def FetchRunCell.write (cell : FetchRunCell)
     Task.Join.resolveFirst cell.wait.returned push ())
 
 /-- One shared finite fuel for the live-event polls. A result-poll miss may
-advance one actually registered 5 ms fetch poll tick, so 16 fuel is at most
-80 ms of fake time against the 2,000 ms fetch timeout. Each turn is the
-single-carrier driver's own `driveOnce true`, which caps its park at 100 ms, so
-the pump path is at most 16 x 100 ms = 1.6 s. There is no elapsed-time
-assertion; exhaustion leaves the clock fixed. -/
-private def fetchPollFuel : Nat := 16
+advance one actually registered 5 ms fetch poll tick, so 24 fuel is at most
+24 x 5 ms = 120 ms of fake time against the 2,000 ms fetch timeout. Each turn
+is the single-carrier driver's own `driveOnce true`, which caps its park at
+100 ms, so the pump path is at most 24 x 100 ms = 2.4 s. Under the v0.34
+scheduling the post-advance cleanup completes on the third polling turn, which
+the old 16-turn budget left only two turns for; 24 leaves margin. There is no
+elapsed-time assertion; exhaustion leaves the clock fixed. -/
+private def fetchPollFuel : Nat := 24
 
 /-- One deterministic no-clock turn: enqueue a marker on the executor's shared
 inject and await its Join, which the marker itself resolves through the same
@@ -6854,7 +6856,7 @@ driver's own `driveOnce true` (park capped at 100 ms), enqueues a marker on the
 executor's shared inject, awaits the Join the marker resolves through the same
 inject, then re-inspects the event. FIFO delivery runs the peer continuations
 before the poll continuation. The fetch clock is never touched; `none` means
-the 16-turn fuel expired with the event absent. -/
+the 24-turn fuel expired with the event absent. -/
 private partial def pollJoin {α : Type} (fuel : IO.Ref Nat)
     (push : Task.Item → BaseIO Unit) (join : Task.Join α) :
     Task.EAsync IO.Error (Option α) := do
@@ -6871,8 +6873,8 @@ private partial def pollJoin {α : Type} (fuel : IO.Ref Nat)
 
 /-- Poll a fetch's result cell with the shared fuel. On a miss it may advance
 only an actually registered 5 ms fetch poll tick; it never advances an
-unregistered clock. The 16-turn fuel is at most 80 ms of fake time and bounds
-the single-carrier pump path at 1.6 s; there is no elapsed-time assertion.
+unregistered clock. The 24-turn fuel is at most 120 ms of fake time and bounds
+the single-carrier pump path at 2.4 s; there is no elapsed-time assertion.
 Exhaustion leaves the clock fixed and returns `none`. -/
 private partial def pollJoinWake {α : Type} (fuel : IO.Ref Nat)
     (push : Task.Item → BaseIO Unit) (harness : Runtime.HarnessClock)
@@ -6896,7 +6898,7 @@ private partial def pollJoinWake {α : Type} (fuel : IO.Ref Nat)
 /-- C8: one public fetch asks for two messages; the peer sends a delivery, a
 status-100 idle heartbeat and a second delivery on the same reply inbox. The
 fetch clock is the fixture's harness clock; `pollJoinWake` may advance only an
-actually registered 5 ms fetch poll tick on a miss (at most 16 ticks, 80 ms),
+actually registered 5 ms fetch poll tick on a miss (at most 24 ticks, 120 ms),
 and the peer's UNSUB is observed with the shared marker poll. -/
 private def fetchBody {cap : Nat} (peer : FetchPeer)
     (harness : Runtime.HarnessClock)
@@ -6975,7 +6977,7 @@ private def fetchBody {cap : Nat} (peer : FetchPeer)
 terminal-status fetch asks for three messages; the peer sends one delivery and
 a terminal 404 on the second inbox. The fetch clock is the fixture's harness
 clock; `pollJoinWake` may advance only an actually registered 5 ms fetch poll
-tick on a miss (at most 16 ticks, 80 ms), and the second UNSUB is observed with
+tick on a miss (at most 24 ticks, 120 ms), and the second UNSUB is observed with
 the shared marker poll. -/
 private def fetchBodyTerminal {cap : Nat} (peer : FetchPeer)
     (harness : Runtime.HarnessClock)
