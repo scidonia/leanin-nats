@@ -562,3 +562,79 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   override that names the wrong rev, subdir, destination or inheritance would
   silently build the WebSocket layer from a different tree or fail the
   offline check.
+
+## M8 — current-pin documentation, accounting and source-comment read-back
+
+- **Actor:** a package maintainer reading current-state documentation and
+  source pin comments from the checkout.
+- **Boundary:** the files `AGENTS.md`, `README.md`, `packages/README.md`,
+  `packages/transport-leanin/README.md`, `docs/architecture.md` and
+  `code_map/boundaries.md`, the top 30 lines of
+  `docs/leanin-transport-roadmap.md`, and the three source comments in
+  `packages/transport-leanin/NatsTransport/LeanIn/{Channel,Tls,WebSocket}.lean`,
+  read as file text only.
+- **Given:** a checkout containing the current-state documentation files, the
+  roadmap header and the three source comment files.
+- **When:** the maintainer runs a read-back over the current-state inventory,
+  roadmap header and source pin comments:
+
+  ```sh
+  set -euo pipefail
+  files="AGENTS.md README.md packages/README.md packages/transport-leanin/README.md docs/architecture.md code_map/boundaries.md"
+  for f in $files; do
+    ! grep -Eq '8e75510b|efa698e8|bc212243|sc-tls-lean-v07' "$f"
+  done
+  ! sed -n '1,30p' docs/leanin-transport-roadmap.md | grep -Eq '8e75510b|efa698e8|bc212243|sc-tls-lean-v07'
+  grep -q '49e73fd50da0d53ab2f9dbf07b659b24ef84397d' AGENTS.md
+  grep -q 'fba6003f499a8cd7fc6deeeb9bb158f2c369b27b' AGENTS.md
+  grep -q '766d720d0cc55416b634772b192f807265c2e6c2' AGENTS.md
+  grep -q 'v0.34.0' AGENTS.md && grep -q 'v0.27.0' AGENTS.md && grep -q 'v0.8.0' AGENTS.md
+  grep -q 'sc-tls-lean-v08' AGENTS.md
+  grep -q 'v0.34.0' README.md && grep -q 'v0.27.0' README.md && grep -q 'v0.8.0' README.md
+  grep -q '`failure` 25' README.md
+  for t in '`ar` 6' '`ha` 5' '`hc` 2' '`hb` 3' '`hw` 4' '`hf` 5' '`hq` 4' '`hd` 3' '`ec` 4'; do grep -qF "$t" README.md; done
+  grep -q 'v0.34.0' packages/README.md && grep -q 'v0.27.0' packages/README.md && grep -q 'v0.8.0' packages/README.md
+  grep -q '49e73fd' packages/transport-leanin/README.md
+  grep -q 'fba6003' packages/transport-leanin/README.md
+  grep -q '766d720' packages/transport-leanin/README.md
+  grep -q 'sc-tls-lean-v08' packages/transport-leanin/README.md
+  grep -q 'leanin-core' packages/transport-leanin/README.md
+  for t in openMailbox sendBatch startPump 'receiveView?' writeQueue outboundFragmentBytes maxOutboundMessageBytes socketWriteChunkBytes SendQueue ByteView; do grep -qF "$t" packages/transport-leanin/README.md; done
+  grep -q 'Tls.Handshake' packages/transport-leanin/README.md
+  grep -q 'closeTimeout' packages/transport-leanin/README.md
+  grep -qi 'not adopted' packages/transport-leanin/README.md
+  grep -q 'v0.34.0' docs/architecture.md && grep -q 'v0.27.0' docs/architecture.md && grep -q 'v0.8.0' docs/architecture.md
+  grep -q '49e73fd' code_map/boundaries.md && grep -q 'fba6003' code_map/boundaries.md && grep -q '766d720' code_map/boundaries.md
+  grep -q '49e73fd' <(sed -n '1,30p' docs/leanin-transport-roadmap.md)
+  grep -q 'fba6003' <(sed -n '1,30p' docs/leanin-transport-roadmap.md)
+  grep -q '766d720' <(sed -n '1,30p' docs/leanin-transport-roadmap.md)
+  ! grep -Eq 'v0\.7\.0|v0\.25\.0' packages/transport-leanin/NatsTransport/LeanIn/Channel.lean packages/transport-leanin/NatsTransport/LeanIn/Tls.lean packages/transport-leanin/NatsTransport/LeanIn/WebSocket.lean
+  grep -q 'v0.8.0' packages/transport-leanin/NatsTransport/LeanIn/Channel.lean
+  grep -q 'v0.8.0' packages/transport-leanin/NatsTransport/LeanIn/Tls.lean
+  grep -q 'v0.27.0' packages/transport-leanin/NatsTransport/LeanIn/WebSocket.lean
+  ```
+
+- **Then:** the read-back exits `0` with every loop and grep assertion holding:
+  none of the six current-state documentation files carries an old pin literal
+  (`8e75510b`, `efa698e8`, `bc212243`, `sc-tls-lean-v07`); the top 30 lines of
+  `docs/leanin-transport-roadmap.md` carry the three new revs and no old pin
+  literal; `AGENTS.md` names LeanIn v0.34.0 at rev `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`,
+  sc-http-lean v0.27.0 at rev `fba6003f499a8cd7fc6deeeb9bb158f2c369b27b`,
+  sc_tls v0.8.0 at rev `766d720d0cc55416b634772b192f807265c2e6c2` and
+  `sc-tls-lean-v08`; `README.md` names all three versions, the `failure` count
+  `25` and the nine dispatch counts `ar` 6, `ha` 5, `hc` 2, `hb` 3, `hw` 4,
+  `hf` 5, `hq` 4, `hd` 3 and `ec` 4; `packages/README.md`,
+  `docs/architecture.md` and `code_map/boundaries.md` name the pinned revs and
+  versions; `packages/transport-leanin/README.md` names the three revs,
+  `sc-tls-lean-v08`, the inherited `leanin-core` path, the W3 surface
+  (`openMailbox`, `sendBatch`, `startPump`, `receiveView?`, `writeQueue`,
+  `outboundFragmentBytes`, `maxOutboundMessageBytes`, `socketWriteChunkBytes`,
+  `SendQueue`, `ByteView`), `Tls.Handshake`, `closeTimeout` and the
+  not-adopted accounting; and the three source comments name `sc_tls` v0.8.0 in
+  `Channel.lean` and `Tls.lean` and `WebSocketLeanin` v0.27.0 in
+  `WebSocket.lean` with no `v0.7.0`/`v0.25.0` left in any of them. Historical
+  pages and the dated roadmap body below the header keep their old pins.
+- **Why:** the current-state documentation and source pin comments must name
+  the declarations the manifest and lock actually carry and must not contradict
+  them with stale pin literals, selector counts or accounting, while historical
+  pages remain a record of earlier pins.

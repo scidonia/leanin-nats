@@ -364,7 +364,7 @@ The core library does not provide these, and no theorem is about them:
   caller, not a broker-delivery guarantee. The driver is the optional package
   `packages/transport-leanin`, over sc-http-lean's `WebSocketLeanin` connection
   layer (`packages/websocket-leanin` over `packages/transport-leanin`, pinned
-  at rev `efa698e8…`: dial through `TransportLeanin`, HTTP Upgrade, RFC 6455
+  at rev `fba6003…`: dial through `TransportLeanin`, HTTP Upgrade, RFC 6455
   frame/message pump and Socket-pattern view, with its RFC 6455 contracts in
   `Http/WebSocket/*`, `packages/websocket-leanin/check/*` and
   `tests/websocket/*`), LeanIn's pinned TCP carrier and the package's verified
@@ -401,10 +401,11 @@ The core library does not provide these, and no theorem is about them:
   loop consumes the typed `PinnedBodyExit` `.done`/`.lost` outcomes and re-dials
   per episode, with no hand-built writer child or custom owner-route awaitable
   and no `Channel.connect` or `PinnedClient.transport` fallback.
-  `WebSocketLeanin` v0.25.0 has no write admission and `Client.close` has no
-  close timeout and returns `.busy` while a read is active; the adapter
-  serializes writes and orders close stop-read → await settlement → close, and
-  the upstream sc-http-lean #230/#231/#232 follow-ups are not depended on. WS2's
+  Pinned v0.27.0 `WebSocketLeanin` supplies write admission, close fencing and
+  `Config.closeTimeout` plus the `Http.WebSocket.Session` core; the adapter
+  still serializes writes on its own mutex, orders close stop-read → await
+  settlement → close, leaves `closeTimeout` at `none`, and does not adopt W3's
+  additive surface. WS2's
   exact Upgrade wording derives from the pinned `wrongStatus` message, the
   view-level `StreamError` has no cleanup-cause constructor,
   close-after-local-close TLS truncation is treated as peer-terminated release,
@@ -413,9 +414,9 @@ The core library does not provide these, and no theorem is about them:
   None of that is in the core, which has no
   socket, timer or retry loop. Its `tls://` route runs over
   `Tls.Stream.transport` and is verified by the package's own `Tls.lean` over
-  the directly required `sc_tls` v0.7.0 session's OpenSSL bridge, while
+  the directly required `sc_tls` v0.8.0 session's OpenSSL bridge, while
   `wss://` is verified inside `WebSocketLeanin`'s `TransportLeanin` over that
-  same `sc_tls` v0.7.0 session with the endpoint's `caFile` mapped into
+  same `sc_tls` v0.8.0 session with the endpoint's `caFile` mapped into
   `TransportLeanin.Config`; `Tls.startOn` and `Tls.readPrefaceOn` accept any
   `LeanIn.Net.Transport` handle, while `Tls.start`, `Tls.readPreface` and
   `Tls.readPrefaceUntil` stay `PinnedClient` wrappers. The package supplies the
@@ -538,8 +539,8 @@ The core library does not provide these, and no theorem is about them:
   the same greeting, and `CONNECT` then declares `tls_required:true`. A plaintext
   carrier declares `tls_required:false`, and the core itself holds no certificate, key
   or cipher. The LeanIn `tls://` route uses the package's own `Tls.lean` over
-  the directly required `sc_tls` v0.7.0 session's OpenSSL bridge, and `wss://`
-  uses `WebSocketLeanin`'s `TransportLeanin` over that same `sc_tls` v0.7.0
+  the directly required `sc_tls` v0.8.0 session's OpenSSL bridge, and `wss://`
+  uses `WebSocketLeanin`'s `TransportLeanin` over that same `sc_tls` v0.8.0
   session with the endpoint's `caFile`; trust, chain and host-name decisions are
   OpenSSL's, so no theorem here covers
   them. The LeanIn channel contracts observed on the current pin are `tls1`–`tls8`,
@@ -661,12 +662,15 @@ The phases that own these are phase 2b (the carrier boundary in
 `packages/transport-leanin`, whose client retries an established loss and
 replays retained state), phase 3 (the auth packages with the real signer and the
 observed server modes) and phase 4 (`packages/transport-leanin` carries all four
-schemes over LeanIn v0.26.0's pinned TCP carrier, with sc-http-lean's
-`WebSocketLeanin` connection layer (`packages/websocket-leanin` over
-`packages/transport-leanin`, pinned at rev `efa698e8…`) and the package's own
-`Tls.lean` over the directly required `sc_tls` v0.7.0 session's OpenSSL bridge
-for direct `tls://` (with `wss://` verified by `TransportLeanin` over that same
-`sc_tls` v0.7.0 session); the LeanIn client retries an
+schemes over LeanIn v0.34.0's pinned TCP carrier
+(`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, its core inherited as the
+`leanin-core` path package under `.lake/packages/leanin/leanin-core`), with
+sc-http-lean's `WebSocketLeanin` connection layer (`packages/websocket-leanin`
+over `packages/transport-leanin`, pinned at rev `fba6003…`) and the package's
+own `Tls.lean` over the directly required `sc_tls` v0.8.0 session's OpenSSL
+bridge (`766d720d0cc55416b634772b192f807265c2e6c2`) for direct `tls://` (with
+`wss://` verified by `TransportLeanin` over that same `sc_tls` v0.8.0 session);
+the LeanIn client retries an
 established loss and replays retained state through the shared
 `Nats.Client.Recovery` decisions, while client-certificate authentication is not
 in the tree)
