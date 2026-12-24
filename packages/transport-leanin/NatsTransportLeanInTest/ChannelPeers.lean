@@ -5355,6 +5355,9 @@ inductive WsAdapterScript where
   /-- Send no frames; read client frames until the connection ends, answering
   every Close frame, and settle only on end of stream. -/
   | withholdUntilClose
+  /-- Send no frames; read and record every client frame, never answer a Close
+  frame, and settle on end of stream. -/
+  | withholdClose
   /-- Parse the Upgrade and answer it with `HTTP/1.1 400 Bad Request`. -/
   | rejectUpgrade
   /-- Answer the Upgrade and send a binary frame header announcing `announced`
@@ -5618,6 +5621,22 @@ private partial def wsAdapterWithholdLoop (p : WsAdapterPeer) (front : Runtime.C
     else
       wsAdapterWithholdLoop p front hooks rest fuel
 
+/-- Read client frames until the connection ends, recording every frame and
+never answering a Close frame, then settle on end of stream. -/
+private partial def wsAdapterWithholdCloseLoop (p : WsAdapterPeer) (front : Runtime.Conn)
+    (hooks : Runtime.Hooks) (acc : ByteArray) (fuel : Nat) :
+    Task.EAsync IO.Error Unit := do
+  match ← wsAdapterNextFrame front hooks acc fuel with
+  | .error message => p.failSetup message
+  | .ok none => do
+    Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+      let s ← get
+      set { s with trace := { s.trace with clientEnded := true } }))
+    c2SettleNow p.settle
+  | .ok (some ((fin, opcode, payload), rest)) => do
+    Task.EAsync.ofAsync (Task.Async.ofIO (p.recordClientFrame (fin, opcode, payload)))
+    wsAdapterWithholdCloseLoop p front hooks rest fuel
+
 /-- Serve one scripted connection. -/
 partial def WsAdapterPeer.serve (p : WsAdapterPeer) (hooks : Runtime.Hooks) :
     Task.EAsync IO.Error Unit := do
@@ -5680,6 +5699,8 @@ partial def WsAdapterPeer.serve (p : WsAdapterPeer) (hooks : Runtime.Hooks) :
             wsAdapterAnswerClose p front hooks ByteArray.empty 4096
           | .withholdUntilClose =>
             wsAdapterWithholdLoop p front hooks ByteArray.empty 4096
+          | .withholdClose =>
+            wsAdapterWithholdCloseLoop p front hooks ByteArray.empty 4096
           | .rejectUpgrade => pure ()
           | .oversizeMessage announced =>
             let header := wsAdapterFrameHeader true 0x2 announced
