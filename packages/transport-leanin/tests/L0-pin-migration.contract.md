@@ -576,7 +576,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 - **Given:** a checkout containing the current-state documentation files, the
   roadmap header and the three source comment files.
 - **When:** the maintainer runs a read-back over the current-state inventory,
-  roadmap header and source pin comments:
+  roadmap header and source pin comments under `bash`:
 
   ```sh
   set -euo pipefail

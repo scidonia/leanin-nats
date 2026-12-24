@@ -1926,9 +1926,7 @@ The six scenarios share one actor, boundary, instrument and mock shape:
 - **Base observation:** the isolated base `90c67fff…` tree built under the
   v0.26.0 pins with only the updated `ContractDispatch.lean` assertion bytes
   copied in (base pins unchanged) built `nats-transport-leanin-contract-dispatch`
-  exit `0` (607 jobs, `/tmp/item2-logs/base-dispatch-build.log`) and ran
-  `compiled-loop` exit `1`
-  (`/tmp/item2-logs/base-dispatch-compiled-loop.log`):
+  exit `0` (607 jobs) and ran `compiled-loop` exit `1`:
   `pinned-recv-send-compiled-await-present` failed at its own Then with
   `carrierRecv.step(value-app)->PinnedConn.awaitEagerRecvAsync=missing` and
   `carrierSend.step._unsafe_rec(value-app)->PinnedConnRoute.awaitOp(op-arg=PinnedConn.sendAsync)=found`,
