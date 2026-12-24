@@ -364,14 +364,23 @@ The core library does not provide these, and no theorem is about them:
   caller, not a broker-delivery guarantee. The driver is the optional package
   `packages/transport-leanin`, over sc-http-lean's `WebSocketLeanin` connection
   layer (`packages/websocket-leanin` over `packages/transport-leanin`, pinned
-  at rev `fba6003…`: dial through `TransportLeanin`, HTTP Upgrade, RFC 6455
+  at rev `bf55551a…`: dial through `TransportLeanin`, HTTP Upgrade, RFC 6455
   frame/message pump and Socket-pattern view, with its RFC 6455 contracts in
   `Http/WebSocket/*`, `packages/websocket-leanin/check/*` and
   `tests/websocket/*`), LeanIn's pinned TCP carrier and the package's verified
   TLS stream. Its thin adapter maps the endpoint/TLS configuration
-  (`clientKind := .pinned`, `caFile`, 8 MiB message bound, 65,536 fragments),
-  validates the target before any dial, serializes writes and close, refuses
-  text on the binary route and keeps the typed error mapping; sc-http-lean owns
+  (`clientKind := .pinned`, `caFile`, 8 MiB message bound, 65,536 fragments,
+  plus the W3 `writeQueue`, `outboundFragmentBytes`, `maxOutboundMessageBytes`,
+  `socketWriteChunkBytes` defaulting to `writeFrameBytes` 1 MiB with `0` falling
+  back, and `closeTimeout` defaulting to `none`), validates the target before
+  any dial, writes and flushes through one send mailbox
+  (`openMailbox`/`SendMailbox.offer` + `flushMailbox`/`writtenSeq`, ordering a
+  NATS `FLUSH`/PING buffer after prior `PUB` buffers at mailbox sequence and the
+  pinned write slot), keeps
+  `Http.WebSocket.RetainedBuffer`/`ByteView` for its retained read suffix, holds
+  one `writeLock` across each whole write/send/flush operation and `closeLock`
+  then `writeLock` for close/abort, refuses text on the binary route and keeps
+  the typed error mapping; sc-http-lean owns
   the protocol code. Each NATS-using worker owns one connection started by
   `Connection.startOn` on that worker's executor, returned as the public
   `Connection` handle; its `Connection.client` and `Connection.service` handles
@@ -396,16 +405,17 @@ The core library does not provide these, and no theorem is about them:
   LeanIn internals. The ws/wss channel uses the adapter view for reads and
   writes; the public `Channel` reads stay message-level while its writes use the
   view, and mixing the adapter's two read surfaces is unsupported because the
-  view's retained `Socket.unread` suffix is not drained by `recv`/`recv?`.
+  view's retained suffix is not drained by `recv`/`recv?`.
   Local dispatch runs as compiled `async def` machines, and the outer retry
   loop consumes the typed `PinnedBodyExit` `.done`/`.lost` outcomes and re-dials
   per episode, with no hand-built writer child or custom owner-route awaitable
   and no `Channel.connect` or `PinnedClient.transport` fallback.
-  Pinned v0.27.0 `WebSocketLeanin` supplies write admission, close fencing and
-  `Config.closeTimeout` plus the `Http.WebSocket.Session` core; the adapter
-  still serializes writes on its own mutex, orders close stop-read → await
-  settlement → close, leaves `closeTimeout` at `none`, and does not adopt W3's
-  additive surface. WS2's
+  Pinned v0.28.0 `WebSocketLeanin` supplies write admission, close fencing and
+  `Config.closeTimeout` plus the `Http.WebSocket.Session` core and W3's
+  additive client surface; the adapter adopts the one-mailbox write path and
+  mapped Config knobs, orders close stop-read → await settlement → close, and
+  does not adopt `Socket.readView?`/`readWithView?` delegation or
+  `Client.startPump`. WS2's
   exact Upgrade wording derives from the pinned `wrongStatus` message, the
   view-level `StreamError` has no cleanup-cause constructor,
   close-after-local-close TLS truncation is treated as peer-terminated release,
@@ -473,11 +483,12 @@ The core library does not provide these, and no theorem is about them:
   are not part of the surface. Selector evidence: the client driver's
   `connection-handle` and `client-handle` selectors and the service driver's
   `service-handle` selector run in the default gate loops; the service driver's
-  `service` (51 rows), `machine` (13), `drain` (27), `failure` (24), `wildcard`
+  `service` (51), `machine` (13), `drain` (27), `failure` (25), `wildcard`
   (9), `overlap` (9), `service-handle`, `tls`, `c2`, `service-without-hp4`,
   `wconn`, `topology`, `handler-publish` (7), `handler-await` (10) and
-  `handler-http` (9); the dispatch driver's `ar` (5), `ha` (4), `hc` (1), `hb` (2),
-  `hw` (3), `hf` (4), `hq` (3), `hd` (2) and `ec` (3) default selectors plus
+  `handler-http` (9); the dispatch driver's `ar` (6), `ha` (5), `hc` (2), `hb` (3),
+  `hw` (4), `hf` (5), `hq` (4), `hd` (3) and `ec` (4) default selectors
+  (selector counts are PASS rows, relations plus the result row) plus
   the focused `hoff`, `shared`, `worker-source`, `pull-worker`, `hoff-owner`,
   `hoff-destroy`, `pull-close`, `return-queued`, `compiled-loop` and
   `compiled-local` selectors. `compiled-loop` evaluates ten relations over the
@@ -544,7 +555,7 @@ The core library does not provide these, and no theorem is about them:
   session with the endpoint's `caFile`; trust, chain and host-name decisions are
   OpenSSL's, so no theorem here covers
   them. The LeanIn channel contracts observed on the current pin are `tls1`–`tls8`,
-  `ws1`, `ws2`, `ws4`, `ws18`–`ws22`, `wss1`–`wss3` and `wsf`; the client `tls`
+  `ws1`, `ws2`, `ws4`, `ws18`–`ws24`, `wss1`–`wss3` and `wsf`; the client `tls`
   selector includes the ported TLS2/3/5/8/9 relations and the service driver has
   its `tls` selector. Channel
   WSS2 (C11) passes with the exact refusal `the server's certificate chain did
@@ -666,7 +677,7 @@ schemes over LeanIn v0.34.0's pinned TCP carrier
 (`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, its core inherited as the
 `leanin-core` path package under `.lake/packages/leanin/leanin-core`), with
 sc-http-lean's `WebSocketLeanin` connection layer (`packages/websocket-leanin`
-over `packages/transport-leanin`, pinned at rev `fba6003…`) and the package's
+over `packages/transport-leanin`, pinned at rev `bf55551a…`) and the package's
 own `Tls.lean` over the directly required `sc_tls` v0.8.0 session's OpenSSL
 bridge (`766d720d0cc55416b634772b192f807265c2e6c2`) for direct `tls://` (with
 `wss://` verified by `TransportLeanin` over that same `sc_tls` v0.8.0 session);

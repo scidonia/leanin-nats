@@ -3,7 +3,7 @@
 > **Historical record.** This page records the package's roadmap and decisions
 > as they were written; it is not a current-state description. The repository
 > now pins LeanIn v0.34.0 at `49e73fd50da0d53ab2f9dbf07b659b24ef84397d` and
-> `sc-http-lean` v0.27.0 at `fba6003f499a8cd7fc6deeeb9bb158f2c369b27b`, with
+> `sc-http-lean` v0.28.0 at `bf55551a257b6e5f16b24fe1b19098efdf725bb9`, with
 > the directly required `sc_tls` v0.8.0 at
 > `766d720d0cc55416b634772b192f807265c2e6c2`; the package's own `Tls.lean`
 > drives that session's OpenSSL bridge, and its current adopted-versus-preserved
@@ -23,7 +23,7 @@
 > entries below are kept as history. The current WebSocket connection layer is
 > sc-http-lean's `WebSocketLeanin` (`packages/websocket-leanin` over
 > `packages/transport-leanin`) at pinned rev
-> `fba6003f499a8cd7fc6deeeb9bb158f2c369b27b`; it owns the dial through
+> `bf55551a257b6e5f16b24fe1b19098efdf725bb9`; it owns the dial through
 > `TransportLeanin`, the HTTP Upgrade, the RFC 6455 frame/message pump and the
 > Socket-pattern view, with its contracts in `Http/WebSocket/*`,
 > `packages/websocket-leanin/check/*` and `tests/websocket/*`. The package's thin
