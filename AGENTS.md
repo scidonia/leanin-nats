@@ -92,11 +92,18 @@ defaulting to `writeFrameBytes` (1 MiB; `0` falls back) and `closeTimeout`
 defaulting to `none`) and the worker's hooks/clock/stop onto
 `TransportLeanin.Controls`, validates the `ws`/`wss` target before any dial,
 opens one `SendMailbox` per connection via `openMailbox`/`Config.writeQueue`,
-routes view `write` chunks and message-level `sendBinary` through
-`SendMailbox.offer` plus `Client.flushMailbox`/`FlushResult.writtenSeq`
-coverage (a NATS `FLUSH`/PING buffer written after prior `PUB` buffers is
-ordered after them at mailbox sequence and the pinned write slot; each chunk a
-distinct complete binary message; `writeQueue.coalesce`
+routes view `write` and `sendBinary` payloads through `SendMailbox.offer` plus
+`Client.flushMailbox`/`FlushResult.writtenSeq` coverage (both split at the
+effective chunk bound `min(Config.socketWriteChunkBytes,
+writeQueue.maxQueuedBytes)` when `maxQueuedBytes` is positive, with the default
+`writeFrameBytes` 1 MiB and `0` falling back; the adapter tracks unflushed
+message count and payload octets and flushes before an offer would exceed
+`writeQueue.maxQueuedMessages` or `writeQueue.maxQueuedBytes`, so payloads
+beyond the queue byte bound complete as consecutive complete binary messages
+instead of parking; `sendBinary` stays one message within the bound and splits
+larger payloads the same way; a NATS `FLUSH`/PING buffer written after prior
+`PUB` buffers is ordered after them at mailbox sequence and the pinned write
+slot; each chunk a distinct complete binary message; `writeQueue.coalesce`
 only batches wire frames in one carrier write; an oversized message over
 `maxOutboundMessageBytes` is refused typed non-fatal `.messageLimit` before any
 offer), holds one `writeLock` across the whole of each
@@ -124,7 +131,9 @@ in the view read). The lane pairing is pinned at the `Task.Async.spawn` form and
 carries W1 write admission, close fencing and `Config.closeTimeout`, W2's
 canonical `Http.WebSocket.Session` core, and W3's additive client surface; this
 adapter adopts the one-mailbox write path (`openMailbox`, `offer`,
-`flushMailbox`/`writtenSeq`), the mapped `Config` knobs (`writeQueue`,
+`flushMailbox`/`writtenSeq`, with the effective chunk bound capped by a
+positive `writeQueue.maxQueuedBytes` and flush-before-offer on message/byte
+bounds), the mapped `Config` knobs (`writeQueue`,
 `outboundFragmentBytes`, `maxOutboundMessageBytes`, `socketWriteChunkBytes`,
 and `closeTimeout` default `none`, with a caller-set bounded budget), and the
 `RetainedBuffer`/`ByteView` retained-suffix representation, while
@@ -166,9 +175,9 @@ list (full list: `scripts/check.sh:74-124,269-289`); its TLS and `wss://`
 selectors, service `tls` and channel `wsf` are in the slow set.
 `packages/transport-leanin/tests/L0-pin-migration.contract.md` M7 pins the
 three sc-http-lean requirements and the flake/manifest staging for them; M2–M5
-retain their selector accounting, and the focused `ws3`/`ws18`–`ws24` selectors
-(`ws23` and `ws24` are focused non-default selector additions) do not enter the
-default gate counts. These commands remain the
+retain their selector accounting, and the focused `ws3`/`ws18`–`ws25` selectors
+(`ws23`, `ws24` and `ws25` are focused non-default selector additions) do not
+enter the default gate counts. These commands remain the
 package-local way to run one selector:
 
 ```bash
@@ -180,13 +189,14 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 ```
 
 Its contracts live in its own `tests/`; the channel driver's other selectors
-(`tcp2`, `tcp3`, `tls1`–`tls8`, `ws1`–`ws4`, `ws18`–`ws24`, `wsf`, `wss1`–`wss3`,
+(`tcp2`, `tcp3`, `tls1`–`tls8`, `ws1`–`ws4`, `ws18`–`ws25`, `wsf`, `wss1`–`wss3`,
 `can5`, the `lbc*` set and `l1c1`–`l1c4`; the scripted-transport adapter
 contracts `ws5`–`ws17` and the pruned `L1-ws-adapter-*.md` and
 `L1-channel-ws-extension-refusal.contract.md` files are gone, while `ws3` was
-re-expressed as the pre-dial target refusal and the seven `ws18`–`ws24`
+re-expressed as the pre-dial target refusal and the eight `ws18`–`ws25`
 contracts are the retained NATS-visible adapter contracts, with focused `ws23`
-(Config knobs) and `ws24` (explicit bounded `closeTimeout`))
+(Config knobs), `ws24` (explicit bounded `closeTimeout`) and `ws25`
+(queue-bounded write/send chunking))
 and the client's `tcp`, `tls`, `lifecycle`, `errors`, `ws`, `wss`, `fetch`,
 `cross-call`, `released-loop`, `connection-handle`, `client-handle`,
 `reconnect-replay`, `reconnect-controls`, `worker-local`, `worker-reconnect`

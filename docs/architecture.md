@@ -205,7 +205,15 @@ write admission, close fencing and `Config.closeTimeout`, W2's canonical
 `Http.WebSocket.Session` core, and W3's additive client surface; the adapter
 adopts one send mailbox per connection (`openMailbox`, `SendMailbox.offer`,
 `flushMailbox`/`writtenSeq`, so a NATS `FLUSH`/PING buffer written after prior
-`PUB` buffers is ordered at mailbox sequence and the pinned write slot), the
+`PUB` buffers is ordered at mailbox sequence and the pinned write slot; view
+`write` and `sendBinary` payloads split at the effective chunk bound
+`min(Config.socketWriteChunkBytes, writeQueue.maxQueuedBytes)` when the byte
+bound is positive, the adapter tracks unflushed message count and payload
+octets and flushes before an offer would exceed `maxQueuedMessages` or
+`maxQueuedBytes` so payloads beyond the queue byte bound complete as
+consecutive complete binary messages instead of parking, and `sendBinary`
+stays one message within the bound and splits larger payloads the same way),
+the
 mapped `Config` knobs (`writeQueue`,
 `outboundFragmentBytes`, `maxOutboundMessageBytes`, `socketWriteChunkBytes`
 defaulting to `writeFrameBytes` 1 MiB with `0` falling back, and `closeTimeout`
@@ -1030,7 +1038,7 @@ whole, and the workspace gate runs the live steps in the table below.
 | the JetStream dead-letter example | JDP1–JDP3 in `examples/jetstream-dlq/scripts/test.sh`, run by `scripts/check.sh` under the selectors `duplicate`, `dead-letter` and `eviction`: a duplicate key settles without a second handler invocation; an exhausted delivery is retried, dead-lettered once and terminated; and the dedupe store evicts at its bound without disturbing a settlement, against an isolated `nats-server` v2.15.3 |
 | the pure service model | literal header blocks and payloads through the responder session's transition, no socket and no broker |
 | the JetStream echo | three scenarios, each against an isolated `nats-server` v2.15.3 with JetStream enabled and a temporary store directory (`examples/jetstream-echo/scripts/test.sh`, run by `scripts/check.sh`): the round trip's echo arrives on the inbox the published payload named with that payload's body; a malformed item is settled with an exact `+TERM` on its own delivery's reply-to, without exceeding a settled redelivery baseline, before a following valid item is echoed; and a failed echo publication is `-NAK`ed so the one stored item is delivered twice and the retry echoed before settlement. Each prints the broker version and one `PASS` line; observations of that server build, not delivery guarantees |
-| the LeanIn carrier and client | thirty contract files over one real loopback `nats-server` 2.15.3 and controlled loopback peers, run from `packages/transport-leanin` by its non-default `nats-transport-leanin-contract-channel`, `-client`, `-service`, `-dispatch` and `-jetstream` drivers: the four channel schemes, the direct-TLS preface and handshake, typed chain, name, preface and Upgrade refusals, the `wsf` raw framing-tolerance probe, cancelable reads, idempotent close, the Connection owner's startup, registry close/drain and durable registrations, the Client and Service handle defaults, exact-byte header merge, subject prefix, close/drain isolation, subscription, request, flush, retry/replay, initial-retry controls, exhausted replacement deadlines and typed terminal paths (including ported TLS2/3/5/8/9 relations), the pre-dial `ws3` target refusal, the `ws18`–`ws24` adapter contracts (`ws1`, `ws2`, `ws4`, `ws18`–`ws24`, `wsf` and `wss1`–`wss3`; `ws23`/`ws24` focused non-default), the default `connection-handle`, `client-handle` and `service-handle` selectors, the focused `worker-local`, `worker-reconnect` and `worker-carriers` selectors for one connection per worker, worker identity and
+| the LeanIn carrier and client | thirty contract files over one real loopback `nats-server` 2.15.3 and controlled loopback peers, run from `packages/transport-leanin` by its non-default `nats-transport-leanin-contract-channel`, `-client`, `-service`, `-dispatch` and `-jetstream` drivers: the four channel schemes, the direct-TLS preface and handshake, typed chain, name, preface and Upgrade refusals, the `wsf` raw framing-tolerance probe, cancelable reads, idempotent close, the Connection owner's startup, registry close/drain and durable registrations, the Client and Service handle defaults, exact-byte header merge, subject prefix, close/drain isolation, subscription, request, flush, retry/replay, initial-retry controls, exhausted replacement deadlines and typed terminal paths (including ported TLS2/3/5/8/9 relations), the pre-dial `ws3` target refusal, the `ws18`–`ws25` adapter contracts (`ws1`, `ws2`, `ws4`, `ws18`–`ws25`, `wsf` and `wss1`–`wss3`; `ws23`/`ws24`/`ws25` focused non-default), the default `connection-handle`, `client-handle` and `service-handle` selectors, the focused `worker-local`, `worker-reconnect` and `worker-carriers` selectors for one connection per worker, worker identity and
 refusal, per-worker reconnect and the worker's own `tls://`/`wss://` carriers, the service selectors `service` (51), `machine` (13), `drain` (27),
 `failure` (25), `wildcard` (9), `overlap` (9), `handler-publish` (7),
 `handler-await` (10), `handler-http` (9), `tls`, `c2`, `service-without-hp4`,
@@ -1048,8 +1056,9 @@ three sc-http-lean requirements (`http`, `«transport-leanin»` and
 `«websocket-leanin»` at rev `bf55551a…`) together with `leanin` and `sc_tls`,
 the package and eleven example manifests, both `flake.nix` `package-overrides.json`
 blocks and the `stage_leanin_deps` destinations; M2–M5 retain their selector
-accounting, and the focused `ws3`/`ws18`–`ws24` selectors (`ws23`/`ws24`
-focused non-default) do not enter the default gate counts.
+accounting, and the focused `ws3`/`ws18`–`ws25` selectors
+(`ws23`/`ws24`/`ws25` focused non-default) do not enter the default gate
+counts.
 
 The service side's pure model has its own check group, `NatsTest/Service.lean`: it
 drives the transition with literal header blocks and payloads — an accepted exact or
@@ -1091,7 +1100,12 @@ required as `http`, `«transport-leanin»` and `«websocket-leanin»` at rev
 Socket-pattern view, with verified TLS from the directly required shared
 `sc_tls` v0.8.0 library; the package's adapter keeps the NATS-visible error
 mapping, pre-dial target validation, its write path through one send mailbox
-(`openMailbox`, `offer`, `flushMailbox`/`writtenSeq`), the mapped Config knobs
+(`openMailbox`, `offer`, `flushMailbox`/`writtenSeq`, with view `write` and
+`sendBinary` payloads split at the effective chunk bound
+`min(socketWriteChunkBytes, writeQueue.maxQueuedBytes)` when the byte bound is
+positive and flush-before-offer at `maxQueuedMessages`/`maxQueuedBytes` bounds
+so payloads beyond the queue bound complete as consecutive binary messages),
+the mapped Config knobs
 (`writeQueue`, `outboundFragmentBytes`, `maxOutboundMessageBytes`,
 `socketWriteChunkBytes` default `writeFrameBytes` 1 MiB, `closeTimeout` default
 `none`), its ordered close and `Http.WebSocket.RetainedBuffer`/`ByteView`

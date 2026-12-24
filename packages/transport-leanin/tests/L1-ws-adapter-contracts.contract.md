@@ -1,6 +1,6 @@
 # The WebSocket adapter over the pinned `WebSocketLeanin` client
 
-Seven contracts drive the exported `Nats.Transport.LeanIn.WebSocket` adapter —
+Eight contracts drive the exported `Nats.Transport.LeanIn.WebSocket` adapter —
 `connect`, `read?`, `readWith?`, `recv?`, `write`, `sendBinary`, `close` and
 `peerCloseInfo?` — over real loopback TCP with a scripted RFC 6455 peer. The
 adapter builds one connection through the pinned `WebSocketLeanin.Client`; the
@@ -21,9 +21,9 @@ mapping.
 
 The driver is `NatsTransportLeanInTest.ContractChannel`, built as the
 non-default `nats-transport-leanin-contract-channel` target. The selectors are
-`ws18`, `ws19`, `ws20`, `ws21`, `ws22`, `ws23` and `ws24`; `ws23` and `ws24`
-are focused non-default selectors and stay outside the default gate selector
-counts (M3 unchanged). Each prints one
+`ws18`, `ws19`, `ws20`, `ws21`, `ws22`, `ws23`, `ws24` and `ws25`; `ws23`,
+`ws24` and `ws25` are focused non-default selectors and stay outside the default
+gate selector counts (M3 unchanged). Each prints one
 `WS<n>|<relation>|PASS|…` or `WS<n>|<relation>|FAIL|…` line per relation and
 then `WS<n>|result|…`, and exits `0` when every relation holds, `1` when a
 relation fails, and `2` when the peer or the scenario environment could not
@@ -40,6 +40,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel ws22'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel ws23'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel ws24'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel ws25'
 ```
 
 ## WS18 — a peer Close 1008 surfaces its code and reason after sticky view end
@@ -86,7 +87,12 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   contiguous in mailbox sequence order, overlapping flushes never race the
   pinned write slot (a busy `tryAcquireWriteSlot` makes `flushMailbox` return
   `closed := true` on an open session), and every flush is ordered before a
-  close. The pinned `flushMailbox` write slot serializes wire writes and may
+  close. The adapter flushes the mailbox before an offer that would exceed
+  either `writeQueue.maxQueuedMessages` or `writeQueue.maxQueuedBytes`,
+  tracking unflushed message count and payload bytes and resetting both after
+  the flush, and `sendBinary` follows the same chunked enqueue and flush
+  protocol at the effective chunk bound (a payload within the bound stays one
+  message). The pinned `flushMailbox` write slot serializes wire writes and may
   coalesce frames into one carrier write without merging messages, so each
   caller buffer is emitted as intact masked binary frames exactly once.
 
@@ -205,7 +211,11 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 - **Why:** the adapter's Config knobs bound the frames and messages a caller
   writes and the mailbox queue capacity, and an oversized message must be
   refused as a typed non-fatal limit without ending the session or corrupting
-  the frame sequence of the messages that follow it.
+  the frame sequence of the messages that follow it. The outbound bound is
+  checked before chunking, and `sendBinary` follows the same chunked enqueue
+  and flush protocol at the effective chunk bound (`socketWriteChunkBytes`
+  capped by a positive `writeQueue.maxQueuedBytes`), flushing before the next
+  offer would exceed either `maxQueuedMessages` or `maxQueuedBytes`.
 
 ## WS24 — explicit Config.closeTimeout bounds a withholding peer with the typed deadline
 
@@ -237,3 +247,48 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   its Close answer with the typed transport deadline and release the carrier,
   rather than hanging indefinitely; the adapter default remains `none` and this
   scenario does not assert the default's timing.
+
+## WS25 — default queue byte bound: a 1 MiB+1 write and sendBinary split and flush without parking; a small sendBinary stays one frame
+
+- **Actor:** a package caller of the exported
+  `Nats.Transport.LeanIn.WebSocket.connect`, `write`, `sendBinary` and `close`.
+- **Boundary:** the exported adapter over a loopback scripted RFC 6455 peer
+  (`ChannelPeers.WsAdapterPeer` script `.sendThenAnswerClose #[]`) that
+  completes the Upgrade, parses every masked client frame into
+  `(fin, opcode, payload)` records, answers the client's Close, and settles.
+- **Given:** the caller connects with the adapter default `Config`
+  (`writeQueue` default: `maxQueuedMessages = 256`, `maxQueuedBytes = 1048576`;
+  `socketWriteChunkBytes` default `writeFrameBytes = 1048576`;
+  `outboundFragmentBytes = 0`; `maxOutboundMessageBytes = none`), and the peer
+  has sent its `101`. Fixed caller buffers: `large` is exactly **1,048,577
+  bytes** (1 MiB + 1) with deterministic bytes (byte `i % 251` for index `i`),
+  `small` is exactly **512 bytes** with deterministic bytes.
+- **When:** the caller:
+  1. calls `write client large`, recording the returned count;
+  2. calls `sendBinary client large`, awaiting completion;
+  3. calls `sendBinary client small`, awaiting completion;
+  4. calls `close`.
+- **Then (relations bound to returned values and the peer's parsed frame list):**
+  - `large-write-completes`: step 1 returns exactly `1,048,577` (does not park
+    or fail);
+  - `large-write-frames`: the peer's frames for step 1, in arrival order, are
+    exactly two complete FIN-set binary frames (opcode `0x2`) with payloads
+    `large[0..1048576]` (1 MiB) and `large[1048576..1048577]` (1 byte), and
+    their payload concatenation equals the caller's `large` buffer
+    byte-for-byte (distinct messages, ordered, no merge or drop);
+  - `large-sendBinary-frames`: the peer's next two frames for step 2 are
+    exactly the same two complete binary frames (1 MiB and 1 byte,
+    concatenating to `large`), proving `sendBinary` splits at the effective
+    chunk bound and flushes across the queue byte bound;
+  - `small-sendBinary-single-frame`: step 3 succeeds and the peer's next frame
+    is exactly one complete binary frame whose payload equals the recorded
+    512-byte `small` buffer (a payload ≤ `maxQueuedBytes` stays one message);
+  - `close-succeeds`: step 4 succeeds, the peer parsed exactly one Close frame
+    after those five binary frames and answered it (close frame is the sixth
+    client frame).
+- **Why:** with the default 1 MiB queue byte bound, a write or `sendBinary`
+  larger than the bound must split at the effective chunk bound into complete
+  ordered binary frames and flush before an offer would exceed either queue
+  bound, instead of parking on a full mailbox while holding the write lock; a
+  payload within the bound stays one message, and close still follows the
+  ordered frame stream with its one answered Close exchange.

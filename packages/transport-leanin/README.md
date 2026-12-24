@@ -121,10 +121,16 @@ controls over `ReceiveControls`/`receiveWith?`, draining the retained suffix
 first and leaving message boundaries invisible; a zero size asks for at most
 65,536 octets; the suffix lives in `Http.WebSocket.RetainedBuffer` and is
 sliced with `takeView?`/`ByteView.toByteArray` without a suffix copy), `write`
-(splitting at `Config.socketWriteChunkBytes`, default `writeFrameBytes` 1 MiB
-with `0` falling back, into complete masked binary messages in order; each
-chunk enters the connection's `SendMailbox` and completes once
-`flushMailbox`'s `writtenSeq` covers it; an empty write sends no frame),
+(splitting at the effective chunk bound
+`min(Config.socketWriteChunkBytes, writeQueue.maxQueuedBytes)` when
+`maxQueuedBytes` is positive, default `writeFrameBytes` 1 MiB with `0` falling
+back, into complete masked binary messages in order; the adapter tracks
+unflushed message count and payload octets and flushes the mailbox before an
+offer would exceed `writeQueue.maxQueuedMessages` or
+`writeQueue.maxQueuedBytes`, so payloads beyond the queue byte bound complete
+as consecutive complete binary messages instead of parking; each chunk enters
+the connection's `SendMailbox` and completes once `flushMailbox`'s
+`writtenSeq` covers it; an empty write sends no frame),
 `flush` (drains pending mailbox entries and refuses a closed session as
 `.transport .closed`),
 `close`, `peerCloseInfo?` (the peer's validated close code and reason once the
@@ -132,8 +138,10 @@ session has observed it), and `stream : ConnectedStream` delegating to them. An
 observed peer close is ordinary, sticky end of stream for view reads, while view
 writes and flushes after it fail with `.transport .closed`; a local close or a
 closed session that did not observe the peer's close refuses view reads with
-`.transport .closed`, and the message-level `recv?`/`recv`/`sendBinary` keep
-whole-message behavior and refuse after an observed peer close with
+`.transport .closed`, and the message-level `recv?`/`recv` keep whole-message
+behavior while `sendBinary` stays one message within the effective chunk bound
+and splits larger payloads into consecutive complete binary messages through
+the same mailbox protocol; all refuse after an observed peer close with
 `.transport .closed`. The channel's `ws`/`wss` writes run on that view while its
 reads stay message-level. The adapter's message-level reads and its view reads
 keep separate read state: octets retained in the view's retained suffix are
@@ -183,8 +191,9 @@ peers and `peerCloseInfo?`. The dependency contract
 three sc-http-lean packages at the pinned rev and sub-directories, plus `leanin`
 and `sc_tls`), the package and eleven example manifests, both `flake.nix`
 `package-overrides.json` blocks and the `stage_leanin_deps` destinations;
-M2–M5 remain unchanged, and the focused `ws3`/`ws18`–`ws24` selectors (`ws23`
-and `ws24` are focused non-default Config-knob and closeTimeout scenarios)
+M2–M5 remain unchanged, and the focused `ws3`/`ws18`–`ws25` selectors (`ws23`,
+`ws24` and `ws25` are focused non-default Config-knob, closeTimeout and
+queue-bounded write/send scenarios)
 leave the default gate's selector PASS-row accounting unchanged.
 
 ## Adopted and preserved surfaces
@@ -227,20 +236,29 @@ This adapter adopts W3's client surface where it fits the binary NATS route:
 
 - **One send mailbox and `writtenSeq`.** `connect` opens one
   `SendMailbox` with `WebSocketLeanin.openMailbox` using
-  `Config.writeQueue`. View `write` chunks and `sendBinary` messages enter as
+  `Config.writeQueue`. Both view `write` and `sendBinary` payloads enter as
   distinct `.binary` `OutboundMessage`s through `SendMailbox.offer` (bounded,
   awaitable FIFO) and complete only after `Client.flushMailbox` reports
   `FlushResult.writtenSeq` covering the last accepted sequence with
   `closed == false`. A NATS `FLUSH`/PING buffer written through the same
   mailbox after prior `PUB` buffers is therefore ordered after them at both the
-  mailbox sequence and the pinned client's write slot. A view write splits at
-  `Config.socketWriteChunkBytes` (default `writeFrameBytes`, 1 MiB; `0` falls
-  back) into distinct complete binary messages; `writeQueue.coalesce` batches
-  wire frames into one carrier write without merging messages or messages'
-  payloads. `maxOutboundMessageBytes` is checked before an offer so an
-  oversized message returns the typed non-fatal `.messageLimit` refusal and
-  leaves the mailbox and session usable. `flush` drains pending mailbox entries
-  and refuses a closed session.
+  mailbox sequence and the pinned client's write slot. Both split at the
+  effective chunk bound: `Config.socketWriteChunkBytes` (default
+  `writeFrameBytes`, 1 MiB; `0` falls back), capped by a positive
+  `writeQueue.maxQueuedBytes` so one chunk fits an empty queue. Before each
+  offer the adapter flushes the mailbox when the next chunk would exceed
+  `writeQueue.maxQueuedMessages` or `writeQueue.maxQueuedBytes`, tracking
+  unflushed message count and payload octets and resetting both after the
+  flush, so a buffer larger than the queue byte bound (for example more than
+  the default 1 MiB) completes as consecutive complete binary messages rather
+  than parking; `sendBinary` stays one message when its payload is within the
+  bound (for example 512 bytes, or WS23's 8 bytes) and splits larger payloads
+  the same way. `writeQueue.coalesce` batches wire frames into one carrier
+  write without merging messages or messages' payloads.
+  `maxOutboundMessageBytes` is checked before an offer so an oversized message
+  returns the typed non-fatal `.messageLimit` refusal and leaves the mailbox
+  and session usable. `flush` drains pending mailbox entries and refuses a
+  closed session.
 - **Config knobs.** The adapter maps `writeQueue`, `outboundFragmentBytes`,
   `maxOutboundMessageBytes`, `socketWriteChunkBytes` and `closeTimeout` into
   `WebSocketLeanin.Config` with defaults that preserve the prior behavior
@@ -341,10 +359,15 @@ message typed non-fatal `.messageLimit` before an offer),
 back) and `closeTimeout` (`none` by default, preserving the unbounded close
 wait; a caller may set a bounded span such as `some 5000 ms`). The worker's
 hooks, clock and stop token map onto `TransportLeanin.Controls`. The adapter
-opens one client `SendMailbox` per connection, splits a view write at
-`socketWriteChunkBytes` into distinct complete binary messages enqueued through
-`SendMailbox.offer`, completes a write/send/flush only after
-`flushMailbox`'s `writtenSeq` covers the accepted entries, keeps one
+opens one client `SendMailbox` per connection, splits a view write and
+`sendBinary` payload at the effective chunk bound
+`min(socketWriteChunkBytes, writeQueue.maxQueuedBytes)` when the byte bound is
+positive into distinct complete binary messages enqueued through
+`SendMailbox.offer` (a `sendBinary` within the bound stays one message),
+flushes before an offer that would exceed `writeQueue.maxQueuedMessages` or
+`writeQueue.maxQueuedBytes` while tracking unflushed message count and payload
+octets, completes a write/send/flush only after `flushMailbox`'s `writtenSeq`
+covers the accepted entries, keeps one
 `writeLock` across each whole `write`/`sendBinary`/`flush` operation and
 `closeLock` then `writeLock` for close/abort, and makes no local frame pump.
 
@@ -1254,6 +1277,7 @@ The channel driver's selectors, each from a contract's `Focused runs` block:
 | `ws22` | `ConnectError` and `WebSocketError` mapping: refused TCP connect, rejected Upgrade `400`, untrusted TLS chain wording, `messageLimit 8388608`, `fragmentLimit 65536`, concurrent-read `.busy` and the `.releaseFailure` mapping are kept typed |
 | `ws23` | focused non-default: configured `socketWriteChunkBytes` 16 split a 24-byte write into two distinct binary messages, `outboundFragmentBytes` 8 split the first into binary plus continuation frames, a 41-byte `sendBinary` under `maxOutboundMessageBytes := some 40` returned typed non-fatal `.messageLimit 40` leaving the session usable, and `writeQueue := { maxQueuedMessages := 1 }` bounded the mailbox |
 | `ws24` | focused non-default: `closeTimeout := some 5000 ms` bounded a peer withholding its close reply on the harness clock, ending close with typed `WebSocketError.transport .deadline` at exactly 5000 ms, one Close frame exchanged and the carrier released |
+| `ws25` | focused non-default: queue-bounded writes and `sendBinary` payloads larger than `writeQueue.maxQueuedBytes` flush before an offer would exceed `maxQueuedMessages` or `maxQueuedBytes` and complete as consecutive complete binary messages instead of parking, while a small `sendBinary` stays one complete binary message |
 | `wsf` | raw WebSocket framing tolerance against a plaintext broker listener: a PUB protocol header or payload split across two binary WebSocket messages stays one MSG, and a batched PUB plus PING answers MSG before PONG |
 | `wss1`, `wss2`, `wss3` | verified WebSocket delivery, untrusted chain, nested failure after TLS and Upgrade |
 | `can5` | two sequential closes succeed with one peer close exchange |
@@ -1277,20 +1301,21 @@ of `L1-channel-ws.contract.md`, were pruned: they pinned the hand-written RFC
 6455 pump and scripted-transport adapter internals that now belong to
 sc-http-lean at the pinned revision (`Http/WebSocket/*`,
 `packages/websocket-leanin/check/*`, `tests/websocket/*`). `ws3` was
-re-expressed as the pre-dial target refusal and the seven contracts
-`ws18`–`ws24` (`tests/L1-ws-adapter-contracts.contract.md`) keep the
+re-expressed as the pre-dial target refusal and the eight contracts
+`ws18`–`ws25` (`tests/L1-ws-adapter-contracts.contract.md`) keep the
 NATS-visible adapter outcomes: peer Close 1008 code/reason with sticky EOF,
 concurrent-write serialization through the one mailbox, parked-read stop then
 ordered close with the default `closeTimeout := none`, text refusal on both
 surfaces, the
-typed `ConnectError`/`WebSocketError` mapping, and the focused Config-knob and
-explicit bounded `closeTimeout` scenarios `ws23`/`ws24`. The kept
+typed `ConnectError`/`WebSocketError` mapping, and the focused Config-knob,
+explicit bounded `closeTimeout` and queue-bounded write/send scenarios
+`ws23`/`ws24`/`ws25`. The kept
 NATS-over-WebSocket selectors are `ws1`, `ws2`, `ws4`, `wsf`,
 all `lbc*ws`/`lbc*wss`, `l1c1`–`l1c4`, `can5`, `wss1`–`wss3`, the public-client
 `ws`/`wss`/`tls`/`errors` selectors, and the service `failure`/`tls` ws and wss
-rows; no NATS-level assertion was weakened. `ws3` and `ws18`–`ws24` are focused
-selectors not wired into the default gate loops, with `ws23`/`ws24` outside the
-default gate counts.
+rows; no NATS-level assertion was weakened. `ws3` and `ws18`–`ws25` are focused
+selectors not wired into the default gate loops, with `ws23`/`ws24`/`ws25`
+outside the default gate counts.
 
 The client driver's selectors:
 
@@ -1435,7 +1460,7 @@ certificates — not a promise about another server version, a proxy or a trust
 store this repository does not run.
 
 The package's TLS boundary coverage observed on this pin is the channel
-  `tls1`–`tls8`, `ws1`, `ws2`, `ws4`, `ws18`–`ws24` and `wss1`–`wss3` selectors,
+`tls1`–`tls8`, `ws1`, `ws2`, `ws4`, `ws18`–`ws25` and `wss1`–`wss3` selectors,
 the channel `wsf` framing probe, the public-client `tls` selector, and the
 public-client WSS1–WSS4 contracts. Channel WSS2 (C11) passes with the exact TLS
 refusal `the server's certificate chain did not verify`; the untrusted
@@ -1485,7 +1510,14 @@ handshake, frame/message and Socket-view guarantees at the pinned revision.
   `SendMailbox.offer`, `flushMailbox`/`writtenSeq`), the mapped `Config` knobs
   (`writeQueue`, `outboundFragmentBytes`, `maxOutboundMessageBytes`,
   `socketWriteChunkBytes`, and `closeTimeout` defaulting to `none`), and the
-  `Http.WebSocket.RetainedBuffer`/`ByteView` retained-suffix representation. It
+  `Http.WebSocket.RetainedBuffer`/`ByteView` retained-suffix representation.
+  Both view `write` and `sendBinary` payloads split at the effective chunk bound
+  `min(socketWriteChunkBytes, writeQueue.maxQueuedBytes)` when the byte bound is
+  positive (`sendBinary` stays one message within the bound), and the adapter
+  tracks unflushed message count and payload octets and flushes before an offer
+  would exceed `maxQueuedMessages` or `maxQueuedBytes`, so payloads beyond the
+  queue byte bound complete as consecutive complete binary messages instead of
+  parking. It
   keeps its separate message/view read state and one `writeLock` across each
   whole write/send/flush operation (pinned `flushMailbox` reports `closed :=
   true` on a busy write slot even when open), `closeLock` then `writeLock` for
@@ -1598,8 +1630,8 @@ handshake, frame/message and Socket-view guarantees at the pinned revision.
 - `scripts/check.sh` builds the five contract drivers and runs the plain TCP
   and WebSocket channel selectors (`tcp1`, `tcp2`, `ws1`, `ws2`, the `lbc*`
   stop/deadline family, `l1c1`–`l1c4`, `can5`; the focused `ws3`, `ws4` and
-  `ws18`–`ws24` channel selectors are run by name, with `ws23`/`ws24` focused
-  non-default and outside the counts), the client's `tcp`, `ws`, `lifecycle`,
+  `ws18`–`ws25` channel selectors are run by name, with `ws23`/`ws24`/`ws25`
+  focused non-default and outside the counts), the client's `tcp`, `ws`, `lifecycle`,
   `errors`, `cross-call`, `released-loop`, `connection-handle` and
   `client-handle` selectors plus the `fetch` run, the service `service`,
   `machine`, `drain`, `failure` and `service-handle` selectors, the dispatch

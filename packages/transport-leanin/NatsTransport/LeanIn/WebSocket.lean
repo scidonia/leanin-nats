@@ -33,14 +33,20 @@ byte stream and a text frame that looks like a NATS message must not be parsed a
 
 **One writer and one closing path.** The adapter runs over `WebSocketLeanin` v0.28.0 and
 adopts its additive W3 client surface: one `SendMailbox` per connection, opened with
-`Config.writeQueue`, carries every view `write` chunk and every `sendBinary` message as one
+`Config.writeQueue`, carries every view `write` chunk and every `sendBinary` chunk as one
 `.binary` `OutboundMessage` in mailbox FIFO order; the call completes only after
 `Client.flushMailbox` reports `FlushResult.writtenSeq` covering its last accepted sequence, so
 a NATS `FLUSH`/PING buffer written through the same mailbox after prior `PUB` buffers is ordered
-after them at both the mailbox sequence and the pinned client's write slot. A view write splits
-at `Config.socketWriteChunkBytes` (default `writeFrameBytes`, 1 MiB; `0` falls back to it) into
-distinct complete binary messages; `writeQueue.coalesce` batches wire frames into one carrier
-write without merging messages. The adapter maps `outboundFragmentBytes`,
+after them at both the mailbox sequence and the pinned client's write slot. Both a view write
+and `sendBinary` split their payload into consecutive complete binary messages at the effective
+chunk bound: `Config.socketWriteChunkBytes` (default `writeFrameBytes`, 1 MiB; `0` falls back to
+it), capped by a positive `writeQueue.maxQueuedBytes` so one chunk fits an empty queue. Before
+each offer the adapter flushes the mailbox when the next chunk would exceed
+`writeQueue.maxQueuedMessages` or `writeQueue.maxQueuedBytes`, tracking unflushed message count
+and payload bytes, so a bounded queue never parks an offer; a zero message or byte bound refuses
+a positive payload with the typed `.protocol` refusal instead of parking. `writeQueue.coalesce`
+batches wire frames into one carrier write without merging messages. The adapter maps
+`outboundFragmentBytes`,
 `maxOutboundMessageBytes` (checked before an offer so an oversized message is the typed
 non-fatal `.messageLimit` refusal and leaves the mailbox clean) and `closeTimeout` (default
 `none`, preserving the existing unbounded close wait; a caller may set a bounded budget such as
@@ -550,6 +556,7 @@ structure Client where
   private writeChunkBytes : Nat
   private maxOutboundMessageBytes : Option Nat
   private maxQueuedMessages : Nat
+  private maxQueuedBytes : Nat
   /-- The stop token the session's transport was established with, captured by
   its takeover controls. Cancelling it makes a captured-controls receive take
   the non-scoped stop failure path and release the carrier without a Close
@@ -728,7 +735,7 @@ def connect (config : Config) (hooks : LeanIn.Runtime.Hooks)
     if config.socketWriteChunkBytes == 0 then writeFrameBytes else config.socketWriteChunkBytes
   pure ⟨inner, socket, mailbox, retained, state, writeLock, closeLock, config.host,
     writeChunkBytes, config.maxOutboundMessageBytes, config.writeQueue.maxQueuedMessages,
-    stop⟩
+    config.writeQueue.maxQueuedBytes, stop⟩
 
 /-! ## Whole-message reads and sends -/
 
@@ -791,6 +798,27 @@ private def checkOutboundBound (client : Client) (payloadBytes : Nat) : Async Un
       if payloadBytes > bound then throw (.messageLimit bound)
       else pure ()
 
+/-- The largest chunk one adapter message may carry under the send queue's byte
+bound: the resolved socket write chunk, capped by a positive
+`writeQueue.maxQueuedBytes` so a chunk fits an empty queue. The caller has
+already refused a positive payload when the byte bound is zero. -/
+private def effectiveChunkBytes (client : Client) : Nat :=
+  if client.maxQueuedBytes == 0 then client.writeChunkBytes
+  else min client.writeChunkBytes client.maxQueuedBytes
+
+/-- Refuse a payload the configured send queue could never admit instead of
+letting the awaitable mailbox offer park forever: `maxQueuedMessages` zero
+refuses any message, and `maxQueuedBytes` zero refuses a positive payload. A
+zero-length `sendBinary` is still admitted when only the byte bound is zero,
+matching the pinned queue's `0 + 0 <= 0` check. -/
+private def checkQueueBounds (client : Client) (payloadBytes : Nat) : Async Unit := do
+  if client.maxQueuedMessages == 0 then
+    throw (.protocol
+      "the WebSocket send queue allows no queued messages: writeQueue.maxQueuedMessages is 0")
+  if payloadBytes > 0 && client.maxQueuedBytes == 0 then
+    throw (.protocol
+      "the WebSocket send queue allows no queued bytes: writeQueue.maxQueuedBytes is 0")
+
 /-- Offer one message to the client mailbox and return its accepted sequence.
 The awaitable offer waits for queue space; a closed fence is the typed closed
 refusal. -/
@@ -812,18 +840,60 @@ private partial def flushWritten (client : Client) (lastSeq : Nat) : Async Unit 
   else if result.closed then throw (.transport .closed)
   else flushWritten client lastSeq
 
-/-- Send one binary message as one mailbox message, completed only after
-`flushMailbox` reports its sequence written. The whole message stays one
-application message; `outboundFragmentBytes` may still split its wire frames.
-The enqueue and flush loop run under the adapter write lock. -/
+/-- Offer `bytes` as consecutive complete `.binary` mailbox messages of at most
+`chunkBytes` octets, completing only once `flushMailbox` reports the last
+chunk's sequence written. Empty bytes remain one empty message (callers that
+write no message handle the empty view write before calling). The loop flushes
+before an offer that would leave the queue over `maxQueuedMessages` or
+`maxQueuedBytes`, tracking unflushed message count and payload bytes, and
+resets both after the flush; every chunk is at most the effective chunk bound,
+which fits an empty queue, so an offer never parks on the queue bounds. The
+caller holds the adapter write lock and has already refused closed and
+outbound-bound violations. -/
+private def offerChunks (client : Client) (bytes : ByteArray) (chunkBytes : Nat) :
+    Async Unit := do
+  let total := bytes.size
+  if total == 0 then
+    let lastSeq ← offerOne client { kind := .binary, payload := bytes }
+    flushWritten client lastSeq
+  else do
+    let mut offset := 0
+    let mut lastSeq := 0
+    let mut unflushedMessages := 0
+    let mut unflushedBytes := 0
+    while offset < total do
+      let count := min chunkBytes (total - offset)
+      if unflushedMessages + 1 > client.maxQueuedMessages
+          || unflushedBytes + count > client.maxQueuedBytes then
+        flushWritten client lastSeq
+        unflushedMessages := 0
+        unflushedBytes := 0
+      let chunk :=
+        if offset == 0 && count == total then bytes
+        else bytes.extract offset (offset + count)
+      let seq ← offerOne client { kind := .binary, payload := chunk }
+      lastSeq := seq
+      unflushedMessages := unflushedMessages + 1
+      unflushedBytes := unflushedBytes + count
+      offset := offset + count
+    flushWritten client lastSeq
+
+/-- Send binary `bytes` on the whole-message surface, split into consecutive
+complete `.binary` mailbox messages at the effective chunk bound (the resolved
+`Config.socketWriteChunkBytes` capped by a positive `writeQueue.maxQueuedBytes`)
+and completed only after `flushMailbox` reports the last chunk's sequence
+written. A payload within the chunk bound stays one application message (so a
+small send remains one frame), while `outboundFragmentBytes` may still split
+any message's wire frames; the whole payload is checked against
+`Config.maxOutboundMessageBytes` before any offer so an oversized send is the
+typed non-fatal `.messageLimit` refusal and leaves the mailbox clean. The
+enqueue and flush loop run under the adapter write lock. -/
 def sendBinary (client : Client) (bytes : ByteArray) : Async Unit :=
   withWriteLock client do
     refuseWrite client
     checkOutboundBound client bytes.size
-    let message : WebSocketLeanin.OutboundMessage :=
-      { kind := .binary, payload := bytes }
-    let lastSeq ← offerOne client message
-    flushWritten client lastSeq
+    checkQueueBounds client bytes.size
+    offerChunks client bytes (effectiveChunkBytes client)
 
 /-! ## Stream view -/
 
@@ -931,36 +1001,27 @@ def readWith? (client : Client) (stop : LeanIn.Task.Task Unit)
 A session that is closed, closing, or has observed the peer's close refuses
 with `.transport .closed` before any work; an empty buffer writes no message and
 returns `0`. Otherwise the buffer is split into consecutive chunks of at most
-`Config.socketWriteChunkBytes` octets (`writeFrameBytes`, 1 MiB, when zero),
-each offered as its own complete `.binary` mailbox message in order; the call
-completes only once `flushMailbox` reports every chunk's sequence written. The
-whole enqueue-plus-flush operation holds the adapter write lock so concurrent
-callers' chunks stay contiguous and flushes never overlap. -/
+the effective chunk bound — `Config.socketWriteChunkBytes` octets
+(`writeFrameBytes`, 1 MiB, when zero), capped by a positive
+`writeQueue.maxQueuedBytes` — each offered as its own complete `.binary`
+mailbox message in order. Before each offer the mailbox is flushed when the
+next chunk would exceed `writeQueue.maxQueuedMessages` or
+`writeQueue.maxQueuedBytes` (tracking unflushed message count and payload bytes,
+resetting both after the flush), and the call completes only once
+`flushMailbox` reports every chunk's sequence written; a zero queue bound
+refuses a positive buffer with the typed `.protocol` refusal rather than
+parking. The whole enqueue-plus-flush operation holds the adapter write lock so
+concurrent callers' chunks stay contiguous and flushes never overlap. -/
 def write (client : Client) (bytes : ByteArray) : Async Nat := do
   let total := bytes.size
   withWriteLock client do
     refuseWrite client
     if total == 0 then pure 0
     else do
-      let chunkBytes := client.writeChunkBytes
+      checkQueueBounds client total
+      let chunkBytes := effectiveChunkBytes client
       checkOutboundBound client (min chunkBytes total)
-      let capacity := max 1 client.maxQueuedMessages
-      let mut offset := 0
-      let mut lastSeq := 0
-      let mut unflushed := 0
-      while offset < total do
-        if unflushed >= capacity then
-          flushWritten client lastSeq
-          unflushed := 0
-        let count := min chunkBytes (total - offset)
-        let chunk :=
-          if offset == 0 && count == total then bytes
-          else bytes.extract offset (offset + count)
-        let seq ← offerOne client { kind := .binary, payload := chunk }
-        lastSeq := seq
-        unflushed := unflushed + 1
-        offset := offset + count
-      flushWritten client lastSeq
+      offerChunks client bytes chunkBytes
       pure total
 
 /-- Drain the client mailbox's admitted entries through `flushMailbox` until a

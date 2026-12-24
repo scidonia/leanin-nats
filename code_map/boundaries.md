@@ -376,7 +376,13 @@ The core library does not provide these, and no theorem is about them:
   any dial, writes and flushes through one send mailbox
   (`openMailbox`/`SendMailbox.offer` + `flushMailbox`/`writtenSeq`, ordering a
   NATS `FLUSH`/PING buffer after prior `PUB` buffers at mailbox sequence and the
-  pinned write slot), keeps
+  pinned write slot; view `write` and `sendBinary` payloads split at the
+  effective chunk bound `min(socketWriteChunkBytes, writeQueue.maxQueuedBytes)`
+  when the byte bound is positive, the adapter tracks unflushed message count
+  and payload octets and flushes before an offer would exceed `maxQueuedMessages`
+  or `maxQueuedBytes` so payloads beyond the queue byte bound complete as
+  consecutive complete binary messages instead of parking, and `sendBinary`
+  stays one message within the bound), keeps
   `Http.WebSocket.RetainedBuffer`/`ByteView` for its retained read suffix, holds
   one `writeLock` across each whole write/send/flush operation and `closeLock`
   then `writeLock` for close/abort, refuses text on the binary route and keeps
@@ -555,7 +561,7 @@ The core library does not provide these, and no theorem is about them:
   session with the endpoint's `caFile`; trust, chain and host-name decisions are
   OpenSSL's, so no theorem here covers
   them. The LeanIn channel contracts observed on the current pin are `tls1`–`tls8`,
-  `ws1`, `ws2`, `ws4`, `ws18`–`ws24`, `wss1`–`wss3` and `wsf`; the client `tls`
+  `ws1`, `ws2`, `ws4`, `ws18`–`ws25`, `wss1`–`wss3` and `wsf`; the client `tls`
   selector includes the ported TLS2/3/5/8/9 relations and the service driver has
   its `tls` selector. Channel
   WSS2 (C11) passes with the exact refusal `the server's certificate chain did

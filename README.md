@@ -210,10 +210,18 @@ is a thin adapter: it maps the endpoint/TLS configuration onto
 `outboundFragmentBytes`, `maxOutboundMessageBytes`, `socketWriteChunkBytes`
 defaulting to `writeFrameBytes` 1 MiB with `0` falling back, and `closeTimeout`
 defaulting to `none`), validates the target before any dial, opens one
-`SendMailbox` per connection and routes view `write` chunks and `sendBinary`
+`SendMailbox` per connection and routes view `write` and `sendBinary` payloads
 through `SendMailbox.offer` plus `Client.flushMailbox`/`FlushResult.writtenSeq`
-coverage (a NATS `FLUSH`/PING buffer written after prior `PUB` buffers is
-ordered after them at mailbox sequence and the pinned write slot; chunks stay
+coverage (both split at the effective chunk bound
+`min(Config.socketWriteChunkBytes, writeQueue.maxQueuedBytes)` when
+`maxQueuedBytes` is positive, with default `writeFrameBytes` 1 MiB and `0`
+falling back; the adapter tracks unflushed message count and payload octets and
+flushes before an offer would exceed `writeQueue.maxQueuedMessages` or
+`writeQueue.maxQueuedBytes`, so payloads beyond the queue byte bound complete
+as consecutive complete binary messages instead of parking; `sendBinary` stays
+one message within the bound and splits larger payloads the same way; a NATS
+`FLUSH`/PING buffer written after prior `PUB` buffers is ordered after them at
+mailbox sequence and the pinned write slot; chunks stay
 distinct complete binary messages; `writeQueue.coalesce`
 only batches wire frames in one carrier write; `maxOutboundMessageBytes` yields
 the typed non-fatal `.messageLimit` refusal before an offer), holds one
@@ -538,9 +546,9 @@ and the package and eleven example manifests inherit the same three entries)
 plus `leanin` and `sc_tls`, the
 package and eleven example manifests, both `flake.nix` `package-overrides.json`
 blocks and the `stage_leanin_deps` destinations; M2–M5 retain their selector
-accounting and the focused `ws3`/`ws18`–`ws24` selectors (`ws23` and `ws24` are
-focused non-default Config-knob and closeTimeout scenarios) do not enter the
-default gate counts.
+accounting and the focused `ws3`/`ws18`–`ws25` selectors (`ws23`, `ws24` and
+`ws25` are focused non-default Config-knob, closeTimeout and queue-bounded
+write/send scenarios) do not enter the default gate counts.
 The slow set under
 `scripts/check-slow.sh` (`NATS_LEAN_SLOW=1`) is LeanIn's channel and client TLS
 and `wss://` selectors, the service `tls` selector and the channel `wsf` framing
@@ -885,7 +893,13 @@ the later ones build on the earlier ones.
    `Http.WebSocket.Session` core and W3's additive client surface: the adapter
    adopts one send mailbox per connection (`openMailbox`, `offer`,
    `flushMailbox`/`writtenSeq` ordering NATS `FLUSH`/PING buffers after prior
-   `PUB`s at mailbox sequence and the pinned write slot), maps `writeQueue`,
+   `PUB`s at mailbox sequence and the pinned write slot; view `write` and
+   `sendBinary` payloads split at the effective chunk bound
+   `min(Config.socketWriteChunkBytes, writeQueue.maxQueuedBytes)` when the byte
+   bound is positive, and the adapter tracks unflushed message count and payload
+   octets and flushes before an offer would exceed `maxQueuedMessages` or
+   `maxQueuedBytes`, so payloads beyond the queue byte bound complete as
+   consecutive complete binary messages without parking), maps `writeQueue`,
    `outboundFragmentBytes`, `maxOutboundMessageBytes`, `socketWriteChunkBytes`
    (default `writeFrameBytes`, 1 MiB; `0` falls back) and `closeTimeout`
    (default `none`; a caller may set a bounded span such as `some 5000 ms`),
@@ -903,7 +917,7 @@ the later ones build on the earlier ones.
    protocol failures. The WebSocket RFC 6455 contracts belong to sc-http-lean
    (`Http/WebSocket/*`, `packages/websocket-leanin/check/*`,
    `tests/websocket/*`); the NATS-visible adapter contracts are `ws1`, `ws2`,
-   `ws4`, `ws18`–`ws24` (`ws23`/`ws24` focused non-default), `wsf`,
+   `ws4`, `ws18`–`ws25` (`ws23`/`ws24`/`ws25` focused non-default), `wsf`,
    `lbc*ws/wss`, `l1c1`–`l1c4`, `can5`, `wss1`–`wss3`
    and the client/service ws/wss selectors.
    `Config.caFile` adds a PEM trust anchor to the system roots and no
@@ -919,8 +933,9 @@ the later ones build on the earlier ones.
    `scripts/check.sh` builds its five contract drivers and runs a partial
    selector list (full list: `scripts/check.sh:74-124,269-289`), keeping those
    TLS and `wss://` selectors in the slow set. The channel driver's WebSocket
-   adapter contracts are `ws3` and the seven `ws18`–`ws24` contracts (focused,
-   run by name; `ws23` and `ws24` stay outside the default gate counts) after
+   adapter contracts are `ws3` and the eight `ws18`–`ws25` contracts (focused,
+   run by name; `ws23`, `ws24` and `ws25` stay outside the default gate counts)
+   after
    the old scripted adapter selectors `ws5`–`ws17` and their
    `L1-ws-adapter-*.md`/`L1-channel-ws-extension-refusal.contract.md` files were
    pruned with the hand-written RFC 6455 pump. The LeanIn client retries an
