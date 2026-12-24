@@ -30,12 +30,14 @@ the binary NATS route is refused as a non-fatal `.protocol`: it is not delivered
 next receive still proceeds. The view refuses text the same way because NATS carries a binary
 byte stream and a text frame that looks like a NATS message must not be parsed as one.
 
-**One writer and one closing path.** `WebSocketLeanin` v0.25.0 has no write admission:
-concurrent `sendBinary` calls on one client are fatal. Every adapter write, message send, flush
-and close is therefore serialized on one `LeanIn.Task.Sync.Mutex`. Close also sequences
-deterministically: it marks the adapter closing, signals the stop token of any parked receive,
-awaits that receive's settlement (so its WebSocketLeanin admission is released), and only then
-calls `Socket.close`; there is no polling loop and no local pump. After close starts, new reads
+**One writer and one closing path.** `WebSocketLeanin` v0.27.0 has write admission, close
+fencing and `Config.closeTimeout`, and carries the canonical `Http.WebSocket.Session` core,
+but this adapter still serializes every write, message send, flush and close on one
+`LeanIn.Task.Sync.Mutex` and leaves `closeTimeout` at its default `none`; W3's additive
+send-queue, batch and pump surface is not adopted. Close still sequences deterministically:
+it marks the adapter closing, signals the stop token of any parked receive, awaits that
+receive's settlement (so its WebSocketLeanin admission is released), and only then calls
+`Socket.close`; there is no polling loop and no local pump. After close starts, new reads
 and writes fail `.transport .closed`; a peer close observed by a read is sticky view EOF
 (`none`) and makes later view reads return end of stream while application writes and flushes
 fail `.transport .closed`. `peerCloseInfo?` delegates to the client and surfaces the peer's

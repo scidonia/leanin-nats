@@ -74,9 +74,10 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   length; the peer's parsed binary frames number exactly four, all FIN-set
   binary frames, carry a total payload equal to the sum of the four buffers,
   and each caller buffer appears in exactly one parsed frame's payload.
-- **Why:** the pinned client has no write admission of its own, so a concurrent
-  adapter write that is not serialized can fail fatally or interleave frames;
-  serialization must keep every caller buffer intact and exactly once.
+- **Why:** the pinned `WebSocketLeanin` v0.27.0 client admits writes through an
+  ordered serialized write slot, and the adapter additionally serializes every
+  adapter write and close on one mutex so each caller buffer is emitted as
+  intact masked binary frames exactly once.
 
 ## WS20 — a stopped parked read settles before one ordered close and close is idempotent
 
@@ -95,8 +96,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   second `close` also completes successfully; the peer parsed exactly one client
   Close frame, sent one close reply, and saw exactly one client frame in total.
   The peer answers the Close; the contract asserts no close timeout because the
-  pinned `WebSocketLeanin.Client.close` has no `closeTimeout` parameter and the
-  adapter adds no local timer beyond the existing close exchange.
+  adapter leaves the pinned `WebSocketLeanin.Config.closeTimeout` at its default
+  `none` and adds no local timer beyond the existing close exchange.
 - **Why:** starting a close while a read is parked must stop that read and wait
   for its settlement before writing the Close frame, and repeated closes must
   share the one exchange rather than writing another frame or reporting busy.

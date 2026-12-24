@@ -88,15 +88,19 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   reader (`connectionReader`, a compiled `async def` pinned-body machine
   spawned by `connectionBody` through `connectionReader.spawn`, issuing one
   carrier read at a time through `readerTurn` and `Channel.read?` and for TCP
-  awaiting `PinnedConn.recvAsync` in the compiled `carrierRecv` machine, and
-  queueing each chunk to the owner queue through `sendOwnerEvent`) and the
-  subscription delivery internals (the per-subscription mailbox, its
-  dispatcher task and in-flight delivery state) are implementation sites and
-  are never asserted directly. The composition relies on the carrier read
+  awaiting `PinnedConn.awaitEagerRecvAsync` in the compiled `carrierRecv`
+  machine (the LeanIn v0.34 lowered form of the source `PinnedConn.recvAsync`
+  await), and queueing each chunk to the owner queue through
+  `sendOwnerEvent`) and the subscription delivery internals (the
+  per-subscription mailbox, its dispatcher task and in-flight delivery state)
+  are implementation sites and are never asserted directly. The composition
+  relies on the carrier read
   contract: the compiled reader issuing one read at a time
   (`NatsTransport/LeanIn/Dispatch.lean:4348`, `:4375`), the compiled
-  `carrierRecv` machine's `PinnedConn.recvAsync` machine-await on the
-  connection owner lane (`NatsTransport/LeanIn/Dispatch.lean:1336-1340`), and
+  `carrierRecv` machine's v0.34 lowered `PinnedConn.awaitEagerRecvAsync`
+  machine-await on the connection owner lane (lowered from the source
+  `PinnedConn.recvAsync` call at
+  `NatsTransport/LeanIn/Dispatch.lean:1336-1340`), and
   `Channel.read?`'s per-carrier read paths
   (`NatsTransport/LeanIn/Dispatch.lean:1587`); the direct-TLS bounded-stall
   pump read and the pending/sized read split retaining the unreturned suffix
@@ -131,7 +135,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 
 **Why:** the compiled `connectionReader` loop issues one carrier read at a time
 — `readerTurn` through `Channel.read?`, and for TCP the compiled `carrierRecv`
-machine awaiting `PinnedConn.recvAsync` on the connection owner lane — and
+machine awaiting `PinnedConn.awaitEagerRecvAsync` (v0.34 lowered from
+`PinnedConn.recvAsync`) on the connection owner lane — and
 queues each chunk to the owner queue through `sendOwnerEvent` in append order;
 a control wake never stops or re-issues a read, so bytes arriving across a
 control event remain in the in-flight read or queued to the owner and are fed
@@ -179,8 +184,9 @@ observable at the public surface without asserting the internal reader state.
 **Why (Case 2):** a control wake does not race the read: the compiled
 `connectionReader` loop keeps its one carrier read in flight across the wake
 through `readerTurn` and the compiled `carrierRecv` machine's
-`PinnedConn.recvAsync` await, and the owner drains queued `.bytes` events from
-the owner queue in append order. Bytes that complete the in-flight read while
+`PinnedConn.awaitEagerRecvAsync` await (v0.34 lowered from
+`PinnedConn.recvAsync`), and the owner drains queued `.bytes` events from the
+owner queue in append order. Bytes that complete the in-flight read while
 the owner handles the flush control are queued and must not vanish before
 `Session.feed`; on direct TLS, a sized read's unreturned suffix stays in the
 pending buffer, and a close resolves parked waiters without consuming data.
@@ -267,7 +273,7 @@ execution by thread identity (every handler delivery step runs on the
 connection worker thread the episode body recorded), per-subscription
 serialization (the one-in-flight-held and resumed-after-release relations), and
 sibling progress during the park. It does not claim resumption affinity for
-arbitrary handler-body awaits: under LeanIn v0.26.0's documented resolver-push
+arbitrary handler-body awaits: under LeanIn v0.34.0's documented resolver-push
 delivery rule, a waiting computation's continuation is delivered as an item on
 the resolving step's route — `Task/Basic.lean:1609-1611` (`Join.deliver push ctx run v`,
 called from `Join.deliverWaiters` at `:1649`) and `Task/Basic.lean:1973`
@@ -419,7 +425,7 @@ message makes a resume that drifts to another carrier observable at the public
 pull surface. What is pinned here is CO1 resumption affinity for the pull
 receiver (and the home receiver path), alongside owner-lane exclusion and
 per-home serialization in `ha`; per-home resumption for arbitrary handler-body
-awaits is not claimed, because LeanIn v0.26.0's documented resolver-push
+awaits is not claimed, because LeanIn v0.34.0's documented resolver-push
 delivery rule delivers a waking waiter's continuation on the resolving step's
 route (`Task/Basic.lean:1609-1611` `Join.deliver push ctx run v`, called at `:1649`;
 `Task/Basic.lean:1973` `Task.Async.await`).
@@ -1890,11 +1896,13 @@ The six scenarios share one actor, boundary, instrument and mock shape:
   `defn`/`opaque` with value and `.step._unsafe_rec` `defn` with value when
   `.step` is `opaque`, `.run` `defn` with value). On the body-carrying member,
   `carrierRecv.step` value must contain a flattened application head
-  `LeanIn.Runtime.PinnedConnRoute.awaitOp` whose direct argument at index 3
-  has flattened head `LeanIn.Runtime.PinnedConn.recvAsync`, and
-  `carrierSend.step._unsafe_rec` value must contain the same `awaitOp`
-  application whose direct argument at index 3 has flattened head
-  `LeanIn.Runtime.PinnedConn.sendAsync`. R3 checks `bridgeTransport`,
+  `LeanIn.Runtime.PinnedConn.awaitEagerRecvAsync`, the LeanIn v0.34 lowered
+  carried eager-receive await form that replaces the v0.26.0
+  `PinnedConnRoute.awaitOp`/`PinnedConn.recvAsync` shape in this compiled
+  step, and `carrierSend.step._unsafe_rec` value must contain a
+  `LeanIn.Runtime.PinnedConnRoute.awaitOp` application whose direct argument
+  at index 3 has flattened head `LeanIn.Runtime.PinnedConn.sendAsync`. R3
+  checks `bridgeTransport`,
   `bridgeSendAll`, `carrierRecvOp` and `carrierSendOp` each as a `defn` with a
   value; the `bridgeTransport` value's `LeanIn.Net.Transport.mk` literal field
   at argument index 1 (`recv`) is a closure whose body contains an application
@@ -1903,22 +1911,41 @@ The six scenarios share one actor, boundary, instrument and mock shape:
   value contains an application head `carrierSendOp`; the `carrierRecvOp`
   value contains an application head `carrierRecv`; and the `carrierSendOp`
   value contains an application head `carrierSend`. The detail line reports
-  each member, reference kind, argument index and predicate result.
+  each member, reference kind, any checked argument index and predicate result.
 - **Why:** reads and writes must travel through compiled machine-await forms of
   the pinned receive and send operations and through the bridge's compiled
-  carrier wiring, with each operation constant a direct argument of the
-  `awaitOp` application in the named body member rather than a loose
-  co-occurrence anywhere in a family.
-- **Reachability: `red`** at `b6c4fe6a71c8af4a64e4014cac33d474fb234776`.
-- **Base observation:** the elaborated base module has no `carrierRecv` or
-  `carrierSend` family declarations and no `bridgeSendAll`, `carrierRecvOp` or
-  `carrierSendOp` definitions; its `bridgeTransport` exists but its `recv`
-  field calls `LeanIn.Runtime.PinnedConn.recvAsync` directly and its `sendAll`
-  field calls the old `Bridge.writeAll` path rather than the compiled carrier
-  helpers, and its module expressions do not carry the compiled pinned
-  receive/send await applications. R2 and R3 fail at their own Then with
-  missing declarations and structural predicates while R5, R8 and R10 pass;
-  exit `1`.
+  carrier wiring: the carried receive is the v0.34 lowered
+  `PinnedConn.awaitEagerRecvAsync` form in the compiled `carrierRecv` step,
+  while the compiled send retains the `PinnedConnRoute.awaitOp` application
+  with `PinnedConn.sendAsync` as its direct op argument in the named body
+  member, rather than each operation constant being a loose co-occurrence
+  anywhere in a family.
+- **Reachability: `red`** at `90c67fffcdb4622e55b7948d9eba7a08bb97b883` for
+  the v0.34 lowered shape (historical family red at
+  `b6c4fe6a71c8af4a64e4014cac33d474fb234776`).
+- **Base observation:** the isolated base `90c67fff…` tree built under the
+  v0.26.0 pins with only the updated `ContractDispatch.lean` assertion bytes
+  copied in (base pins unchanged) built `nats-transport-leanin-contract-dispatch`
+  exit `0` (607 jobs) and ran `compiled-loop` exit `1`:
+  `pinned-recv-send-compiled-await-present` failed at its own Then with
+  `carrierRecv.step(value-app)->PinnedConn.awaitEagerRecvAsync=missing` and
+  `carrierSend.step._unsafe_rec(value-app)->PinnedConnRoute.awaitOp(op-arg=PinnedConn.sendAsync)=found`,
+  `result` reported `1 of 10 relations failed`, and the other nine relations
+  passed (no other regression). The base-pinned v0.26.0 `LeanIn/Async.lean`
+  has zero `awaitEagerRecvAsync` occurrences and lowers pinned-body awaits via
+  `(LeanIn.Runtime.PinnedConn.route c).awaitOp`. The worktree compiled-loop at
+  `833018e…` exits `0` with 10/10 relations, including
+  `carrierRecv.step(value-app)->PinnedConn.awaitEagerRecvAsync=found`.
+  Historically at
+  `b6c4fe…` the elaborated base module had no
+  `carrierRecv` or `carrierSend` family declarations and no `bridgeSendAll`,
+  `carrierRecvOp` or `carrierSendOp` definitions; its `bridgeTransport`
+  existed but its `recv` field called `LeanIn.Runtime.PinnedConn.recvAsync`
+  directly and its `sendAll` field called the old `Bridge.writeAll` path
+  rather than the compiled carrier helpers, and its module expressions did
+  not carry the compiled pinned receive/send await applications; R2 and R3
+  failed at their own Then with missing declarations and structural predicates
+  while R5, R8 and R10 passed; exit `1`.
 
 ### CL3 — retired writer child and custom owner-route awaitable are absent
 

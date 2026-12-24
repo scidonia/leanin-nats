@@ -189,12 +189,6 @@ else
   leanin_lib=".lake/packages/leanin/.lake/build/lib"
   env "${driver_env[@]}" \
     timeout 120 lake env lean \
-      --load-dynlib="$leanin_lib/libnetuv.so" \
-      --load-dynlib="$leanin_lib/libpinned_cell.so" \
-      --load-dynlib="$leanin_lib/liblane_handoff_common.so" \
-      --load-dynlib="$leanin_lib/liblane_handoff_spsc.so" \
-      --load-dynlib="$leanin_lib/liblane_handoff_mpsc.so" \
-      --load-dynlib="$leanin_lib/libsync_core.so" \
       --load-dynlib="$leanin_lib/libleanin_LeanIn.so" \
       --run "$driver" "$port"
 fi
