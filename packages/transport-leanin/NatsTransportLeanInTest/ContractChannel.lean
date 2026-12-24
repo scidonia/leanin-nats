@@ -1642,7 +1642,7 @@ private inductive Tcp3Step where
 /-- The message the public channel reports when a step is issued from a carrier
 that is not the one that opened the pinned connection. -/
 private def tcp3OwnerRefusal : String :=
-  "PinnedClient: operation is not on its owning carrier"
+  "PinnedClient.sendAll: the step is not firing on the PinnedClient's owning carrier; run the operation on the lane that connected the client, or return the handle to that lane"
 
 /-- Run one computation on the executor's named worker, handing back the
 handle its result is delivered to, so the scenario chooses the carrier that
@@ -2280,13 +2280,6 @@ private def wsAdapterAwaitJoin {ε : Type} (gate : Task.Join Unit) : Task.EAsync
   Task.EAsync.ofAsync ⟨fun k ctx =>
     Task.Join.onReady gate ctx (fun () ctx' => k () ctx')⟩
 
-/-- Let a spawned computation reach its first suspension before the caller
-continues. -/
-private def wsAdapterYield {ε : Type} : Task.EAsync ε Unit := do
-  let gate ← Task.EAsync.ofAsync (Task.Async.ofIO (Task.Join.new : IO (Task.Join Unit)))
-  let _ ← Task.MonadAsync.spawn (wsAdapterSignalJoin gate)
-  wsAdapterAwaitJoin gate
-
 /-- Await a spawned adapter operation under a setup bound; expiry is setup,
 never a relation. -/
 private def wsAdapterAwaitHandle {α : Type} (tag : String) (clock : Runtime.Clock)
@@ -2555,10 +2548,13 @@ private def runWs20 : IO UInt32 := do
                setup := some s!"the adapter connect failed ({renderConnectOutcome connect})" }
     | .ok client => do
       let readStop ← Task.EAsync.ofAsync (Task.Async.ofIO wsAdapterNewStop)
-      let readHandle ← Task.MonadAsync.spawn
-        (captureWebSocket
+      let readStarted ← Task.EAsync.ofAsync
+        (Task.Async.ofIO (Task.Join.new : IO (Task.Join Unit)))
+      let readHandle ← Task.MonadAsync.spawn (do
+        wsAdapterSignalJoin readStarted
+        captureWebSocket
           (Nats.Transport.LeanIn.WebSocket.readWith? client readStop none 0))
-      wsAdapterYield
+      wsAdapterAwaitJoin readStarted
       wsAdapterCancelStop readStop
       let firstClose ← captureWebSocket (Nats.Transport.LeanIn.WebSocket.close client)
       let readResult ← wsAdapterAwaitHandle "WS20" clock readHandle
@@ -2877,10 +2873,13 @@ private def ws22Busy : IO (Except IO.Error (List C2Relation)) := do
     let outcome ← match connect with
       | .ok client => do
         let firstStop ← Task.EAsync.ofAsync (Task.Async.ofIO wsAdapterNewStop)
-        let firstHandle ← Task.MonadAsync.spawn
-          (captureWebSocket
+        let firstStarted ← Task.EAsync.ofAsync
+          (Task.Async.ofIO (Task.Join.new : IO (Task.Join Unit)))
+        let firstHandle ← Task.MonadAsync.spawn (do
+          wsAdapterSignalJoin firstStarted
+          captureWebSocket
             (Nats.Transport.LeanIn.WebSocket.readWith? client firstStop none 0))
-        wsAdapterYield
+        wsAdapterAwaitJoin firstStarted
         let secondStop ← Task.EAsync.ofAsync (Task.Async.ofIO wsAdapterNewStop)
         let second ← captureWebSocket
           (Nats.Transport.LeanIn.WebSocket.recv? client secondStop none)

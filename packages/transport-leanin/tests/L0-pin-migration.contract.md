@@ -289,7 +289,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 
 - **Then:** the process exits `0`, its stdout carries `57` rows with `|PASS|`
   and no row with `|FAIL|`, and it carries the row
-  `CLIENT|c15-connect-control|PASS|the client started and released`. The c15
+  `CLIENT|c15-connect-control|PASS|the connection started and released`. The c15
   relation defines release as reset-seen or eof-seen; the exact close semantics
   belong to the runtime.
 - **Why:** the c15 connect control is the same-run affirmative witness beside
