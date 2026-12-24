@@ -597,6 +597,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   grep -q 'sha256-4GKDoPuUzmyiqP5mpG/qNJYfFQETGcMAftVpjo8JNWI=' AGENTS.md
   grep -q '1798102434' AGENTS.md
   folded_contains AGENTS.md 'M2–M5 retain their selector accounting'
+  grep -q 'ws23' AGENTS.md && grep -q 'ws24' AGENTS.md && grep -q 'ws25' AGENTS.md
   grep -q 'v0.34.0' README.md && grep -q 'v0.28.0' README.md && grep -q 'v0.8.0' README.md
   grep -q 'bf55551a257b6e5f16b24fe1b19098efdf725bb9' README.md
   grep -q 'sha256-4GKDoPuUzmyiqP5mpG/qNJYfFQETGcMAftVpjo8JNWI=' README.md
@@ -604,7 +605,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   folded_contains README.md 'M2–M5 retain their selector accounting'
   grep -q '`failure` 25' README.md
   for t in '`ar` 6' '`ha` 5' '`hc` 2' '`hb` 3' '`hw` 4' '`hf` 5' '`hq` 4' '`hd` 3' '`ec` 4'; do grep -qF "$t" README.md; done
-  grep -q 'ws23' README.md && grep -q 'ws24' README.md
+  grep -q 'ws23' README.md && grep -q 'ws24' README.md && grep -q 'ws25' README.md
   grep -q 'v0.34.0' packages/README.md && grep -q 'v0.28.0' packages/README.md && grep -q 'v0.8.0' packages/README.md
   grep -q 'bf55551a257b6e5f16b24fe1b19098efdf725bb9' packages/README.md
   grep -q 'sha256-4GKDoPuUzmyiqP5mpG/qNJYfFQETGcMAftVpjo8JNWI=' packages/README.md
@@ -617,17 +618,17 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   grep -q 'sha256-4GKDoPuUzmyiqP5mpG/qNJYfFQETGcMAftVpjo8JNWI=' packages/transport-leanin/README.md
   grep -q '1798102434' packages/transport-leanin/README.md
   grep -q 'M2–M5 remain unchanged' packages/transport-leanin/README.md
-  for t in openMailbox writeQueue outboundFragmentBytes maxOutboundMessageBytes socketWriteChunkBytes closeTimeout flushMailbox writtenSeq 'SendMailbox.offer' 'FlushResult.writtenSeq' RetainedBuffer ByteView 'takeView?' writeLock closeLock startPump 'Socket.readView?' 'readWithView?' ws23 ws24; do grep -qF "$t" packages/transport-leanin/README.md; done
+  for t in openMailbox writeQueue outboundFragmentBytes maxOutboundMessageBytes socketWriteChunkBytes closeTimeout flushMailbox writtenSeq 'SendMailbox.offer' 'FlushResult.writtenSeq' RetainedBuffer ByteView 'takeView?' writeLock closeLock startPump 'Socket.readView?' 'readWithView?' ws23 ws24 ws25; do grep -qF "$t" packages/transport-leanin/README.md; done
   grep -qi 'not adopted' packages/transport-leanin/README.md
   grep -q 'v0.34.0' docs/architecture.md && grep -q 'v0.28.0' docs/architecture.md && grep -q 'v0.8.0' docs/architecture.md
   grep -q 'bf55551a' docs/architecture.md
   folded_contains docs/architecture.md 'M2–M5 retain their selector accounting'
-  grep -q 'ws23' docs/architecture.md && grep -q 'ws24' docs/architecture.md
+  grep -q 'ws23' docs/architecture.md && grep -q 'ws24' docs/architecture.md && grep -q 'ws25' docs/architecture.md
   folded_contains docs/architecture.md '`service` (51), `machine` (13), `drain` (27), `failure` (25), `wildcard` (9), `overlap` (9)'
   folded_contains docs/architecture.md '`ar` (6), `ha` (5), `hc` (2), `hb` (3), `hw` (4), `hf` (5), `hq` (4), `hd` (3) and `ec` (4)'
   folded_contains docs/architecture.md '(selector counts are PASS rows, relations plus the result row)'
   grep -q '49e73fd' code_map/boundaries.md && grep -q 'bf55551a' code_map/boundaries.md && grep -q '766d720' code_map/boundaries.md
-  grep -q 'ws24' code_map/boundaries.md
+  folded_contains code_map/boundaries.md '`ws18`–`ws25`'
   grep -q 'openMailbox' code_map/boundaries.md && grep -q 'RetainedBuffer' code_map/boundaries.md
   folded_contains code_map/boundaries.md '`service` (51), `machine` (13), `drain` (27), `failure` (25), `wildcard` (9), `overlap` (9)'
   folded_contains code_map/boundaries.md '`ar` (6), `ha` (5), `hc` (2), `hb` (3), `hw` (4), `hf` (5), `hq` (4), `hd` (3) and `ec` (4)'
@@ -652,13 +653,16 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   `766d720d0cc55416b634772b192f807265c2e6c2`, the `flake.lock` read-backs
   (`sha256-4GKDoPuUzmyiqP5mpG/qNJYfFQETGcMAftVpjo8JNWI=`, `1798102434`), the
   corrected `M2–M5` contract-accounting statement, and (in README) the
-  `failure` count `25`, the nine dispatch counts and the focused `ws23`/`ws24`
-  selectors; `packages/README.md`, `docs/architecture.md` and
+  `failure` count `25`, the nine dispatch counts and the focused
+  `ws23`/`ws24`/`ws25` selectors; `AGENTS.md` also names the focused
+  `ws23`/`ws24`/`ws25` selectors; `packages/README.md`, `docs/architecture.md`
+  and
   `code_map/boundaries.md` name the pinned revs/versions, the corrected
   `M2–M5` accounting and (architecture/boundaries) the corrected PASS-row
   selector counts (`failure`/service 51/13/27/25/9/9 and dispatch
   6/5/2/3/4/5/4/3/4, stated as PASS rows including the result row) and the
-  focused `ws23`/`ws24` accounting; `packages/transport-leanin/README.md`
+  focused `ws23`/`ws24`/`ws25` accounting, with `code_map/boundaries.md`
+  naming the `ws18`–`ws25` range; `packages/transport-leanin/README.md`
   names the three revs,
   `sc-tls-lean-v08`, `leanin-core`, the `flake.lock` read-backs, the corrected
   `M2–M5` accounting, the adopted W3 surface (`openMailbox`, `writeQueue`,
@@ -667,7 +671,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   `SendMailbox.offer`, `FlushResult.writtenSeq`, `RetainedBuffer`, `ByteView`,
   `takeView?`, `writeLock`, `closeLock`), the reasoned non-adoptions
   (`startPump`, `Socket.readView?`/`readWithView?`, `not adopted`), and the
-  focused `ws23`/`ws24` scenarios; and the three source comments name `sc_tls`
+  eight `ws18`–`ws25` contracts with focused `ws23`/`ws24`/`ws25` scenarios;
+  and the three source comments name `sc_tls`
   v0.8.0 in `Channel.lean` and `Tls.lean` and `WebSocketLeanin` v0.28.0 in
   `WebSocket.lean` with no old sc-http/sc_tls literals left. Historical pages
   (including `ROADMAP.websocket.md` and the dated roadmap body below the
