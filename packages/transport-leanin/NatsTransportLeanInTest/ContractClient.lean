@@ -9056,6 +9056,19 @@ control it carried {connectRows.length} CONNECT row(s)" },
               { name := "tls-matching-address-control-succeeds",
                 holds := controlResult.succeeded, detail := renderControl controlResult } ]
 
+/-- Poll the TLS-tail peer's send-completion observation at 5 ms spacing until it
+is observed or the bounded fuel is spent, returning the last observation. -/
+private partial def awaitPeerSentTail (clock : Runtime.Clock)
+    (peer : NatsTransportLeanInTest.ClientPeers.TlsTailPeer) (fuel : Nat) :
+    Task.EAsync IO.Error Bool := do
+  let sent ← Task.EAsync.ofAsync (Task.Async.ofIO peer.sentTail)
+  if sent then return true
+  match fuel with
+  | 0 => return sent
+  | fuel + 1 =>
+    sleepMs clock 5
+    awaitPeerSentTail clock peer fuel
+
 /-- `TLS5`: a plaintext suffix after `INFO` is refused at the TLS establishment
 stage, before any TLS byte, while the peer records the combined buffer it sent. -/
 private def scenarioTls5 : IO (List Relation) := do
@@ -9064,11 +9077,12 @@ private def scenarioTls5 : IO (List Relation) := do
       NatsTransportLeanInTest.ClientPeers.TlsTailPeer.start
       (fun executor peer => do
         let hooks ← Task.EAsync.ofAsync (Task.Async.ofIO Runtime.Hooks.new)
+        let clock := Runtime.Clock.live hooks
         let _ ← Task.MonadAsync.spawn (peer.serve hooks)
         let result ← captureClient (Nats.Transport.LeanIn.Connection.startOn executor
           { endpoint := .tls "127.0.0.1" peer.port {} 65536, connectTimeoutMs := 5000 })
         let accepted ← Task.EAsync.ofAsync (Task.Async.ofIO peer.acceptedCount)
-        let sent ← Task.EAsync.ofAsync (Task.Async.ofIO peer.sentTail)
+        let sent ← awaitPeerSentTail clock peer 200
         match result with
         | .ok connection => do
           let _ ← captureClient (Nats.Transport.LeanIn.Connection.close connection)
