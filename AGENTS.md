@@ -68,8 +68,11 @@ splits its core into the inherited `leanin-core` package at
 folds its native archives into the single `libleanin_LeanIn.so` loader. The
 WebSocket connection layer is
 sc-http-lean's `WebSocketLeanin` (`packages/websocket-leanin` over
-`packages/transport-leanin`), pinned at `sc-http-lean` v0.27.0
-(`fba6003f499a8cd7fc6deeeb9bb158f2c369b27b`): the package's Lake requirements
+`packages/transport-leanin`), pinned at `sc-http-lean` v0.28.0
+(`bf55551a257b6e5f16b24fe1b19098efdf725bb9`; `flake.lock` node read-back holds
+`narHash` `sha256-4GKDoPuUzmyiqP5mpG/qNJYfFQETGcMAftVpjo8JNWI=` and
+`lastModified` `1798102434`, the three Lake requirements and the package and
+eleven example manifests carry that same `rev`/`inputRev`): the package's Lake requirements
 name `http` plus the sub-directory requirements `«transport-leanin»`
 (`packages/transport-leanin`) and `«websocket-leanin»`
 (`packages/websocket-leanin`) at that revision, and `flake.nix` stages the full
@@ -83,18 +86,40 @@ are sc-http-lean's `Http/WebSocket/*`, `packages/websocket-leanin/check/*` and
 `tests/websocket/*`. `NatsTransport/LeanIn/WebSocket.lean` is only a thin
 adapter: it maps the endpoint/TLS configuration onto `WebSocketLeanin.Config`
 (`clientKind := .pinned`, `caFile` from `Tls.Config.caFile`, 8 MiB message bound,
-65,536 fragments, connect timeout) and the worker's hooks/clock/stop onto
+65,536 fragments, connect timeout, and the W3 knobs `writeQueue`,
+`outboundFragmentBytes`, `maxOutboundMessageBytes`, `socketWriteChunkBytes`
+defaulting to `writeFrameBytes` (1 MiB; `0` falls back) and `closeTimeout`
+defaulting to `none`) and the worker's hooks/clock/stop onto
 `TransportLeanin.Controls`, validates the `ws`/`wss` target before any dial,
-serializes every write and close on one mutex (v0.27.0 adds write admission,
-close fencing and `closeTimeout`, while the adapter still owns its write/close
-serialization and leaves `closeTimeout` at its default `none`),
-orders close as stop the parked receive → await its settlement → `Socket.close`,
-refuses text frames on the binary route as non-fatal `.protocol`, and maps
-`WebSocketLeanin`'s errors onto the NATS-typed `ConnectError`/`WebSocketError`.
+opens one `SendMailbox` per connection via `openMailbox`/`Config.writeQueue`,
+routes view `write` and `sendBinary` payloads through `SendMailbox.offer` plus
+`Client.flushMailbox`/`FlushResult.writtenSeq` coverage (both split at the
+effective chunk bound `min(Config.socketWriteChunkBytes,
+writeQueue.maxQueuedBytes)` when `maxQueuedBytes` is positive, with the default
+`writeFrameBytes` 1 MiB and `0` falling back; the adapter tracks unflushed
+message count and payload octets and flushes before an offer would exceed
+`writeQueue.maxQueuedMessages` or `writeQueue.maxQueuedBytes`, so payloads
+beyond the queue byte bound complete as consecutive complete binary messages
+instead of parking; `sendBinary` stays one message within the bound and splits
+larger payloads the same way; a NATS `FLUSH`/PING buffer written after prior
+`PUB` buffers is ordered after them at mailbox sequence and the pinned write
+slot; each chunk a distinct complete binary message; `writeQueue.coalesce`
+only batches wire frames in one carrier write; an oversized message over
+`maxOutboundMessageBytes` is refused typed non-fatal `.messageLimit` before any
+offer), holds one `writeLock` across the whole of each
+`write`/`sendBinary`/`flush` enqueue-and-`flushMailbox` loop and `closeLock`
+then `writeLock` for close/abort, keeps the read loop over
+`ReceiveControls`/`receiveWith?` with `Http.WebSocket.RetainedBuffer` and
+`takeView?`/`ByteView.toByteArray` for the retained suffix without a suffix
+copy, orders close as stop the parked receive → await its settlement →
+`Socket.close`, refuses text frames on the binary route as non-fatal
+`.protocol`, treats an observed peer Close or abrupt carrier end as sticky view
+EOF, and maps `WebSocketLeanin`'s errors onto the NATS-typed
+`ConnectError`/`WebSocketError`.
 The public `Channel` reads stay message-level while its writes use the view; the
 worker connection engine's `ws`/`wss` channel uses the view for both. Mixing the
 adapter's message-level and view reads is unsupported because the view's
-retained `Socket.unread` suffix is not drained by `recv`/`recv?`. In the worker
+retained suffix is not drained by `recv`/`recv?`. In the worker
 connection engine, `tcp`/`tls` episodes run the compiled `PinnedConn`-carried
 `connectionBody`/`connectionReader` machines over `Runtime.connectPinned`, while
 `ws`/`wss` episodes run compiled non-`PinnedConn` `wsConnectionBody`/
@@ -102,12 +127,24 @@ connection engine, `tcp`/`tls` episodes run the compiled `PinnedConn`-carried
 awaits and a pinned `WebSocketLeanin` dial through `setupWebSocketChannel` (no
 `Runtime.connectPinned` body, no second connection, a persistent reader parked
 in the view read). The lane pairing is pinned at the `Task.Async.spawn` form and
-`DispatchRoute.capture`, not LeanIn internals. Pinned v0.27.0 `WebSocketLeanin`
-carries W1 write admission, close fencing and `Config.closeTimeout`, and W2's
-canonical `Http.WebSocket.Session` core, while this adapter still serializes
-writes and orders close stop-read → await settlement → `Socket.close` and leaves
-`closeTimeout` at `none`; W3's additive send-queue, batch and pump surface is
-available and not adopted. Residual couplings: WS2's exact Upgrade
+`DispatchRoute.capture`, not LeanIn internals. Pinned v0.28.0 `WebSocketLeanin`
+carries W1 write admission, close fencing and `Config.closeTimeout`, W2's
+canonical `Http.WebSocket.Session` core, and W3's additive client surface; this
+adapter adopts the one-mailbox write path (`openMailbox`, `offer`,
+`flushMailbox`/`writtenSeq`, with the effective chunk bound capped by a
+positive `writeQueue.maxQueuedBytes` and flush-before-offer on message/byte
+bounds), the mapped `Config` knobs (`writeQueue`,
+`outboundFragmentBytes`, `maxOutboundMessageBytes`, `socketWriteChunkBytes`,
+and `closeTimeout` default `none`, with a caller-set bounded budget), and the
+`RetainedBuffer`/`ByteView` retained-suffix representation, while
+`Socket.readView?`/`readWithView?` delegation and `Client.startPump` are
+deliberately not adopted (pinned view text-to-UTF-8/abrupt-end semantics, and
+the pump's read-admission and persistent-reader duplication). `writeLock` spans
+each whole write operation because pinned `flushMailbox` does not reserve
+pending application writes and reports `closed := true` on a busy write slot
+even when open, and close still orders stop-read →
+await settlement → `Socket.close` because pinned close admission refuses an
+active read `.busy`. Residual couplings: WS2's exact Upgrade
 wording derives from the pinned `wrongStatus` message; the view-level
 `StreamError` has no cleanup-cause constructor; close-after-local-close TLS
 truncation is treated as peer-terminated release; an observed peer Close or
@@ -137,9 +174,10 @@ check inputs and in that package's manifest, never in the core.
 list (full list: `scripts/check.sh:74-124,269-289`); its TLS and `wss://`
 selectors, service `tls` and channel `wsf` are in the slow set.
 `packages/transport-leanin/tests/L0-pin-migration.contract.md` M7 pins the
-three sc-http-lean requirements and the flake/manifest staging for them; M1–M6
-retain their selector accounting, and the focused `ws3`/`ws18`–`ws22` selectors
-do not enter the default gate counts. These commands remain the
+three sc-http-lean requirements and the flake/manifest staging for them; M2–M5
+retain their selector accounting, and the focused `ws3`/`ws18`–`ws25` selectors
+(`ws23`, `ws24` and `ws25` are focused non-default selector additions) do not
+enter the default gate counts. These commands remain the
 package-local way to run one selector:
 
 ```bash
@@ -151,12 +189,14 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 ```
 
 Its contracts live in its own `tests/`; the channel driver's other selectors
-(`tcp2`, `tcp3`, `tls1`–`tls8`, `ws1`–`ws4`, `ws18`–`ws22`, `wsf`, `wss1`–`wss3`,
+(`tcp2`, `tcp3`, `tls1`–`tls8`, `ws1`–`ws4`, `ws18`–`ws25`, `wsf`, `wss1`–`wss3`,
 `can5`, the `lbc*` set and `l1c1`–`l1c4`; the scripted-transport adapter
 contracts `ws5`–`ws17` and the pruned `L1-ws-adapter-*.md` and
 `L1-channel-ws-extension-refusal.contract.md` files are gone, while `ws3` was
-re-expressed as the pre-dial target refusal and `ws18`–`ws22` are the retained
-NATS-visible adapter contracts)
+re-expressed as the pre-dial target refusal and the eight `ws18`–`ws25`
+contracts are the retained NATS-visible adapter contracts, with focused `ws23`
+(Config knobs), `ws24` (explicit bounded `closeTimeout`) and `ws25`
+(queue-bounded write/send chunking))
 and the client's `tcp`, `tls`, `lifecycle`, `errors`, `ws`, `wss`, `fetch`,
 `cross-call`, `released-loop`, `connection-handle`, `client-handle`,
 `reconnect-replay`, `reconnect-controls`, `worker-local`, `worker-reconnect`

@@ -1,3 +1,4 @@
+import Http.WebSocket.ByteView
 import LeanIn.Net.Transport
 import LeanIn.Runtime.Time
 import LeanIn.Task.Sync
@@ -30,26 +31,65 @@ the binary NATS route is refused as a non-fatal `.protocol`: it is not delivered
 next receive still proceeds. The view refuses text the same way because NATS carries a binary
 byte stream and a text frame that looks like a NATS message must not be parsed as one.
 
-**One writer and one closing path.** `WebSocketLeanin` v0.27.0 has write admission, close
-fencing and `Config.closeTimeout`, and carries the canonical `Http.WebSocket.Session` core,
-but this adapter still serializes every write, message send, flush and close on one
-`LeanIn.Task.Sync.Mutex` and leaves `closeTimeout` at its default `none`; W3's additive
-send-queue, batch and pump surface is not adopted. Close still sequences deterministically:
-it marks the adapter closing, signals the stop token of any parked receive, awaits that
-receive's settlement (so its WebSocketLeanin admission is released), and only then calls
-`Socket.close`; there is no polling loop and no local pump. After close starts, new reads
-and writes fail `.transport .closed`; a peer close observed by a read is sticky view EOF
-(`none`) and makes later view reads return end of stream while application writes and flushes
-fail `.transport .closed`. `peerCloseInfo?` delegates to the client and surfaces the peer's
-code and reason, including 1008.
+**One writer and one closing path.** The adapter runs over `WebSocketLeanin` v0.28.0 and
+adopts its additive W3 client surface: one `SendMailbox` per connection, opened with
+`Config.writeQueue`, carries every view `write` chunk and every `sendBinary` chunk as one
+`.binary` `OutboundMessage` in mailbox FIFO order; the call completes only after
+`Client.flushMailbox` reports `FlushResult.writtenSeq` covering its last accepted sequence, so
+a NATS `FLUSH`/PING buffer written through the same mailbox after prior `PUB` buffers is ordered
+after them at both the mailbox sequence and the pinned client's write slot. Both a view write
+and `sendBinary` split their payload into consecutive complete binary messages at the effective
+chunk bound: `Config.socketWriteChunkBytes` (default `writeFrameBytes`, 1 MiB; `0` falls back to
+it), capped by a positive `writeQueue.maxQueuedBytes` so one chunk fits an empty queue. Before
+each offer the adapter flushes the mailbox when the next chunk would exceed
+`writeQueue.maxQueuedMessages` or `writeQueue.maxQueuedBytes`, tracking unflushed message count
+and payload bytes, so a bounded queue never parks an offer; a zero message or byte bound refuses
+a positive payload with the typed `.protocol` refusal instead of parking. `writeQueue.coalesce`
+batches wire frames into one carrier write without merging messages. The adapter maps
+`outboundFragmentBytes`,
+`maxOutboundMessageBytes` (checked before an offer so an oversized message is the typed
+non-fatal `.messageLimit` refusal and leaves the mailbox clean) and `closeTimeout` (default
+`none`, preserving the existing unbounded close wait; a caller may set a bounded budget such as
+`some 5000 ms`) into `WebSocketLeanin.Config` alongside the existing message, fragment,
+subprotocol and transport fields.
 
-The view reads over `WebSocketLeanin.Client.receiveWith?` with a retained suffix buffer rather
-than over `Socket.readWith?` only because the pinned `Socket` view turns a text message into its
-UTF-8 octets, while the NATS binary route must refuse text. The buffer is only the size/suffix
-slice of a view read: stop and `readDeadline` pass through the received `ReceiveControls`
-unchanged, a stop or deadline consumes no byte, and message boundaries stay invisible. No frame
-decoding, reassembly, ping/pong or close handling is reintroduced here; writes, flush, close and
-`peerCloseInfo?` run over the one `Socket.over` view of the same `WebSocketLeanin.Client`.
+Close keeps its deterministic sequence because the pinned client still refuses close admission
+with `.busy` while a read is active: it marks the adapter closing, signals the stop token of any
+parked receive, awaits that receive's settlement (so its WebSocketLeanin admission is released),
+and only then calls `Socket.close`; there is no polling loop and no local pump. Overlapping
+closes and aborts share one serialized exchange; there is no local RFC 6455 frame pump. After
+close starts, new reads and writes fail `.transport .closed`; a peer close observed by a read is
+sticky view EOF (`none`) and makes later view reads return end of stream while application
+writes and flushes fail `.transport .closed`. `peerCloseInfo?` delegates to the client and
+surfaces the peer's code and reason, including 1008.
+
+The adapter keeps one write-operation lock across the whole of each `write`, `sendBinary` and
+`flush` (enqueue plus the `flushMailbox` loop). The pinned `flushMailbox` reports
+`FlushResult.closed := true` through its closed-mailbox path whenever `tryAcquireWriteSlot`
+is false, even on an open session, so overlapping adapter flushes could read a busy write slot
+as a close fence and falsely throw `.transport .closed`; holding the lock across the full
+operation also keeps a caller's consecutive chunks contiguous in mailbox sequence order and
+orders every flush before a close. The close/abort exchange takes that lock plus its own close
+mutex so an in-flight write operation finishes before the close fence and overlapping closes
+stay ordered; stop-read, await-settlement and `Socket.close` remain because pinned close
+admission still refuses an active read. The pinned `Client.startPump` is not adopted: it takes
+ownership of read admission (direct receives and close become `.busy`), requires awaits on its
+owner worker, and would duplicate the persistent `wsConnectionReader` on the worker lane, the
+channel stop and NATS reconnect/heartbeat policy.
+
+The view reads over `WebSocketLeanin.Client.receiveWith?` with an
+`Http.WebSocket.RetainedBuffer` for the retained suffix and `RetainedBuffer.takeView?` /
+`ByteView.toByteArray` for slicing, rather than delegating to `Socket.readView?` /
+`readWithView?`. Two pinned view semantics make that non-adoption necessary on this binary NATS
+route: the pinned view converts a text message to its UTF-8 octets, while the adapter must
+refuse text as a non-fatal `.protocol`, and the pinned view treats an abrupt carrier end as
+`.protocol`, while the adapter must report it as ordinary sticky end of stream so NATS reconnect
+policy classifies the loss. Slicing takes a view of the retained suffix and copies only the
+taken extent into the public `ByteArray`; stop and `readDeadline` pass through the received
+`ReceiveControls` unchanged, a stop or deadline consumes no byte, and message boundaries stay
+invisible. No frame decoding, reassembly, ping/pong or close handling is reintroduced here;
+close and `peerCloseInfo?` run over the one `Socket.over` view of the same
+`WebSocketLeanin.Client`.
 -/
 
 namespace Nats.Transport.LeanIn
@@ -107,6 +147,11 @@ namespace WebSocket
 
 abbrev Async (α : Type) := LeanIn.Task.EAsync WebSocketError α
 
+/-- The largest payload one stream-view write puts in one complete binary data
+message. A longer buffer is split into consecutive messages at this bound, in
+order; `Config.socketWriteChunkBytes` defaults to it and `0` falls back to it. -/
+def writeFrameBytes : Nat := 1048576
+
 /-- The NATS endpoint and TLS configuration this adapter maps onto a
 `WebSocketLeanin` connection. `tls` is `none` for `ws://` and the endpoint's
 `Tls.Config` for `wss://`; the carrier is always the owner-lane pinned client. -/
@@ -121,6 +166,24 @@ structure Config where
   tls : Option Tls.Config := none
   /-- The dial timeout handed to `TransportLeanin.Config`. -/
   connectTimeout : Std.Time.Millisecond.Offset := Std.Time.Millisecond.Offset.ofNat 10000
+  /-- Bounds and coalescing policy for the client send mailbox. `coalesce` only
+  batches the distinct wire frames of one flush into one carrier write; it never
+  merges application messages. -/
+  writeQueue : WebSocketLeanin.SendQueueConfig := {}
+  /-- Largest payload octets one outbound application fragment carries; zero
+  keeps one frame per message. -/
+  outboundFragmentBytes : Nat := 0
+  /-- Largest payload octets an outbound application message may carry; `none`
+  is unbounded and `some bound` refuses a larger message with the typed
+  `.messageLimit` refusal without ending the session. -/
+  maxOutboundMessageBytes : Option Nat := none
+  /-- Largest chunk one view `write` sends in one complete binary message; the
+  default is `writeFrameBytes` (1 MiB) and `0` falls back to it. -/
+  socketWriteChunkBytes : Nat := writeFrameBytes
+  /-- Total close-handshake wait budget. The default `none` preserves the
+  unbounded close wait; `some span` bounds a withholding peer with the typed
+  transport deadline and releases the carrier when the budget expires. -/
+  closeTimeout : Option Std.Time.Millisecond.Offset := none
 
 /-- Why connecting a WebSocket failed, keeping the NATS establishment stages:
 the TCP/DNS stage, the TLS verification stage, and the WebSocket upgrade/protocol
@@ -453,7 +516,12 @@ private def toWebSocketLeaninConfig (config : Config) : WebSocketLeanin.Config :
         caFile := caFile }
     maxMessageBytes := 8 * 1024 * 1024
     maxMessageFragments := 65536
-    subprotocol := none }
+    subprotocol := none
+    closeTimeout := config.closeTimeout
+    writeQueue := config.writeQueue
+    outboundFragmentBytes := config.outboundFragmentBytes
+    maxOutboundMessageBytes := config.maxOutboundMessageBytes
+    socketWriteChunkBytes := config.socketWriteChunkBytes }
 
 /-! ## Session state, admission and serialization -/
 
@@ -472,15 +540,23 @@ private structure State where
   active : Option ActiveRead := none
 
 /-- A connected WebSocket session: the one `WebSocketLeanin.Client`, its one
-`Socket` view for writes/close, the read admission/close state, and the one
-writer/close mutex. -/
+`Socket` view for close, its one send mailbox, the retained view suffix, the
+read admission/close state, the write-enqueue and close/abort mutexes, and the
+outbound bounds the adapter checks before offering. -/
 structure Client where
   private mk ::
   private inner : WebSocketLeanin.Client
   private socket : WebSocketLeanin.Socket
+  private mailbox : WebSocketLeanin.SendMailbox
+  private retained : IO.Ref Http.WebSocket.RetainedBuffer
   private state : Std.Mutex State
-  private ioLock : LeanIn.Task.Sync.Mutex
+  private writeLock : LeanIn.Task.Sync.Mutex
+  private closeLock : LeanIn.Task.Sync.Mutex
   private host : String
+  private writeChunkBytes : Nat
+  private maxOutboundMessageBytes : Option Nat
+  private maxQueuedMessages : Nat
+  private maxQueuedBytes : Nat
   /-- The stop token the session's transport was established with, captured by
   its takeover controls. Cancelling it makes a captured-controls receive take
   the non-scoped stop failure path and release the carrier without a Close
@@ -565,15 +641,26 @@ private def withReadAdmission {α : Type} (client : Client)
       | .ok value => pure value
       | .error error => throw error
 
-/-- Serialize one write, send, flush or close on the adapter's task mutex. -/
-private def withIoLock {α : Type} (client : Client) (act : Async α) : Async α := do
-  let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Mutex.lock client.ioLock)
+/-- Run one action under a task mutex, releasing it on every outcome. -/
+private def withMutex {α : Type} (mutex : LeanIn.Task.Sync.Mutex) (act : Async α) : Async α := do
+  let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Mutex.lock mutex)
   let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
   let outcome ← captureE act
-  let _ ← liftIO (LeanIn.Task.Sync.Mutex.unlock client.ioLock push)
+  let _ ← liftIO (LeanIn.Task.Sync.Mutex.unlock mutex push)
   match outcome with
   | .ok value => pure value
   | .error error => throw error
+
+/-- Serialize one whole adapter write operation (`write`, `sendBinary` or `flush`):
+the enqueue sequence plus its `flushMailbox` loop. This keeps a caller's chunks
+contiguous, avoids overlapping flushes misreading the pinned busy write slot as a
+closed fence, and orders the operation before a close exchange. -/
+private def withWriteLock {α : Type} (client : Client) (act : Async α) : Async α :=
+  withMutex client.writeLock act
+
+/-- Serialize overlapping close/abort exchanges on the adapter. -/
+private def withCloseLock {α : Type} (client : Client) (act : Async α) : Async α :=
+  withMutex client.closeLock act
 
 /-- Refuse a write, send or flush once the session is closing, closed, or the
 peer's close was observed (or a fatal failure ended the session). -/
@@ -639,9 +726,16 @@ def connect (config : Config) (hooks : LeanIn.Runtime.Hooks)
   let inner ← mapE (mapConnectError config.host)
     (WebSocketLeanin.connect wsConfig url controls)
   let socket ← liftIO (WebSocketLeanin.Socket.over inner)
+  let mailbox ← liftIO (WebSocketLeanin.openMailbox inner wsConfig.writeQueue)
+  let retained ← liftIO (IO.mkRef Http.WebSocket.RetainedBuffer.empty)
   let state ← liftIO (Std.Mutex.new ({} : State))
-  let ioLock ← liftIO LeanIn.Task.Sync.Mutex.new
-  pure ⟨inner, socket, state, ioLock, config.host, stop⟩
+  let writeLock ← liftIO LeanIn.Task.Sync.Mutex.new
+  let closeLock ← liftIO LeanIn.Task.Sync.Mutex.new
+  let writeChunkBytes :=
+    if config.socketWriteChunkBytes == 0 then writeFrameBytes else config.socketWriteChunkBytes
+  pure ⟨inner, socket, mailbox, retained, state, writeLock, closeLock, config.host,
+    writeChunkBytes, config.maxOutboundMessageBytes, config.writeQueue.maxQueuedMessages,
+    config.writeQueue.maxQueuedBytes, stop⟩
 
 /-! ## Whole-message reads and sends -/
 
@@ -694,71 +788,169 @@ def recv (client : Client) : Async (Option ByteArray) := do
   | some none => return none
   | some (some bytes) => return (some bytes)
 
-/-- Send one binary message as one masked binary frame, completed after the
-carrier accepted it. Serialized with every other adapter write and close. -/
+/-- Refuse an outbound application message whose payload exceeds
+`Config.maxOutboundMessageBytes` before it is offered, so the refusal is the
+typed non-fatal `.messageLimit` result and leaves the mailbox clean. -/
+private def checkOutboundBound (client : Client) (payloadBytes : Nat) : Async Unit := do
+  match client.maxOutboundMessageBytes with
+  | none => pure ()
+  | some bound =>
+      if payloadBytes > bound then throw (.messageLimit bound)
+      else pure ()
+
+/-- The largest chunk one adapter message may carry under the send queue's byte
+bound: the resolved socket write chunk, capped by a positive
+`writeQueue.maxQueuedBytes` so a chunk fits an empty queue. The caller has
+already refused a positive payload when the byte bound is zero. -/
+private def effectiveChunkBytes (client : Client) : Nat :=
+  if client.maxQueuedBytes == 0 then client.writeChunkBytes
+  else min client.writeChunkBytes client.maxQueuedBytes
+
+/-- Refuse a payload the configured send queue could never admit instead of
+letting the awaitable mailbox offer park forever: `maxQueuedMessages` zero
+refuses any message, and `maxQueuedBytes` zero refuses a positive payload. A
+zero-length `sendBinary` is still admitted when only the byte bound is zero,
+matching the pinned queue's `0 + 0 <= 0` check. -/
+private def checkQueueBounds (client : Client) (payloadBytes : Nat) : Async Unit := do
+  if client.maxQueuedMessages == 0 then
+    throw (.protocol
+      "the WebSocket send queue allows no queued messages: writeQueue.maxQueuedMessages is 0")
+  if payloadBytes > 0 && client.maxQueuedBytes == 0 then
+    throw (.protocol
+      "the WebSocket send queue allows no queued bytes: writeQueue.maxQueuedBytes is 0")
+
+/-- Offer one message to the client mailbox and return its accepted sequence.
+The awaitable offer waits for queue space; a closed fence is the typed closed
+refusal. -/
+private def offerOne (client : Client)
+    (message : WebSocketLeanin.OutboundMessage) : Async Nat := do
+  match ← mapE (mapMessageError client.host)
+      (WebSocketLeanin.SendMailbox.offer client.mailbox message) with
+  | .accepted seq => pure seq
+  | .closed => throw (.transport .closed)
+  | .full => throw (.protocol "the WebSocket send mailbox refused an offered message")
+
+/-- Flush the client mailbox until `FlushResult.writtenSeq` covers `lastSeq`.
+A closed fence before coverage is the typed closed refusal; a fence reported
+after the admitted entries were written still counts as coverage. -/
+private partial def flushWritten (client : Client) (lastSeq : Nat) : Async Unit := do
+  let result ← mapE (mapMessageError client.host)
+    (WebSocketLeanin.flushMailbox client.inner client.mailbox)
+  if result.writtenSeq >= lastSeq then pure ()
+  else if result.closed then throw (.transport .closed)
+  else flushWritten client lastSeq
+
+/-- Offer `bytes` as consecutive complete `.binary` mailbox messages of at most
+`chunkBytes` octets, completing only once `flushMailbox` reports the last
+chunk's sequence written. Empty bytes remain one empty message (callers that
+write no message handle the empty view write before calling). The loop flushes
+before an offer that would leave the queue over `maxQueuedMessages` or
+`maxQueuedBytes`, tracking unflushed message count and payload bytes, and
+resets both after the flush; every chunk is at most the effective chunk bound,
+which fits an empty queue, so an offer never parks on the queue bounds. The
+caller holds the adapter write lock and has already refused closed and
+outbound-bound violations. -/
+private def offerChunks (client : Client) (bytes : ByteArray) (chunkBytes : Nat) :
+    Async Unit := do
+  let total := bytes.size
+  if total == 0 then
+    let lastSeq ← offerOne client { kind := .binary, payload := bytes }
+    flushWritten client lastSeq
+  else do
+    let mut offset := 0
+    let mut lastSeq := 0
+    let mut unflushedMessages := 0
+    let mut unflushedBytes := 0
+    while offset < total do
+      let count := min chunkBytes (total - offset)
+      if unflushedMessages + 1 > client.maxQueuedMessages
+          || unflushedBytes + count > client.maxQueuedBytes then
+        flushWritten client lastSeq
+        unflushedMessages := 0
+        unflushedBytes := 0
+      let chunk :=
+        if offset == 0 && count == total then bytes
+        else bytes.extract offset (offset + count)
+      let seq ← offerOne client { kind := .binary, payload := chunk }
+      lastSeq := seq
+      unflushedMessages := unflushedMessages + 1
+      unflushedBytes := unflushedBytes + count
+      offset := offset + count
+    flushWritten client lastSeq
+
+/-- Send binary `bytes` on the whole-message surface, split into consecutive
+complete `.binary` mailbox messages at the effective chunk bound (the resolved
+`Config.socketWriteChunkBytes` capped by a positive `writeQueue.maxQueuedBytes`)
+and completed only after `flushMailbox` reports the last chunk's sequence
+written. A payload within the chunk bound stays one application message (so a
+small send remains one frame), while `outboundFragmentBytes` may still split
+any message's wire frames; the whole payload is checked against
+`Config.maxOutboundMessageBytes` before any offer so an oversized send is the
+typed non-fatal `.messageLimit` refusal and leaves the mailbox clean. The
+enqueue and flush loop run under the adapter write lock. -/
 def sendBinary (client : Client) (bytes : ByteArray) : Async Unit :=
-  withIoLock client do
+  withWriteLock client do
     refuseWrite client
-    let outcome ← captureE (do
-      let result ← mapE (mapMessageError client.host)
-        (WebSocketLeanin.sendBinary client.inner bytes)
-      pure result)
-    match outcome with
-    | .ok () => pure ()
-    | .error error => throw error
+    checkOutboundBound client bytes.size
+    checkQueueBounds client bytes.size
+    offerChunks client bytes (effectiveChunkBytes client)
 
 /-! ## Stream view -/
-
-/-- The largest payload one stream-view write puts in one complete binary data
-message. A longer buffer is split into consecutive messages at this bound, in
-order. -/
-def writeFrameBytes : Nat := 1048576
 
 private def viewRequest (size : UInt64) : Nat :=
   if size == 0 then 65536 else size.toNat
 
-private def splitBytes (bytes : ByteArray) (count : Nat) : ByteArray × ByteArray :=
-  let n := min count bytes.size
-  if n == bytes.size then
-    (bytes, ByteArray.empty)
+/-- Take up to `request` octets from the retained suffix as a copied byte array,
+advancing the retained offset without copying the suffix. -/
+private def takeRetained (client : Client) (request : Nat) : Async (Option ByteArray) := do
+  let buffer ← liftIO client.retained.get
+  if buffer.isEmpty then pure none
   else
-    (bytes.extract 0 n, bytes.extract n bytes.size)
+    match buffer.takeView? request with
+    | none => throw (.protocol "the WebSocket view could not slice the retained suffix")
+    | some (taken, rest) =>
+        liftIO (client.retained.set rest)
+        pure (some taken.toByteArray)
+
+/-- Append one received message to the retained suffix, take up to `request`
+octets as a copied byte array and retain the rest without copying it. -/
+private def takeMessage (client : Client) (bytes : ByteArray) (request : Nat) :
+    Async (Option ByteArray) := do
+  let buffer ← liftIO client.retained.get
+  let combined := buffer.append bytes
+  match combined.takeView? request with
+  | none => throw (.protocol "the WebSocket view could not slice a received message")
+  | some (taken, rest) =>
+      liftIO (client.retained.set rest)
+      pure (some taken.toByteArray)
 
 private partial def viewReadGo (client : Client) (stop : LeanIn.Task.Task Unit)
     (deadline : Option Std.Time.Millisecond.Offset) (request : Nat) :
     Async (Option ByteArray) := do
-  let buffered ← liftIO client.socket.unread.get
-  if !buffered.isEmpty then
-    let (taken, rest) := splitBytes buffered request
-    liftIO (client.socket.unread.set rest)
-    return some taken
-  else do
-    if ← liftIO (stopReady stop) then throw (.transport .cancelled)
-    let controls : WebSocketLeanin.ReceiveControls :=
-      { stop := stop, readDeadline := deadline }
-    let outcome ← captureE (do
-      let received ← mapE (mapMessageError client.host)
-        (WebSocketLeanin.receiveWith? client.inner controls)
-      match received with
-      | none => pure none
-      | some (.binary bytes) => pure (some bytes)
-      | some (.text value) =>
-          throw (.protocol
-            s!"the WebSocket peer sent a text message of {value.utf8ByteSize} bytes; \
+  match ← takeRetained client request with
+  | some taken => pure (some taken)
+  | none => do
+      if ← liftIO (stopReady stop) then throw (.transport .cancelled)
+      let controls : WebSocketLeanin.ReceiveControls :=
+        { stop := stop, readDeadline := deadline }
+      let outcome ← captureE (do
+        let received ← mapE (mapMessageError client.host)
+          (WebSocketLeanin.receiveWith? client.inner controls)
+        match received with
+        | none => pure none
+        | some (.binary bytes) => pure (some bytes)
+        | some (.text value) =>
+            throw (.protocol
+              s!"the WebSocket peer sent a text message of {value.utf8ByteSize} bytes; \
 this channel carries binary payloads")
-      | some (.close _ _) => pure none)
-    match outcome with
-    | .error error => throw error
-    | .ok none => pure none
-    | .ok (some bytes) =>
-        if bytes.isEmpty then
-          viewReadGo client stop deadline request
-        else do
-          let retained ← liftIO client.socket.unread.get
-          let combined := if retained.isEmpty then bytes else retained ++ bytes
-          let (taken, rest) := splitBytes combined request
-          liftIO (client.socket.unread.set rest)
-          return some taken
+        | some (.close _ _) => pure none)
+      match outcome with
+      | .error error => throw error
+      | .ok none => pure none
+      | .ok (some bytes) =>
+          if bytes.isEmpty then
+            viewReadGo client stop deadline request
+          else takeMessage client bytes request
 
 private def readViewWith (client : Client)
     (externalStop? : Option (LeanIn.Task.Task Unit)) (size : UInt64)
@@ -809,34 +1001,57 @@ def readWith? (client : Client) (stop : LeanIn.Task.Task Unit)
 A session that is closed, closing, or has observed the peer's close refuses
 with `.transport .closed` before any work; an empty buffer writes no message and
 returns `0`. Otherwise the buffer is split into consecutive chunks of at most
-`writeFrameBytes` octets, each sent as one complete binary message in order.
-Writes are serialized on the adapter mutex. -/
-def write (client : Client) (bytes : ByteArray) : Async Nat :=
-  withIoLock client do
+the effective chunk bound — `Config.socketWriteChunkBytes` octets
+(`writeFrameBytes`, 1 MiB, when zero), capped by a positive
+`writeQueue.maxQueuedBytes` — each offered as its own complete `.binary`
+mailbox message in order. Before each offer the mailbox is flushed when the
+next chunk would exceed `writeQueue.maxQueuedMessages` or
+`writeQueue.maxQueuedBytes` (tracking unflushed message count and payload bytes,
+resetting both after the flush), and the call completes only once
+`flushMailbox` reports every chunk's sequence written; a zero queue bound
+refuses a positive buffer with the typed `.protocol` refusal rather than
+parking. The whole enqueue-plus-flush operation holds the adapter write lock so
+concurrent callers' chunks stay contiguous and flushes never overlap. -/
+def write (client : Client) (bytes : ByteArray) : Async Nat := do
+  let total := bytes.size
+  withWriteLock client do
     refuseWrite client
-    let outcome ← captureE (mapE (mapStreamError client.host)
-      (WebSocketLeanin.Socket.write client.socket bytes))
-    match outcome with
-    | .ok count => pure count
-    | .error error => throw error
+    if total == 0 then pure 0
+    else do
+      checkQueueBounds client total
+      let chunkBytes := effectiveChunkBytes client
+      checkOutboundBound client (min chunkBytes total)
+      offerChunks client bytes chunkBytes
+      pure total
 
-/-- Complete the stream view's write path. A view write completes when its
-carrier write completes, so `flush` performs no native work on an open stream;
-a closed, closing or peer-closed session refuses `.transport .closed`. -/
+/-- Drain the client mailbox's admitted entries through `flushMailbox` until a
+flush writes no frames; a closed fence with nothing left to drain is the typed
+closed refusal. -/
+private partial def drainMailbox (client : Client) : Async Unit := do
+  let result ← mapE (mapMessageError client.host)
+    (WebSocketLeanin.flushMailbox client.inner client.mailbox)
+  if result.framesWritten > 0 then drainMailbox client
+  else if result.closed then throw (.transport .closed)
+  else pure ()
+
+/-- Complete the stream view's write path: a view write completes once
+`flushMailbox` reports its written sequence covered, and `flush` drains any
+pending admitted mailbox entries under the adapter write lock; a closed,
+closing or peer-closed session refuses `.transport .closed`. -/
 def flush (client : Client) : Async Unit :=
-  withIoLock client do
+  withWriteLock client do
     refuseWrite client
-    let outcome ← captureE (mapE (mapStreamError client.host)
-      (WebSocketLeanin.Socket.flush client.socket))
-    match outcome with
-    | .ok () => pure ()
-    | .error error => throw error
+    drainMailbox client
 
 /-- Close the client: mark the adapter closing, signal any parked receive's
 stop, await its settlement (so its `WebSocketLeanin` receive admission is
-released), then send this side's close frame, await the peer's answer and release
-the carrier through `Socket.close`. Sequential and overlapping closes share the
-one serialized exchange; a close after release is an idempotent success. -/
+released), then send this side's close frame, await the peer's answer under
+`Config.closeTimeout` (`none` by default; a configured budget ends a withholding
+peer with the typed transport deadline and releases the carrier) and release the
+carrier through `Socket.close`. Sequential and overlapping closes share the one serialized
+exchange, which also waits for an in-flight write/send/flush operation to
+finish so no admitted chunk group is fenced midway and no flush races the close;
+a close after release is an idempotent success. -/
 def close (client : Client) : Async Unit := do
   let (alreadyClosed, active?) ← liftIO (client.state.atomically do
     let s ← get
@@ -851,28 +1066,29 @@ def close (client : Client) : Async Unit := do
         signalStop active.stop
         awaitJoin active.done
     | none => pure ()
-    withIoLock client do
-      let closedNow ← liftIO (client.state.atomically do pure (← get).closed)
-      if closedNow then pure ()
-      else do
-        let outcome ← captureStream (WebSocketLeanin.Socket.close client.socket)
-        match outcome with
-        | .ok () =>
-            liftIO (client.state.atomically do
-              let s ← get
-              set { s with closed := true })
-        | .error streamError =>
-            let error := mapStreamError client.host streamError
-            let benign ←
-              match streamError with
-              | .transport (.tlsFailed .truncated) =>
-                  liftIO (WebSocketLeanin.localClose? client.inner)
-              | _ => pure false
-            if benign then
+    withCloseLock client do
+      withWriteLock client do
+        let closedNow ← liftIO (client.state.atomically do pure (← get).closed)
+        if closedNow then pure ()
+        else do
+          let outcome ← captureStream (WebSocketLeanin.Socket.close client.socket)
+          match outcome with
+          | .ok () =>
               liftIO (client.state.atomically do
                 let s ← get
                 set { s with closed := true })
-            else throw error
+          | .error streamError =>
+              let error := mapStreamError client.host streamError
+              let benign ←
+                match streamError with
+                | .transport (.tlsFailed .truncated) =>
+                    liftIO (WebSocketLeanin.localClose? client.inner)
+                | _ => pure false
+              if benign then
+                liftIO (client.state.atomically do
+                  let s ← get
+                  set { s with closed := true })
+              else throw error
 
 /-- Release an established-but-unusable session without a Close handshake.
 Establishment failure paths release the carrier directly, as the previous
@@ -895,29 +1111,30 @@ def abort (client : Client) : Async Unit := do
         signalStop active.stop
         awaitJoin active.done
     | none => pure ()
-    withIoLock client do
-      let closedNow ← liftIO (client.state.atomically do pure (← get).closed)
-      if closedNow then pure ()
-      else do
-        let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
-        liftIO (LeanIn.Task.Task.cancel client.wireStop push ())
-        let _ ← captureE (mapE (mapMessageError client.host)
-          (WebSocketLeanin.receive? client.inner))
-        let closedFirst ← liftIO (WebSocketLeanin.closed? client.inner)
-        let fallback? ←
-          if closedFirst then pure (none : Option (Except WebSocketError Unit))
-          else do
-            let outcome ← captureE (mapE (mapStreamError client.host)
-              (WebSocketLeanin.Socket.close client.socket))
-            pure (some outcome)
-        let closedAfter ← liftIO (WebSocketLeanin.closed? client.inner)
-        if !closedAfter then
-          match fallback? with
-          | some (.error error) => throw error
-          | _ => throw (.transport .closed)
-        liftIO (client.state.atomically do
-          let s ← get
-          set { s with closed := true })
+    withCloseLock client do
+      withWriteLock client do
+        let closedNow ← liftIO (client.state.atomically do pure (← get).closed)
+        if closedNow then pure ()
+        else do
+          let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+          liftIO (LeanIn.Task.Task.cancel client.wireStop push ())
+          let _ ← captureE (mapE (mapMessageError client.host)
+            (WebSocketLeanin.receive? client.inner))
+          let closedFirst ← liftIO (WebSocketLeanin.closed? client.inner)
+          let fallback? ←
+            if closedFirst then pure (none : Option (Except WebSocketError Unit))
+            else do
+              let outcome ← captureE (mapE (mapStreamError client.host)
+                (WebSocketLeanin.Socket.close client.socket))
+              pure (some outcome)
+          let closedAfter ← liftIO (WebSocketLeanin.closed? client.inner)
+          if !closedAfter then
+            match fallback? with
+            | some (.error error) => throw error
+            | _ => throw (.transport .closed)
+          liftIO (client.state.atomically do
+            let s ← get
+            set { s with closed := true })
 
 /-- The peer's validated close frame, with its code and reason, once a read has
 observed it; `none` before any peer close was observed. -/

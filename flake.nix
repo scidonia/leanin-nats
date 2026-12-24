@@ -3,15 +3,15 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    # The `sc-http-lean` v0.27.0 release commit (fba6003f, the merge commit the
-    # annotated tag dereferences to) supplies the root `http` package and the
-    # sibling `«transport-leanin»` and `«websocket-leanin»` sub-packages that
-    # carry the WebSocket connection layer (`WebSocketLeanin`) over the LeanIn
-    # carrier. It is a plain source tree (no flake) so the sandbox check can
-    # place the whole tree at the path Lake is told to use, without a network
-    # fetch.
+    # The `sc-http-lean` v0.28.0 release commit (bf55551a, the merge commit the
+    # annotated tag `d686161ad1564aa7f8488767d2a46011c7b78417` dereferences to)
+    # supplies the root `http` package and the sibling `«transport-leanin»` and
+    # `«websocket-leanin»` sub-packages that carry the WebSocket connection
+    # layer (`WebSocketLeanin`) over the LeanIn carrier. It is a plain source
+    # tree (no flake) so the sandbox check can place the whole tree at the path
+    # Lake is told to use, without a network fetch.
     sc-http-lean = {
-      url = "github:scidonia/sc-http-lean/fba6003f499a8cd7fc6deeeb9bb158f2c369b27b";
+      url = "github:scidonia/sc-http-lean/bf55551a257b6e5f16b24fe1b19098efdf725bb9";
       flake = false;
     };
     # The verified TLS session the LeanIn carrier uses: the shared `sc_tls`

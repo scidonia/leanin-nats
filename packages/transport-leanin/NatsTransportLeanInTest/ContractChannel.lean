@@ -2256,6 +2256,18 @@ private def renderAdapterCloseResult :
   | .ok () => "the close completed"
   | .error error => s!"WebSocketError {error}"
 
+/-- Render one adapter view write result for a relation detail. -/
+private def renderAdapterWriteResult :
+    Except Nats.Transport.LeanIn.WebSocketError Nat → String
+  | .ok count => s!"{count} bytes"
+  | .error error => s!"WebSocketError {error}"
+
+/-- Render one adapter message send result for a relation detail. -/
+private def renderAdapterSendResult :
+    Except Nats.Transport.LeanIn.WebSocketError Unit → String
+  | .ok () => "the send completed"
+  | .error error => s!"WebSocketError {error}"
+
 /-- A fresh unresolved adapter stop token. -/
 private def wsAdapterNewStop : IO (Task.Task Unit) := do
   let cell ← Task.Join.new
@@ -2958,6 +2970,311 @@ private def runWs22 : IO UInt32 := do
         ws22Busy ] []
       stopRuntime "WS22"
       pure code
+
+/-- `WS23`: the adapter Config knobs drive the ordered chunk/fragment frame
+shape, the typed non-fatal outbound message bound, a queue bounded to one
+message, and an ordinary close. -/
+private def runWs23 : IO UInt32 := do
+  let chunked : ByteArray := "L1/WS23/24-octets-fixed!".toUTF8
+  let oversize : ByteArray := "L1/WS23/over-bound-message-41-octets-ayzx".toUTF8
+  let small : ByteArray := "L1WS23/8".toUTF8
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let pool ← Runtime.BlockingPool.new 4
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let body (peer : ChannelPeers.WsAdapterPeer) : Task.EAsync IO.Error C5Outcome := do
+    let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+    let stop ← Task.EAsync.ofAsync (Task.Async.ofIO wsAdapterNewStop)
+    let config : Nats.Transport.LeanIn.WebSocket.Config :=
+      { host := "127.0.0.1", port := peer.port, target := "/",
+        socketWriteChunkBytes := 16, outboundFragmentBytes := 8,
+        maxOutboundMessageBytes := some 40,
+        writeQueue := { maxQueuedMessages := 1 } }
+    let connect ← captureConnect
+      (Nats.Transport.LeanIn.WebSocket.connect config hooks clock stop)
+    match connect with
+    | .error _ =>
+      return { relations := [],
+               setup := some s!"the adapter connect failed ({renderConnectOutcome connect})" }
+    | .ok client => do
+      let writeResult ← captureWebSocket
+        (Nats.Transport.LeanIn.WebSocket.write client chunked)
+      let boundResult ← captureWebSocket
+        (Nats.Transport.LeanIn.WebSocket.sendBinary client oversize)
+      let smallResult ← captureWebSocket
+        (Nats.Transport.LeanIn.WebSocket.sendBinary client small)
+      let closeResult ← captureWebSocket (Nats.Transport.LeanIn.WebSocket.close client)
+      let cell ← Task.EAsync.ofAsync (Task.Async.ofIO peer.settled)
+      awaitC2Peer "WS23" clock cell
+      match ← Task.EAsync.ofAsync (Task.Async.ofIO peer.failure) with
+      | some failure =>
+        return { relations := [],
+                 setup := some s!"the controlled peer reported: {failure.message}" }
+      | none => do
+        let trace ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+        let frames := trace.clientFrames
+        let firstThree := frames.toList.take 3
+        let expectedFrames : List (Bool × UInt8 × ByteArray) := [
+          (false, 0x2, chunked.extract 0 8),
+          (true, 0x0, chunked.extract 8 16),
+          (true, 0x2, chunked.extract 16 24) ]
+        let concat := firstThree.foldl (fun acc frame =>
+          match frame with
+          | (_, _, payload) => acc.append payload) ByteArray.empty
+        let writeOk :=
+          match writeResult with
+          | .ok count => count == chunked.size
+          | _ => false
+        let framesOk := firstThree == expectedFrames && concat == chunked
+        let boundOk :=
+          match boundResult with
+          | .error (.messageLimit 40) => true
+          | _ => false
+        let fourth := frames.toList.drop 3 |>.head?
+        let expectedSmall : Bool × UInt8 × ByteArray := (true, 0x2, small)
+        let usableOk :=
+          (match smallResult with | .ok () => true | _ => false)
+            && fourth == some expectedSmall
+        let closeOk :=
+          (match closeResult with | .ok () => true | _ => false)
+            && trace.clientCloseCount == 1 && trace.closeReplySent
+        let setup : Option String :=
+          if !(trace.acceptedId == 1 && trace.upgradeResponded) then
+            some "the peer did not complete the Upgrade"
+          else none
+        return {
+          relations := [
+            { name := "chunked-write-count", holds := writeOk,
+              detail := s!"the public write reported \
+{renderAdapterWriteResult writeResult}; expected {chunked.size} bytes for the \
+{chunked.size}-byte buffer" },
+            { name := "chunk-fragment-frames", holds := framesOk,
+              detail := s!"the peer's first {firstThree.length} client frames matched the expected \
+non-final binary, continuation and final binary fragments at the 8-octet fragment bound and \
+their payloads concatenated to the caller buffer: {framesOk}; the peer parsed \
+{frames.size} client frames in total" },
+            { name := "outbound-bound-refused", holds := boundOk,
+              detail := s!"the {oversize.size}-byte sendBinary reported \
+{renderAdapterSendResult boundResult}; expected WebSocketError.messageLimit 40" },
+            { name := "usable-after-bound", holds := usableOk,
+              detail := s!"the {small.size}-byte sendBinary reported \
+{renderAdapterSendResult smallResult}; the peer's client frame after the three chunked frames \
+is {if fourth == some expectedSmall then "the matching complete binary frame" else "absent or \
+different"}" },
+            { name := "close-succeeds", holds := closeOk,
+              detail := s!"the close reported {renderAdapterCloseResult closeResult}; the peer \
+parsed {trace.clientCloseCount} Close frame(s) and replied {trace.closeReplySent}" } ],
+          setup := setup }
+  let (peer, outcome) ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "WS23"]
+    (runOnOwnerLoop executor
+      (ChannelPeers.WsAdapterPeer.start
+        (.sendThenAnswerClose (#[] : Array (UInt8 × ByteArray)))
+        Http.WebSocket.Handshake.acceptKey) body)
+  cleanUpSteps [peer.shutdown, Runtime.BlockingPool.shutdown pool, stopRuntime "WS23"]
+  match outcome with
+  | .error error =>
+    IO.eprintln s!"WS23|setup|the scenario computation failed: {error}"
+    (← IO.getStdout).flush
+    return 2
+  | .ok observation => reportC5 "WS23" observation
+
+/-- `WS24`: with an explicit 5000 ms close budget on the harness clock and a
+peer that never answers the Close frame, close returns the typed transport
+deadline after exactly the configured budget and releases the carrier. -/
+private def runWs24 : IO UInt32 := do
+  let harness ← Runtime.HarnessClock.new
+  let hooks ← Runtime.Hooks.new
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let body (peer : ChannelPeers.WsAdapterPeer) : Task.EAsync IO.Error C5Outcome := do
+    let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+    let stop ← Task.EAsync.ofAsync (Task.Async.ofIO wsAdapterNewStop)
+    let clock := Runtime.HarnessClock.clock harness
+    let config : Nats.Transport.LeanIn.WebSocket.Config :=
+      { host := "127.0.0.1", port := peer.port, target := "/",
+        closeTimeout := some (Std.Time.Millisecond.Offset.ofNat 5000) }
+    let connect ← captureConnect
+      (Nats.Transport.LeanIn.WebSocket.connect config hooks clock stop)
+    match connect with
+    | .error _ =>
+      return { relations := [],
+               setup := some s!"the adapter connect failed ({renderConnectOutcome connect})" }
+    | .ok client => do
+      let start ← Task.EAsync.ofAsync (Task.Async.ofIO (Runtime.HarnessClock.now harness))
+      let closeResult ← captureWebSocket (Nats.Transport.LeanIn.WebSocket.close client)
+      let finish ← Task.EAsync.ofAsync (Task.Async.ofIO (Runtime.HarnessClock.now harness))
+      let cell ← Task.EAsync.ofAsync (Task.Async.ofIO peer.settled)
+      Task.EAsync.ofAsync (Task.Async.await cell)
+      match ← Task.EAsync.ofAsync (Task.Async.ofIO peer.failure) with
+      | some failure =>
+        return { relations := [],
+                 setup := some s!"the controlled peer reported: {failure.message}" }
+      | none => do
+        let trace ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+        let deadlineOk :=
+          match closeResult with
+          | .error (.transport .deadline) => true
+          | _ => false
+        let elapsed := finish - start
+        let elapsedOk := elapsed == 5000000000
+        let oneCloseOk := trace.clientCloseCount == 1 && trace.clientFrames.size == 1
+          && (match trace.clientFrames.toList.head? with
+              | some (_, opcode, _) => opcode == 0x8
+              | none => false)
+        let releaseOk := !trace.closeReplySent && trace.clientEnded
+        let setup : Option String :=
+          if !(trace.acceptedId == 1 && trace.upgradeResponded) then
+            some "the peer did not complete the Upgrade"
+          else none
+        return {
+          relations := [
+            { name := "close-typed-deadline", holds := deadlineOk,
+              detail := s!"the close reported {renderAdapterCloseResult closeResult}; expected \
+WebSocketError.transport .deadline" },
+            { name := "elapsed-binds-budget", holds := elapsedOk,
+              detail := s!"the harness clock advanced {elapsed} ns from {start} to {finish}; \
+expected 5000000000 ns" },
+            { name := "one-close-frame", holds := oneCloseOk,
+              detail := s!"the peer parsed {trace.clientCloseCount} Close frame(s) across \
+{trace.clientFrames.size} client frame(s); expected exactly one Close frame" },
+            { name := "peer-withheld-release", holds := releaseOk,
+              detail := s!"the peer recorded close reply {trace.closeReplySent} and client \
+connection end {trace.clientEnded}; expected no reply and the client end" } ],
+          setup := setup }
+  let (peer, outcome) ← runOrCleanUp
+    [stopRuntime "WS24"]
+    (runVirtualOnOwnerLoop harness executor
+      (ChannelPeers.WsAdapterPeer.start .withholdClose Http.WebSocket.Handshake.acceptKey) body)
+  cleanUpSteps [peer.shutdown, stopRuntime "WS24"]
+  match outcome with
+  | .error error =>
+    IO.eprintln s!"WS24|setup|the scenario computation failed: {error}"
+    (← IO.getStdout).flush
+    return 2
+  | .ok observation => reportC5 "WS24" observation
+
+/-- `WS25`: with the default Config queue byte bound (1 MiB), a 1,048,577-byte
+view write and a 1,048,577-byte `sendBinary` both complete and the peer sees the
+same two ordered complete binary frames (1 MiB and 1 byte) whose payloads
+concatenate byte-for-byte to the caller buffer; a 512-byte `sendBinary` stays
+one complete binary frame; close sends one Close frame, the sixth client frame,
+and the peer answers it. -/
+private def runWs25 : IO UInt32 := do
+  let frameBound := 1048576
+  let largeSize := frameBound + 1
+  let smallSize := 512
+  let large : ByteArray :=
+    ByteArray.mk (Array.ofFn (fun (i : Fin largeSize) => (i.val % 251).toUInt8))
+  let small : ByteArray :=
+    ByteArray.mk (Array.ofFn (fun (i : Fin smallSize) => ((i.val * 7 + 3) % 251).toUInt8))
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let pool ← Runtime.BlockingPool.new 4
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let body (peer : ChannelPeers.WsAdapterPeer) : Task.EAsync IO.Error C5Outcome := do
+    let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+    let stop ← Task.EAsync.ofAsync (Task.Async.ofIO wsAdapterNewStop)
+    let connect ← captureConnect
+      (Nats.Transport.LeanIn.WebSocket.connect (wsAdapterConfig peer.port) hooks clock stop)
+    match connect with
+    | .error _ =>
+      return { relations := [],
+               setup := some s!"the adapter connect failed ({renderConnectOutcome connect})" }
+    | .ok client => do
+      let writeResult ← captureWebSocket
+        (Nats.Transport.LeanIn.WebSocket.write client large)
+      let largeSendResult ← captureWebSocket
+        (Nats.Transport.LeanIn.WebSocket.sendBinary client large)
+      let smallSendResult ← captureWebSocket
+        (Nats.Transport.LeanIn.WebSocket.sendBinary client small)
+      let closeResult ← captureWebSocket (Nats.Transport.LeanIn.WebSocket.close client)
+      let cell ← Task.EAsync.ofAsync (Task.Async.ofIO peer.settled)
+      awaitC2Peer "WS25" clock cell
+      match ← Task.EAsync.ofAsync (Task.Async.ofIO peer.failure) with
+      | some failure =>
+        return { relations := [],
+                 setup := some s!"the controlled peer reported: {failure.message}" }
+      | none => do
+        let trace ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+        let frames := trace.clientFrames.toList
+        let expectedLarge : List (Bool × UInt8 × ByteArray) := [
+          (true, 0x2, large.extract 0 frameBound),
+          (true, 0x2, large.extract frameBound largeSize) ]
+        let payloadSizes : List (Bool × UInt8 × ByteArray) → List Nat :=
+          fun observed => observed.map fun frame =>
+            match frame with | (_, _, payload) => payload.size
+        let concatenatesToLarge (observed : List (Bool × UInt8 × ByteArray)) : Bool :=
+          observed.foldl (fun acc frame =>
+            match frame with | (_, _, payload) => acc.append payload) ByteArray.empty == large
+        let largeFramesOk (observed : List (Bool × UInt8 × ByteArray)) : Bool :=
+          observed == expectedLarge && concatenatesToLarge observed
+        let writeOk :=
+          (match writeResult with
+            | .ok count => count == largeSize
+            | _ => false)
+            && large.size == largeSize
+        let writeFrames := frames.take 2
+        let writeFramesOk := largeFramesOk writeFrames
+        let sendFrames := (frames.drop 2).take 2
+        let sendFramesOk :=
+          (match largeSendResult with | .ok () => true | _ => false)
+            && largeFramesOk sendFrames
+        let smallFrames := frames.drop 4
+        let fifth := smallFrames.head?
+        let expectedSmall : Bool × UInt8 × ByteArray := (true, 0x2, small)
+        let smallOk :=
+          (match smallSendResult with | .ok () => true | _ => false)
+            && fifth == some expectedSmall
+            && small.size == smallSize
+        let sixth := frames.drop 5 |>.head?
+        let closeOk :=
+          (match closeResult with | .ok () => true | _ => false)
+            && trace.clientCloseCount == 1
+            && trace.clientFrames.size == 6
+            && (match sixth with | some (_, opcode, _) => opcode == 0x8 | none => false)
+            && trace.closeReplySent
+        let setup : Option String :=
+          if !(trace.acceptedId == 1 && trace.upgradeResponded) then
+            some "the peer did not complete the Upgrade"
+          else none
+        return {
+          relations := [
+            { name := "large-write-completes", holds := writeOk,
+              detail := s!"the {large.size}-byte public write reported \
+{renderAdapterWriteResult writeResult}; expected {largeSize} bytes" },
+            { name := "large-write-frames", holds := writeFramesOk,
+              detail := s!"the peer's first {writeFrames.length} client frames had payload sizes \
+{payloadSizes writeFrames} and concatenated to the caller buffer byte-for-byte: \
+{writeFramesOk}; expected exactly two complete FIN-set binary frames of sizes [{frameBound}, 1]" },
+            { name := "large-sendBinary-frames", holds := sendFramesOk,
+              detail := s!"the {large.size}-byte sendBinary reported \
+{renderAdapterSendResult largeSendResult}; the peer's next {sendFrames.length} client frames had \
+payload sizes {payloadSizes sendFrames} and concatenated to the caller buffer byte-for-byte: \
+{sendFramesOk}; expected the same two complete binary frames of sizes [{frameBound}, 1]" },
+            { name := "small-sendBinary-single-frame", holds := smallOk,
+              detail := s!"the {small.size}-byte sendBinary reported \
+{renderAdapterSendResult smallSendResult}; the peer's next client frame is \
+{if fifth == some expectedSmall then "one matching complete binary frame" else "absent or different"}; \
+expected one complete binary frame equal to the recorded {smallSize}-byte buffer" },
+            { name := "close-succeeds", holds := closeOk,
+              detail := s!"the close reported {renderAdapterCloseResult closeResult}; the peer \
+parsed {trace.clientCloseCount} Close frame(s) across {trace.clientFrames.size} client \
+frame(s), replied {trace.closeReplySent}, and the sixth client frame \
+{if (match sixth with | some (_, opcode, _) => opcode == 0x8 | none => false) then "is a Close frame" else "is not a Close frame"}" } ],
+          setup := setup }
+  let (peer, outcome) ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "WS25"]
+    (runOnOwnerLoop executor
+      (ChannelPeers.WsAdapterPeer.start
+        (.sendThenAnswerClose (#[] : Array (UInt8 × ByteArray)))
+        Http.WebSocket.Handshake.acceptKey) body)
+  cleanUpSteps [peer.shutdown, Runtime.BlockingPool.shutdown pool, stopRuntime "WS25"]
+  match outcome with
+  | .error error =>
+    IO.eprintln s!"WS25|setup|the scenario computation failed: {error}"
+    (← IO.getStdout).flush
+    return 2
+  | .ok observation => reportC5 "WS25" observation
 
 /-- `WSS3`: the trusted control's exact binary reply, then an abrupt transport
 truncation on an established fault connection, reported as
@@ -5748,6 +6065,9 @@ def main (args : List String) : IO UInt32 :=
   | ["ws20"] => runWs20
   | ["ws21"] => runWs21
   | ["ws22"] => runWs22
+  | ["ws23"] => runWs23
+  | ["ws24"] => runWs24
+  | ["ws25"] => runWs25
   | ["wss1"] => runWss1
   | ["wss2"] => runWss2
   | ["wss3"] => runWss3
