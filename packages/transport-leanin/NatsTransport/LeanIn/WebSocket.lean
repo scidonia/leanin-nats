@@ -1,4 +1,5 @@
 import Http.WebSocket.ByteView
+import LeanIn.Net.Resolver
 import LeanIn.Net.Transport
 import LeanIn.Runtime.Time
 import LeanIn.Task.Sync
@@ -30,6 +31,34 @@ constructors (TLS truncation after establishment is the `.io` carrier cause). A 
 the binary NATS route is refused as a non-fatal `.protocol`: it is not delivered as bytes and the
 next receive still proceeds. The view refuses text the same way because NATS carries a binary
 byte stream and a text frame that looks like a NATS message must not be parsed as one.
+
+**TLS configuration on `wss://`.** For a `wss://` endpoint the adapter validates
+`Tls.Config` before the dial (a refusal is `ConnectError.tls` with the typed
+`Tls.Error` constructor for `insecureSkipVerify`, an unpaired client
+certificate/key, or an invalid `serverName`), then maps `caFile`,
+`clientCertFile` and `clientKeyFile` onto `TransportLeanin.Config`'s `caFile`,
+`tlsClientCertFile` and `tlsClientKeyFile`. Verification is mandatory: pinned
+`sc_tls` v0.9.0 has no verification-off hook (sc-tls-lean #26), so
+`insecureSkipVerify := true` is refused before any connection or TLS byte. The
+effective verified name is `Tls.Config.effectiveServerName config.host`. When
+`serverName` is set, the URL authority is built from that effective name (the
+endpoint `host` and `port` stay what the resolver reaches), and
+`TransportLeanin.Config.resolver` maps that URL host to the endpoint host through
+`LeanIn.Net.Resolver.default` with `source := .custom` and no tracked or trace
+lookup, so a traced resolution cannot bypass the mapping. Because the pinned
+`TransportLeanin.Config` has no separate server-name field, the WebSocket Upgrade
+`Host` authority is the effective server name; sc-http-lean #248 tracks an
+override distinct from URL authority and supersedes this interim workaround once
+it lands. TLS failure wording names the effective server name (including the
+host-name mismatch message), while dialing and resolution still use
+`config.host`. A `TransportLeanin` dial creates a new `Tls.Session` each time, so
+a new connection or reconnect reads the current `clientCertFile`, `clientKeyFile`
+and `caFile`, while an established session keeps the identity it loaded. Observed
+negotiated facts (`Tls.Facts`, exposed by `WebSocket.tlsFacts` and the channel
+and connection facts accessors) are derived from the endpoint's effective
+server name and the mandatory-verification handshake completion rather than an
+independently observed flag because pinned `sc_tls` v0.9.0 exposes no client
+facts query (sc-tls-lean #27).
 
 **One writer and one closing path.** The adapter runs over `WebSocketLeanin` v0.29.0 and
 adopts its additive W3 client surface: one `SendMailbox` per connection, opened with
@@ -156,13 +185,18 @@ def writeFrameBytes : Nat := 1048576
 `WebSocketLeanin` connection. `tls` is `none` for `ws://` and the endpoint's
 `Tls.Config` for `wss://`; the carrier is always the owner-lane pinned client. -/
 structure Config where
-  /-- The server host. -/
+  /-- The endpoint host the resolver reaches. For `wss://` with `Tls.Config.serverName`
+  set, the effective verified name (and URL authority) is that override while this
+  host remains what is resolved and dialed. -/
   host : String
   /-- The server port. -/
   port : UInt16
   /-- The origin-form Upgrade request target. -/
   target : String := "/"
-  /-- TLS verification configuration for `wss://`, `none` for `ws://`. -/
+  /-- TLS verification configuration for `wss://`, `none` for `ws://`. Its
+  `caFile`, `clientCertFile` and `clientKeyFile` map to `TransportLeanin.Config`,
+  its `serverName` selects the effective URL authority and resolver mapping, and
+  an invalid configuration is refused before the dial. -/
   tls : Option Tls.Config := none
   /-- The dial timeout handed to `TransportLeanin.Config`. -/
   connectTimeout : Std.Time.Millisecond.Offset := Std.Time.Millisecond.Offset.ofNat 10000
@@ -199,9 +233,13 @@ inductive ConnectError where
 /-- A `ConnectError` in one line. -/
 def ConnectError.describe : ConnectError → String
   | .connect error => s!"connect: {netErrorName error}"
-  | .tls (.connect message) => s!"tls connect: {message}"
-  | .tls .timeout => "tls timeout"
-  | .tls (.io message) => s!"tls io: {message}"
+  | .tls error =>
+    match error with
+    | .connect message => s!"tls connect: {message}"
+    | .timeout => "tls timeout"
+    | .io message => s!"tls io: {message}"
+    | .insecureSkipVerify | .clientIdentityPair | .invalidServerName =>
+      Tls.Error.message error
   | .websocket error => WebSocketError.describe error
 
 instance : ToString ConnectError := ⟨ConnectError.describe⟩
@@ -229,11 +267,12 @@ private def captureStream {α : Type}
   ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
 /-- The TLS failure text the NATS TLS stage already reports, so the `wss://`
-establishment error keeps the same wording (notably the exact chain refusal). -/
-private def tlsFailureText (host : String) : _root_.Tls.Error → String
+establishment error keeps the same wording (notably the exact chain refusal and
+the effective server-name mismatch). -/
+private def tlsFailureText (serverName : String) : _root_.Tls.Error → String
   | .caFile => "the TLS session could not load the certificate-authority file"
   | .untrustedCa => "the server's certificate chain did not verify"
-  | .hostnameMismatch => s!"the server's certificate does not match {host}"
+  | .hostnameMismatch => s!"the server's certificate does not match {serverName}"
   | .protocolVersion =>
       "the TLS handshake failed: the peer does not speak protocol version TLS 1.2 or later"
   | .truncated => "the TLS stream ended without a close_notify (truncated)"
@@ -250,13 +289,13 @@ private def tlsFailureText (host : String) : _root_.Tls.Error → String
 /-- Map one `TransportLeanin.Error` onto the plain NATS carrier error, keeping
 the connect/dns/deadline/cancelled categories and folding TLS or protocol causes
 into the carrier's `.io` detail. -/
-private def mapTransportError (host : String) : TransportLeanin.Error → LeanIn.Net.Error
+private def mapTransportError (serverName : String) : TransportLeanin.Error → LeanIn.Net.Error
   | .resolveFailed detail => .dns detail
   | .connectFailed detail =>
       if detail == "connect: the deadline expired" then .deadline
       else if detail == "connect: the carrier operation was cancelled" then .cancelled
       else .connect detail
-  | .tlsFailed error => .io (tlsFailureText host error)
+  | .tlsFailed error => .io (tlsFailureText serverName error)
   | .protocolFailed .cancelled => .cancelled
   | .protocolFailed .deadlineExpired => .deadline
   | .protocolFailed (.wire error) => .io (reprStr error)
@@ -270,18 +309,20 @@ private def mapTransportError (host : String) : TransportLeanin.Error → LeanIn
       .io "invalid TLS configuration: recvChunkSize must be greater than zero"
   | .cleanupFailed detail => .io detail
 
-/-- Map a message-level failure onto the NATS adapter's typed channel. -/
-private def mapMessageError (host : String) : WebSocketLeanin.Error → WebSocketError
-  | .transport cause => .transport (mapTransportError host cause)
+/-- Map a message-level failure onto the NATS adapter's typed channel; TLS wording
+names the effective server name rather than the dial host. -/
+private def mapMessageError (serverName : String) : WebSocketLeanin.Error → WebSocketError
+  | .transport cause => .transport (mapTransportError serverName cause)
   | .protocol message => .protocol message
   | .messageLimit bound => .messageLimit bound
   | .fragmentLimit bound => .fragmentLimit bound
   | .busy => .busy
   | .cleanupFailed operation cleanup =>
-      .releaseFailure (mapMessageError host operation) (mapTransportError host cleanup)
+      .releaseFailure (mapMessageError serverName operation) (mapTransportError serverName cleanup)
 
-/-- Map a stream-view failure onto the NATS adapter's typed channel. -/
-private def mapStreamError (host : String) : WebSocketLeanin.StreamError → WebSocketError
+/-- Map a stream-view failure onto the NATS adapter's typed channel; TLS wording
+names the effective server name rather than the dial host. -/
+private def mapStreamError (serverName : String) : WebSocketLeanin.StreamError → WebSocketError
   | .connect message => .transport (.connect message)
   | .dns message => .transport (.dns message)
   | .deadline => .transport .deadline
@@ -292,7 +333,7 @@ private def mapStreamError (host : String) : WebSocketLeanin.StreamError → Web
   | .protocol message => .protocol message
   | .messageLimit bound => .messageLimit bound
   | .fragmentLimit bound => .fragmentLimit bound
-  | .transport cause => .transport (mapTransportError host cause)
+  | .transport cause => .transport (mapTransportError serverName cause)
 
 /-- The first decimal run after a `wrongStatus` record's `code` field, for the
 NATS Upgrade refusal wording. -/
@@ -323,13 +364,13 @@ private def refineUpgradeMessage (message : String) : String :=
 /-- Classify a connect-stage carrier failure into the channel's establishment
 stages: TCP/DNS refusals, TLS verification failures and WebSocket upgrade
 failures remain distinct. -/
-private def mapConnectTransport (host : String) : TransportLeanin.Error → ConnectError
+private def mapConnectTransport (serverName : String) : TransportLeanin.Error → ConnectError
   | .resolveFailed detail => .connect (.dns detail)
   | .connectFailed detail =>
       if detail == "connect: the deadline expired" then .connect .deadline
       else if detail == "connect: the carrier operation was cancelled" then .connect .cancelled
       else .connect (.connect detail)
-  | .tlsFailed error => .tls (.connect (tlsFailureText host error))
+  | .tlsFailed error => .tls (.connect (tlsFailureText serverName error))
   | .protocolFailed .cancelled => .websocket (.transport .cancelled)
   | .protocolFailed .deadlineExpired => .websocket (.transport .deadline)
   | .protocolFailed (.wire error) =>
@@ -353,6 +394,9 @@ private def appendTlsCleanup (error : Tls.Error) (cleanup : TransportLeanin.Erro
   | .connect message => .connect (message ++ detail)
   | .timeout => .timeout
   | .io message => .io (message ++ detail)
+  | .insecureSkipVerify => .insecureSkipVerify
+  | .clientIdentityPair => .clientIdentityPair
+  | .invalidServerName => .invalidServerName
 
 private def appendNetCleanup : LeanIn.Net.Error → TransportLeanin.Error → LeanIn.Net.Error
   | .connect message, cleanup => .connect (message ++ s!"; releasing the carrier failed: {TransportLeanin.Error.toString cleanup}")
@@ -360,16 +404,16 @@ private def appendNetCleanup : LeanIn.Net.Error → TransportLeanin.Error → Le
   | .io message, cleanup => .io (message ++ s!"; releasing the carrier failed: {TransportLeanin.Error.toString cleanup}")
   | other, _ => other
 
-private def mapConnectError (host : String) : WebSocketLeanin.Error → ConnectError
+private def mapConnectError (serverName : String) : WebSocketLeanin.Error → ConnectError
   | .protocol message => .websocket (.protocol (refineUpgradeMessage message))
   | .messageLimit bound => .websocket (.messageLimit bound)
   | .fragmentLimit bound => .websocket (.fragmentLimit bound)
   | .busy => .websocket .busy
-  | .transport cause => mapConnectTransport host cause
+  | .transport cause => mapConnectTransport serverName cause
   | .cleanupFailed operation cleanup =>
-      match mapConnectError host operation with
+      match mapConnectError serverName operation with
       | .websocket error =>
-          .websocket (.releaseFailure error (mapTransportError host cleanup))
+          .websocket (.releaseFailure error (mapTransportError serverName cleanup))
       | .tls error => .tls (appendTlsCleanup error cleanup)
       | .connect error => .connect (appendNetCleanup error cleanup)
 
@@ -501,19 +545,74 @@ private def validateTarget (authority target : String) : Except String Unit := d
   if !pctEscapesOk target.toList then
     throw "the websocket target has a malformed percent escape"
 
+/-- The effective server name for a `wss://` configuration: `Tls.Config.serverName`
+when set, otherwise the endpoint host. For `ws://` it is the endpoint host. The
+URL authority, the Upgrade `Host` header and TLS failure wording use this name;
+the resolver still reaches the endpoint host. -/
+private def effectiveServerName (config : Config) : String :=
+  match config.tls with
+  | none => config.host
+  | some tlsConfig => tlsConfig.effectiveServerName config.host
+
 private def websocketUrl (config : Config) : String :=
   let scheme := if config.tls.isSome then "wss" else "ws"
-  s!"{scheme}://{authority config.host config.port}{config.target}"
+  s!"{scheme}://{authority (effectiveServerName config) config.port}{config.target}"
+
+/-- The negotiated TLS facts an established `wss://` session under `config`
+reports: `some { serverName := effective server name, verified := true }` for
+an endpoint with a `Tls.Config`, and `none` for `ws://` with no TLS stage.
+`verified = true` is derived from the endpoint's effective server name and the
+mandatory-verification `sc_tls` handshake `WebSocketLeanin` completed before the
+Upgrade, not an independently observed flag: `sc_tls` v0.9.0 exposes no verified
+query (sc-tls-lean #27). Callers use it only after `connect` succeeded. -/
+def tlsFacts (config : Config) : Option Tls.Facts :=
+  match config.tls with
+  | none => none
+  | some _ =>
+    some { serverName := effectiveServerName config, verified := true }
+
+/-- The resolver for one `wss://` connection. With no `serverName` override the
+default resolver stays unchanged. With an override, the URL authority is the
+effective server name, while the endpoint host is what must be reached; the
+wrapped resolver maps that URL host to `config.host` through
+`LeanIn.Net.Resolver.default`. Its tracked/trace fields are cleared and its
+declared source is `.custom`, so a traced lookup cannot bypass the mapping. -/
+private def resolverFor (config : Config) : LeanIn.Net.Resolver :=
+  match config.tls with
+  | none => LeanIn.Net.Resolver.default
+  | some tlsConfig =>
+    match tlsConfig.serverName with
+    | none => LeanIn.Net.Resolver.default
+    | some name =>
+      let default := LeanIn.Net.Resolver.default
+      { resolve := fun h port =>
+          if h == name then default.resolve config.host port
+          else default.resolve h port
+        trace? := none
+        source := .custom
+        resolveTracked? := none
+        traceGauge? := none }
 
 private def toWebSocketLeaninConfig (config : Config) : WebSocketLeanin.Config :=
   let caFile :=
     match config.tls with
     | none => none
     | some tlsConfig => tlsConfig.caFile.map fun path => path.toString
+  let clientCertFile :=
+    match config.tls with
+    | none => none
+    | some tlsConfig => tlsConfig.clientCertFile.map fun path => path.toString
+  let clientKeyFile :=
+    match config.tls with
+    | none => none
+    | some tlsConfig => tlsConfig.clientKeyFile.map fun path => path.toString
   { transport :=
       { clientKind := .pinned
         connectTimeout := config.connectTimeout
-        caFile := caFile }
+        caFile := caFile
+        tlsClientCertFile := clientCertFile
+        tlsClientKeyFile := clientKeyFile
+        resolver := resolverFor config }
     maxMessageBytes := 8 * 1024 * 1024
     maxMessageFragments := 65536
     subprotocol := none
@@ -552,7 +651,8 @@ structure Client where
   private state : Std.Mutex State
   private writeLock : LeanIn.Task.Sync.Mutex
   private closeLock : LeanIn.Task.Sync.Mutex
-  private host : String
+  /-- The effective server name that TLS failure wording names. -/
+  private serverName : String
   private writeChunkBytes : Nat
   private maxOutboundMessageBytes : Option Nat
   private maxQueuedMessages : Nat
@@ -706,24 +806,34 @@ private def onCancelled (client : Client) (externalStop? : Option (LeanIn.Task.T
 
 /-- **Connect to a WebSocket endpoint through `WebSocketLeanin`.**
 
-The endpoint authority and origin-form target pass the NATS-visible preflight
-before any byte is written. The pinned `WebSocketLeanin.Client.connect` dials the
-owner-lane carrier (TLS verified before the Upgrade for `wss://`), performs the
-Upgrade and hands over the session; this adapter builds the one `Socket` view over
-that same client. The establishment error keeps the NATS stages: TCP/DNS failures
-stay `.connect`, TLS verification/name/handshake failures stay `.tls` with the
-existing wording, and Upgrade/protocol failures stay `.websocket`. -/
+For `wss://` the `Tls.Config` is validated before any byte is written: a refused
+configuration is `ConnectError.tls` with its typed `Tls.Error` constructor. The
+effective authority and origin-form target then pass the NATS-visible preflight
+before the dial. The pinned `WebSocketLeanin.Client.connect` dials the owner-lane
+carrier (TLS verified before the Upgrade for `wss://`), performs the Upgrade and
+hands over the session; this adapter builds the one `Socket` view over that same
+client. The establishment error keeps the NATS stages: TCP/DNS failures stay
+`.connect`, TLS verification/name/handshake failures stay `.tls` with the
+existing wording (the host-name mismatch naming the effective server name), and
+Upgrade/protocol failures stay `.websocket`. -/
 def connect (config : Config) (hooks : LeanIn.Runtime.Hooks)
     (clock : LeanIn.Runtime.Clock) (stop : LeanIn.Task.Task Unit) :
     LeanIn.Task.EAsync ConnectError Client := do
-  match validateTarget (authority config.host config.port) config.target with
+  match config.tls with
+  | some tlsConfig =>
+    match tlsConfig.validate with
+    | .error error => throw (.tls error)
+    | .ok () => pure ()
+  | none => pure ()
+  let serverName := effectiveServerName config
+  match validateTarget (authority serverName config.port) config.target with
   | .error message => throw (.websocket (.protocol message))
   | .ok () => pure ()
   let wsConfig := toWebSocketLeaninConfig config
   let url := websocketUrl config
   let controls : TransportLeanin.Controls :=
     { hooks := hooks, clock := clock, stop := stop }
-  let inner ← mapE (mapConnectError config.host)
+  let inner ← mapE (mapConnectError serverName)
     (WebSocketLeanin.connect wsConfig url controls)
   let socket ← liftIO (WebSocketLeanin.Socket.over inner)
   let mailbox ← liftIO (WebSocketLeanin.openMailbox inner wsConfig.writeQueue)
@@ -733,7 +843,7 @@ def connect (config : Config) (hooks : LeanIn.Runtime.Hooks)
   let closeLock ← liftIO LeanIn.Task.Sync.Mutex.new
   let writeChunkBytes :=
     if config.socketWriteChunkBytes == 0 then writeFrameBytes else config.socketWriteChunkBytes
-  pure ⟨inner, socket, mailbox, retained, state, writeLock, closeLock, config.host,
+  pure ⟨inner, socket, mailbox, retained, state, writeLock, closeLock, serverName,
     writeChunkBytes, config.maxOutboundMessageBytes, config.writeQueue.maxQueuedMessages,
     config.writeQueue.maxQueuedBytes, stop⟩
 
@@ -750,7 +860,7 @@ private def receiveMessageWith (client : Client) (externalStop? : Option (LeanIn
     if ← liftIO (stopReady stop) then throw (.transport .cancelled)
     let controls : WebSocketLeanin.ReceiveControls :=
       { stop := stop, readDeadline := deadline }
-    let received ← mapE (mapMessageError client.host)
+    let received ← mapE (mapMessageError client.serverName)
       (WebSocketLeanin.receiveWith? client.inner controls)
     match received with
     | none => pure (some none)
@@ -824,7 +934,7 @@ The awaitable offer waits for queue space; a closed fence is the typed closed
 refusal. -/
 private def offerOne (client : Client)
     (message : WebSocketLeanin.OutboundMessage) : Async Nat := do
-  match ← mapE (mapMessageError client.host)
+  match ← mapE (mapMessageError client.serverName)
       (WebSocketLeanin.SendMailbox.offer client.mailbox message) with
   | .accepted seq => pure seq
   | .closed => throw (.transport .closed)
@@ -834,7 +944,7 @@ private def offerOne (client : Client)
 A closed fence before coverage is the typed closed refusal; a fence reported
 after the admitted entries were written still counts as coverage. -/
 private partial def flushWritten (client : Client) (lastSeq : Nat) : Async Unit := do
-  let result ← mapE (mapMessageError client.host)
+  let result ← mapE (mapMessageError client.serverName)
     (WebSocketLeanin.flushMailbox client.inner client.mailbox)
   if result.writtenSeq >= lastSeq then pure ()
   else if result.closed then throw (.transport .closed)
@@ -934,7 +1044,7 @@ private partial def viewReadGo (client : Client) (stop : LeanIn.Task.Task Unit)
       let controls : WebSocketLeanin.ReceiveControls :=
         { stop := stop, readDeadline := deadline }
       let outcome ← captureE (do
-        let received ← mapE (mapMessageError client.host)
+        let received ← mapE (mapMessageError client.serverName)
           (WebSocketLeanin.receiveWith? client.inner controls)
         match received with
         | none => pure none
@@ -1028,7 +1138,7 @@ def write (client : Client) (bytes : ByteArray) : Async Nat := do
 flush writes no frames; a closed fence with nothing left to drain is the typed
 closed refusal. -/
 private partial def drainMailbox (client : Client) : Async Unit := do
-  let result ← mapE (mapMessageError client.host)
+  let result ← mapE (mapMessageError client.serverName)
     (WebSocketLeanin.flushMailbox client.inner client.mailbox)
   if result.framesWritten > 0 then drainMailbox client
   else if result.closed then throw (.transport .closed)
@@ -1078,7 +1188,7 @@ def close (client : Client) : Async Unit := do
                 let s ← get
                 set { s with closed := true })
           | .error streamError =>
-              let error := mapStreamError client.host streamError
+              let error := mapStreamError client.serverName streamError
               let benign ←
                 match streamError with
                 | .transport (.tlsFailed .truncated) =>
@@ -1118,13 +1228,13 @@ def abort (client : Client) : Async Unit := do
         else do
           let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
           liftIO (LeanIn.Task.Task.cancel client.wireStop push ())
-          let _ ← captureE (mapE (mapMessageError client.host)
+          let _ ← captureE (mapE (mapMessageError client.serverName)
             (WebSocketLeanin.receive? client.inner))
           let closedFirst ← liftIO (WebSocketLeanin.closed? client.inner)
           let fallback? ←
             if closedFirst then pure (none : Option (Except WebSocketError Unit))
             else do
-              let outcome ← captureE (mapE (mapStreamError client.host)
+              let outcome ← captureE (mapE (mapStreamError client.serverName)
                 (WebSocketLeanin.Socket.close client.socket))
               pure (some outcome)
           let closedAfter ← liftIO (WebSocketLeanin.closed? client.inner)

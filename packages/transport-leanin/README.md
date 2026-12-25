@@ -26,9 +26,9 @@ connection through the per-worker connection engine and its socket view.
 
 | file | what it is |
 |---|---|
-| `NatsTransport/LeanIn/Channel.lean` | the one socket value: `Endpoint`, `connect`, `read?`, the cancelable `readCancelable?`, `write` and `close` over the pinned LeanIn TCP client, this package's verified TLS stream and the WebSocket adapter backed by `WebSocketLeanin` |
+| `NatsTransport/LeanIn/Channel.lean` | the one socket value: `Endpoint`, `connect`, `read?`, the cancelable `readCancelable?`, `write`, `close` and the negotiated-TLS-facts accessor `tlsFacts?` over the pinned LeanIn TCP client, this package's verified TLS stream and the WebSocket adapter backed by `WebSocketLeanin` |
 | `NatsTransport/LeanIn/WebSocket.lean` | the thin adapter over `WebSocketLeanin.Client` and its `Socket` view: maps the endpoint/TLS configuration (including the W3 `writeQueue`, `outboundFragmentBytes`, `maxOutboundMessageBytes`, `socketWriteChunkBytes` and `closeTimeout` knobs) and the worker's hooks, clock and stop onto `TransportLeanin.Controls`, builds one connection with one `SendMailbox` for writes and flushes, keeps `Http.WebSocket.RetainedBuffer` for its retained read suffix, refuses text frames on the binary route, and exposes the whole-message (`recv`, `recv?`, `sendBinary`) and Socket-pattern (`read?`, `readWith?`, `write`, `flush`, `close`, `peerCloseInfo?`, `stream`) surfaces; it contains no RFC 6455 codec |
-| `NatsTransport/LeanIn/Connection.lean` | the public worker connection owner: `Connection.Config`, `ConnectionError`, `ReconnectStatus`/`ReconnectEvent`, `startOn`, lifecycle operations, `Connection.Testing`, the program-owned registry (`closeAll`/`drainAll`), and the transport-internal bridge for the handles |
+| `NatsTransport/LeanIn/Connection.lean` | the public worker connection owner: `Connection.Config`, `ConnectionError`, `ReconnectStatus`/`ReconnectEvent`, `startOn`, lifecycle operations, the lane-free `tlsFacts?` accessor, `Connection.Testing`, the program-owned registry (`closeAll`/`drainAll`), and the transport-internal bridge for the handles |
 | `NatsTransport/LeanIn/Client.lean` | the short-lived worker-bound client handle: `Client.Config` defaults, `Connection.client`, the sealed `Client` and `Subscription` types, forwarded operations with default merge/prefix/timeout/options, and per-handle close isolation |
 | `NatsTransport/LeanIn/Service.lean` | the short-lived worker-bound service handle: `Service.Config`, `Connection.service`, the five routes taking a `Service`, registration and queued-publication defaults, `Service.capability`, `Service.drain`/`Service.close`, and the sealed `Responder` |
 | `NatsTransport/LeanIn/Handler.lean` | the service handler values: `Reply`/`ioHandler`, the opaque `Capability` environment with read-only accessors `push`/`client`/`http`/`clock` and awaitable lane-bound operations `publish`/`request`/`httpSend`/`currentOwnerLane?`, the supplied `HttpPool` seam and typed `HttpExchangeError`, and the compiled-machine adapter `Machine`/`MachineHandler`/`machineHandler` |
@@ -353,9 +353,9 @@ carries bytes.
 | endpoint | scheme | how it is established |
 |---|---|---|
 | `.tcp host port readSize` | `nats://` | one `LeanIn.Net.Tcp.PinnedClient`; no framing is added, every read is the carrier's chunk and every write is one whole buffer |
-| `.tls host port config readSize` | `tls://` | connect TCP, read the server's plaintext `INFO` greeting with this package's `Tls.readPreface`, then upgrade that same handle with `Tls.start` |
+| `.tls host port config readSize` | `tls://` | validate the `Tls.Config` before any dial, connect TCP, read the server's plaintext `INFO` greeting with this package's `Tls.readPreface`, then upgrade that same handle with `Tls.start` using the effective server name |
 | `.ws host port target readSize` | `ws://` | validate the origin-form `target` before any byte is written, then dial the owner-lane pinned carrier through `WebSocketLeanin.Client.connect` with no TLS stage and carry binary messages on that connection |
-| `.wss host port config target readSize` | `wss://` | validate the target, then dial through the same pinned `WebSocketLeanin` client with the endpoint's `Config` as trust anchor; TLS verification (chain, host name, handshake) completes before any Upgrade byte is sent, then the Upgrade and session run inside the verified connection |
+| `.wss host port config target readSize` | `wss://` | validate the target and the `Tls.Config` before any dial, then dial through the same pinned `WebSocketLeanin` client with the endpoint's `Config` as trust anchor and client identity, URL authority built from the effective server name and a resolver mapping it to the endpoint host; TLS verification (chain, effective name, handshake) completes before any Upgrade byte is sent, then the Upgrade and session run inside the verified connection |
 
 `readSize` defaults to `65536` on every endpoint. On a byte route it bounds one
 public read — the carrier's cancelable read owns its own size and the channel
@@ -363,9 +363,79 @@ trims the result, holding the suffix for the next read; on a WebSocket route a
 message payload is delivered whole and `readSize` does not bound the layer's
 internal reads. `target` defaults to `/`.
 
-The adapter maps its configuration onto `WebSocketLeanin.Config`: the carrier is
-always `clientKind := .pinned`; `caFile` comes from the endpoint's
-`Tls.Config.caFile` for `wss://` and is `none` for `ws://`; the message bound is
+### Client TLS configuration
+
+`Endpoint.tls` and `Endpoint.wss` carry the same `Tls.Config`:
+
+```lean
+structure Config where
+  caFile : Option System.FilePath := none
+  clientCertFile : Option System.FilePath := none
+  clientKeyFile : Option System.FilePath := none
+  serverName : Option String := none
+  insecureSkipVerify : Bool := false
+```
+
+`Config.validate` refuses an unusable shape before any connection, resolver call
+or TLS byte, in fixed order: `insecureSkipVerify := true` →
+`Tls.Error.insecureSkipVerify`; exactly one of `clientCertFile`/`clientKeyFile`
+supplied → `Tls.Error.clientIdentityPair`; a `serverName` that is empty or
+contains whitespace or a control character → `Tls.Error.invalidServerName`. The
+refusal wording is `Tls.Error.message`'s: `the insecure-skip-verify switch is not
+supported: the pinned TLS session always verifies the server certificate and
+name`, `the TLS client certificate and private key must be supplied together`,
+and `the TLS server-name override must not be empty or contain whitespace or
+control characters`. `Channel.connect` validates before dialing a `.tls`/`.wss`
+endpoint, `Connection.startOn` validates the endpoint before claiming the lane
+or starting an episode (`ConnectionError.tls`), and `Tls.start`/`Tls.startOn`
+validate before opening a session (the refused handle is closed with no TLS
+byte). Malformed, unreadable or mismatched client files are left to `sc_tls`'s
+existing typed setup refusals and their client-certificate/key/key-check
+wording.
+
+`caFile` stays an additional PEM anchor beside the platform store, with
+OpenSSL's `SSL_CERT_FILE`/`SSL_CERT_DIR` override semantics unchanged.
+`clientCertFile`/`clientKeyFile` are supplied as a pair and presented when the
+peer asks for a client certificate. `Tls.Config.effectiveServerName host` is
+`serverName.getD host`: direct TLS dials and reads the greeting on `host` and
+verifies and sends SNI for the effective name. For `wss://`, when `serverName`
+is set the effective name becomes the URL authority and
+`TransportLeanin.Config.resolver` maps it back to the endpoint host
+(`LeanIn.Net.Resolver.default` with `source := .custom` and tracked/trace
+lookups cleared); with no override the URL authority is the endpoint host and
+the default resolver stays. The interim workaround's Upgrade `Host`
+authority is therefore the effective server name; sc-http-lean #248 tracks a first-class
+server-name override distinct from URL authority and supersedes that workaround
+once it lands. TLS failure wording names the effective server name, including
+the host-name mismatch message.
+
+Verification is mandatory. `insecureSkipVerify` defaults to `false`; setting it
+`true` is refused typed before any connection or TLS byte because pinned
+`sc_tls` v0.9.0 is fail-closed and exposes no verification-off hook
+(sc-tls-lean #26 tracks the client verification-policy hook), and no
+configuration path disables verification. `clientCertFile`, `clientKeyFile`
+and `caFile` are read when a new `sc_tls` session is created: a new connection
+or reconnect — and each `wss://` dial through `TransportLeanin` — observes
+rotated files, while an established session keeps the identity it loaded until
+closed; there is no in-place reload daemon. Observed facts are
+`Tls.Facts { serverName, verified }` from `Channel.tlsFacts?` and
+`Connection.tlsFacts?`: `some` with the effective server name and
+`verified := true` for an attached `tls://`/`wss://` carrier, `none` for
+`tcp://`/`ws://`, while no TLS carrier is attached (including during recovery),
+and after the connection's terminal end; a reconnect replaces the value.
+`verified = true` is derived from mandatory-verification `sc_tls` handshake
+completion rather than an independently observed flag (`sc_tls` v0.9.0 exposes
+no verified query; sc-tls-lean #27 tracks client negotiated TLS facts).
+
+The adapter maps its configuration onto `WebSocketLeanin.Config` and its
+`TransportLeanin.Config`: the carrier is always `clientKind := .pinned`;
+`caFile`, `clientCertFile` and `clientKeyFile` come from the endpoint's
+`Tls.Config` for `wss://` and are `none` for `ws://` (mapped to
+`TransportLeanin.Config.caFile`, `tlsClientCertFile` and `tlsClientKeyFile`);
+for `wss://` with a `serverName` override the URL authority is the effective
+server name and the wrapped resolver reaches the endpoint host; a `.wss`
+configuration that `Tls.Config.validate` refuses surfaces as `ConnectError.tls`
+before any dial; the message bound is
 8 MiB (`maxMessageBytes := 8 * 1024 * 1024`); the fragment bound is 65,536
 (`maxMessageFragments := 65536`); `connectTimeout` is the endpoint or
 connection timeout passed in; and the W3 fields are `writeQueue` (default
@@ -401,7 +471,9 @@ The public operations are:
 - `connect : Endpoint → Option Nat → Task.EAsync Error Channel` — the option is
   an absolute monotonic-millisecond deadline for the direct-TLS plaintext
   preface; an expired preface closes the hidden TCP socket and reports the TLS
-  layer's `.timeout`. A `ws`/`wss` target that is not a valid origin-form path
+  layer's `.timeout`. A `.tls`/`.wss` `Tls.Config` refused by `Config.validate`
+  returns `Error.tls` with the typed refusal before any dial. A `ws`/`wss`
+  target that is not a valid origin-form path
   (for example `/bad%`, a malformed percent escape) is refused before any dial
   as `Error.websocket (.protocol …)`, opening no connection and sending no
   byte.
@@ -430,6 +502,11 @@ The public operations are:
   await its settlement, then `Socket.close`); a second close after a successful
   one succeeds without closing again, so the peer observes one close exchange
   on every route.
+- `tlsFacts? : Channel → Option Tls.Facts` — the negotiated facts the
+  successful establishment recorded: `some { serverName := <effective server
+  name>, verified := true }` for a verified `tls://` or `wss://` carrier and
+  `none` for `tcp://` or `ws://`; no channel value exists for a failed
+  establishment.
 
 A pinned route belongs to the carrier loop that connected it. `Channel.connect`
 must run on that loop, and every later read, write and close on the channel must
@@ -445,7 +522,9 @@ starts the calling worker's connection through the worker connection engine on
 that worker's executor, so it carries the same pinned-lane precondition.
 
 `Channel.Error` keeps establishment stages apart: `.connect` carries
-`LeanIn.Net.Error`, `.tls` carries this package's `Tls.Error`, and `.websocket`
+`LeanIn.Net.Error`, `.tls` carries this package's `Tls.Error` (including the
+three configuration refusals `insecureSkipVerify`, `clientIdentityPair` and
+`invalidServerName` raised before any dial for `.tls`/`.wss`), and `.websocket`
 carries `WebSocketError`. The adapter's `ConnectError` keeps the same three NATS
 stages — TCP/DNS `.connect`, TLS verification/name/handshake `.tls` with the
 existing wording (including the exact chain refusal), and Upgrade/protocol
@@ -530,15 +609,23 @@ structure Config where
 ```
 
 The endpoint is the channel's own value, so host, port, read size and the TLS
-trust configuration are stated once. There is no URL parser and no second copy
+configuration (`caFile`, `clientCertFile`, `clientKeyFile`, `serverName`,
+`insecureSkipVerify`) are stated once. There is no URL parser and no second copy
 of those fields.
 
-`Connection.startOn` reads the server's `INFO`, feeds it to the session, writes
-the `CONNECT` the session produced, and then issues one connection flush: the
-`PING` follows `CONNECT` on the same socket and the server's `PONG` proves it
-parsed the handshake. A successful start means the peer answered, not merely
-that the socket took bytes. The greeting wait is bounded by `connectTimeoutMs`;
-a listener that accepts and never speaks is closed rather than left half-open.
+`Connection.startOn` validates a `.tls`/`.wss` endpoint's `Tls.Config` before
+claiming the lane or starting an episode, returning `ConnectionError.tls` with
+the typed refusal. It then reads the server's `INFO`, feeds it to the session,
+writes the `CONNECT` the session produced, and then issues one connection
+flush: the `PING` follows `CONNECT` on the same socket and the server's `PONG`
+proves it parsed the handshake. A successful start means the peer answered,
+not merely that the socket took bytes. A plain `tcp://` or `ws://` connection
+whose server's `INFO` sets `tls_required` is refused on the unchanged core path
+as `ConnectionError.handshake .tlsRequired` (`the server requires TLS, but the
+endpoint did not establish it`) with no `CONNECT` written; the `tls-required`
+selector keeps that refusal contract live. The greeting wait is bounded by
+`connectTimeoutMs`; a listener that accepts and never speaks is closed rather
+than left half-open.
 The calling step must run on a worker lane of the supplied executor; worker
 selection uses the public machine-awaitable `Task.Async.currentOwnerLane?`
 accessor directly (no shim). An unbound context fails with
@@ -678,6 +765,12 @@ The connection's public operations are:
   terminal `.closed cause attempts`, and `ReconnectEvent` also carries how many
   unread events it coalesced. It is separate from `nextEvent`, so a caller that
   reads no lifecycle event does not stall retries.
+- `Connection.tlsFacts? connection` — the attached carrier's negotiated TLS
+  facts, read-only and lane-free: `some { serverName := <effective server
+  name>, verified := true }` after a verified `tls://` or `wss://` carrier is
+  attached, `none` for `tcp://` and `ws://`, while no TLS carrier is attached
+  (including during recovery), and after the terminal end; a reconnect replaces
+  the value with the replacement carrier's facts.
 - `Connection.waitClosedDetailed connection` — the latched terminal cause,
   replayed to every later caller; `none` is a clean end.
 - `Connection.onTerminal connection (hook : IO Unit)` — registers a callback to
@@ -1237,7 +1330,8 @@ controls. `scripts/check.sh`
 builds all five drivers and runs the dispatch selectors `ar`, `ha`, `hc`, `hb`,
 `hw`, `hf`, `hq`, `hd` and `ec`, the client `connection-handle` and
 `client-handle` selectors, and the service `service`, `machine`, `drain`,
-`failure` and `service-handle` selectors by default; `tls` is in the slow set.
+`failure` and `service-handle` selectors by default; `tls` and the channel and
+client TLS selectors are in the slow set.
 The ten focused
 dispatch selectors above are available as named commands on the dispatch driver
 and are not wired into that default selector list.
@@ -1297,6 +1391,13 @@ The channel driver's selectors, each from a contract's `Focused runs` block:
 | `ws25` | focused non-default: queue-bounded writes and `sendBinary` payloads larger than `writeQueue.maxQueuedBytes` flush before an offer would exceed `maxQueuedMessages` or `maxQueuedBytes` and complete as consecutive complete binary messages instead of parking, while a small `sendBinary` stays one complete binary message |
 | `wsf` | raw WebSocket framing tolerance against a plaintext broker listener: a PUB protocol header or payload split across two binary WebSocket messages stays one MSG, and a batched PUB plus PING answers MSG before PONG |
 | `wss1`, `wss2`, `wss3` | verified WebSocket delivery, untrusted chain, nested failure after TLS and Upgrade |
+| `tls-mtls` | TLS10/TLS11: direct-TLS mTLS accepted with a client certificate and the absent-certificate control refused; pair-only config refused before any accepted connection, and malformed/mismatched client files refused with the exact client-certificate/key/key-check wording and no `ClientHello` |
+| `tls-server-name` | TLS12: direct-TLS `serverName` override accepted against an SAN-only leaf, default and wrong-override host-mismatch refusals naming the effective name |
+| `tls-insecure-refused` | TLS13: `insecureSkipVerify := true` refused as `Error.tls .insecureSkipVerify` with zero accepted connections and no TLS byte; default and untrusted-chain controls |
+| `tls-facts` | TLS14: `Channel.tlsFacts?` returns `some { serverName, verified := true }` for `tls`/`wss` including a `serverName` override, and `none` for `tcp`/`ws` |
+| `tls-reload` | TLS15: rotated client certificate/key and `caFile` are read by a new session while an existing session keeps its identity |
+| `wss-server-name` | WSS8: `wss://` `serverName` override verified while the endpoint host is reached through the resolver; default and wrong-override refusals and the controlled peer's Upgrade `Host` authority observation |
+| `wss-mtls` | WSS9: `wss://` mTLS accepted and absent-certificate refused; pair, insecure and invalid-server-name preflight refusals before any accepted connection |
 | `can5` | two sequential closes succeed with one peer close exchange |
 | `lbc1tcp`, `lbc1tls`, `lbc1ws`, `lbc1wss` | a stop ends a pending read and consumes no byte |
 | `lbc2tcp`, `lbc2tls`, `lbc2ws`, `lbc2wss` | an expired deadline ends a pending read and consumes no byte |
@@ -1329,7 +1430,9 @@ explicit bounded `closeTimeout` and queue-bounded write/send scenarios
 `ws23`/`ws24`/`ws25`. The kept
 NATS-over-WebSocket selectors are `ws1`, `ws2`, `ws4`, `wsf`,
 all `lbc*ws`/`lbc*wss`, `l1c1`–`l1c4`, `can5`, `wss1`–`wss3`, the public-client
-`ws`/`wss`/`tls`/`errors` selectors, and the service `failure`/`tls` ws and wss
+`ws`/`wss`/`tls`/`errors` selectors including the new `tls-required`,
+`connection-tls-facts`, `client-tls-config` and `client-wss-config` selectors,
+and the service `failure`/`tls` ws and wss
 rows; no NATS-level assertion was weakened. `ws3` and `ws18`–`ws25` are focused
 selectors not wired into the default gate loops, with `ws23`/`ws24`/`ws25`
 outside the default gate counts.
@@ -1346,6 +1449,10 @@ The client driver's selectors:
 | `client-handle` | CH1–CH3 Client-handle contracts: per-handle defaults (exact-byte default-header merge, request timeout, subscription options, subject prefix) layered over calls and independent between handles, worker-bound creation and operations, and close isolation for subscriptions, registrations and in-flight callers while the connection and sibling handles serve |
 | `ws` | the plaintext WebSocket route through the public client |
 | `wss` | the verified WebSocket route and its typed establishment failures |
+| `tls-required` | C23: a plain `tcp://` connection to a `tls_required` broker is refused as `ConnectionError.handshake .tlsRequired` with no `CONNECT`, while a direct-TLS control on the same listener succeeds |
+| `connection-tls-facts` | C24: `Connection.tlsFacts?` for `tls`/`wss` including `serverName` overrides, `none` for `tcp`/`ws`, while connected and after close |
+| `client-tls-config` | C25: public client direct-TLS configuration: mTLS accepted with absent-certificate refused, server-name override accepted with mismatch refused, insecure-skip-verify refusal with zero accepted connections, custom-root and untrusted-chain controls |
+| `client-wss-config` | C26: public client WSS configuration: mTLS accepted with absent-certificate refused, server-name override accepted with mismatch refused, insecure-skip-verify and pair-only refusals with zero accepted connections, custom-root control |
 | `fetch` | public `Client.fetch` against a controlled loopback peer: the `FETCH` inbox, the bounded batch and terminal status, the local deadline's partial prefix and inbox withdrawal; it reaches no broker |
 | `cross-call` | one client opened under a carrier loop, with two requests issued through separate `Runtime.runOn` calls each returning its own answer |
 | `released-loop` | a client whose owning carrier loop was released: a public publish and a public close report the typed closed cause |
@@ -1358,7 +1465,8 @@ The client driver's selectors:
 With no selector the client driver runs only `tcp`, `tls`, `lifecycle` and
 `errors`; `ws`, `wss`, `fetch`, `cross-call`, `released-loop`,
 `connection-handle`, `client-handle`, `worker-local`, `worker-reconnect`,
-`worker-carriers`, `reconnect-replay` and `reconnect-controls` are named
+`worker-carriers`, `reconnect-replay`, `reconnect-controls`, `tls-required`,
+`connection-tls-facts`, `client-tls-config` and `client-wss-config` are named
 selectors of their own, and
 `reconnect-controls` takes `l6`, `l7` or both. The `tcp` contract's
 `Focused runs` block also unsets the test-only `NATS_LEANIN_C4_TEST_MODE` seam
@@ -1468,8 +1576,14 @@ ordered event log at the site each event was learned.
 The direct-TLS fixtures generate certificates with the shell's `openssl`; the
 controlled TLS peers relay their accepted socket to a pinned `openssl s_server`
 child (OpenSSL 3.5.9) and record the greeting, handshake and application
-exchange against the same connection id. The `wss://` fixtures generate a
-run-local authority and peer certificates the same way.
+exchange against the same connection id. The mTLS and reload contracts add a
+controlled loopback `sc_tls` `Tls.Server` peer that requires a client
+certificate and records the accepted subject per connection, plus a counting
+loopback listener for pre-dial refusals. The `wss://` fixtures generate a
+run-local authority and peer certificates the same way; a `nats-server` 2.15.3
+WebSocket TLS listener emits no TLS-handshake or Upgrade trace row, so WSS
+broker evidence binds the secure listener line and `Client connection
+created`/connection id before parsed `CONNECT`/`PUB`/`PONG`.
 
 The package's contract files under `tests/` are observations of that broker
 build, those peer behaviors, the test-defined transports and those fixture
@@ -1478,8 +1592,13 @@ store this repository does not run.
 
 The package's TLS boundary coverage observed on this pin is the channel
 `tls1`–`tls8`, `ws1`, `ws2`, `ws4`, `ws18`–`ws25` and `wss1`–`wss3` selectors,
-the channel `wsf` framing probe, the public-client `tls` selector, and the
-public-client WSS1–WSS4 contracts. Channel WSS2 (C11) passes with the exact TLS
+the channel `wsf` framing probe, the new channel `tls-mtls` (TLS10–TLS11),
+`tls-server-name` (TLS12), `tls-insecure-refused` (TLS13), `tls-facts`
+(TLS14), `tls-reload` (TLS15), `wss-server-name` (WSS8) and `wss-mtls` (WSS9)
+selectors, the public-client `tls` and `wss` selectors, the new client
+`client-tls-config` (C25), `client-wss-config` (C26), `tls-required` (C23) and
+`connection-tls-facts` (C24) selectors, and the public-client WSS1–WSS4
+contracts. Channel WSS2 (C11) passes with the exact TLS
 refusal `the server's certificate chain did not verify`; the untrusted
 connection receives no Upgrade. The client `tls` selector carries the
 TLS2/TLS3/TLS5 ports
@@ -1500,8 +1619,9 @@ It trusts LeanIn's native layer: libuv and LeanIn's `netuv` shim for socket
 connect, send, receive and shutdown; this package's `Tls.lean` driving the
 directly required `sc_tls` v0.9.0 session and its `openssl` bridge for the
 verified direct `tls://` route; sc-http-lean's `WebSocketLeanin` over
-`TransportLeanin` (which drives the same `sc_tls` v0.9.0 session with the mapped
-`caFile` for `wss://`) at pinned rev `b3e08795…` for the WebSocket dial, HTTP
+`TransportLeanin` (which drives the same `sc_tls` v0.9.0 session with the
+mapped `caFile`, `clientCertFile`/`clientKeyFile` and server-name resolver for
+`wss://`) at pinned rev `b3e08795…` for the WebSocket dial, HTTP
 Upgrade, RFC 6455 framing and message reassembly, message/fragment bounds,
 ping/pong, close handshake and close-code parsing. OpenSSL makes the trust,
 chain and host-name decisions, and the contracts observe the refusals and the
@@ -1511,12 +1631,20 @@ No TLS decision on this path is attributed to the core; the one OpenSSL session
 library is the directly required `sc_tls` v0.9.0 library, reached for direct TLS
 through this package's `Tls.lean` and for `wss://` through
 `WebSocketLeanin`'s `TransportLeanin`, which maps its `TransportLeanin.Config`
-`caFile` from the endpoint configuration and dials with `clientKind := .pinned`.
-The caller's host is the name the certificate must carry, `Tls.Config.caFile`
-is an additional PEM trust anchor, and there is no setting that skips
-verification. sc-http-lean's own contracts (`Http/WebSocket/*`,
-`packages/websocket-leanin/check/*`, `tests/websocket/*`) own the RFC 6455
-handshake, frame/message and Socket-view guarantees at the pinned revision.
+`caFile`, `tlsClientCertFile` and `tlsClientKeyFile` from the endpoint
+configuration (and its resolver for a `serverName` override) and dials with
+`clientKind := .pinned`. The effective server name (`Tls.Config.serverName` when
+set, otherwise the endpoint host) is the name the certificate must carry,
+`Tls.Config.caFile` is an additional PEM trust anchor, and verification is
+mandatory: `insecureSkipVerify := true` is refused typed before any connection
+or TLS byte because pinned `sc_tls` v0.9.0 exposes no verification-off hook
+(sc-tls-lean #26). `Tls.Facts.verified` is derived from mandatory-verification
+handshake completion rather than an independently observed flag (sc-tls-lean
+#27); the contracts observe the refusals and the accepted connections rather
+than proving OpenSSL verified a peer. sc-http-lean's own contracts
+(`Http/WebSocket/*`, `packages/websocket-leanin/check/*`, `tests/websocket/*`)
+own the RFC 6455 handshake, frame/message and Socket-view guarantees at the
+pinned revision.
 
 ## Limits
 
@@ -1587,7 +1715,7 @@ handshake, frame/message and Socket-view guarantees at the pinned revision.
   together with the `reconnect-controls` selector's controlled plaintext `tcp`
   peer, which covers the initial-retry controls and the exhausted replacement
   deadlines on that one carrier and claims no carrier coverage of its own: not
-  a broker, a proxy, a remote cluster, a client certificate, or a periodic
+  a broker, a proxy, a remote cluster, an mTLS handshake, or a periodic
   heartbeat, none of which this recovery adds.
 - `Client.publish client subject payload (headers : Option Nats.Headers.HeaderBlock := none)`
   applies the handle's subject prefix and default-header merge, then emits a
@@ -1655,8 +1783,11 @@ handshake, frame/message and Socket-view guarantees at the pinned revision.
   driver's `ar`, `ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd` and `ec` selectors,
   and the broker-backed JetStream driver's selectors (`c1`–`c6`, `c7a`, `c7b`,
   `c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`, `broker`); the
-  channel TLS/`wss://` selectors and `wsf` probe, the client `tls`/`wss`
-  selectors and the service `tls` selector are in the slow set
+  channel TLS/`wss://` selectors (including `tls-mtls`, `tls-server-name`,
+  `tls-insecure-refused`, `tls-facts`, `tls-reload`, `wss-server-name` and
+  `wss-mtls`) and `wsf` probe, the client `tls`/`wss` selectors (including
+  `tls-required`, `connection-tls-facts`, `client-tls-config` and
+  `client-wss-config`) and the service `tls` selector are in the slow set
   (`scripts/check-slow.sh` or `NATS_LEAN_SLOW=1`). The client's
   `reconnect-replay` and `reconnect-controls` selectors are not in that list, so
   the gate does not run the recovery or the retry-control contracts; their

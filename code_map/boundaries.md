@@ -368,8 +368,14 @@ The core library does not provide these, and no theorem is about them:
   frame/message pump and Socket-pattern view, with its RFC 6455 contracts in
   `Http/WebSocket/*`, `packages/websocket-leanin/check/*` and
   `tests/websocket/*`), LeanIn's pinned TCP carrier and the package's verified
-  TLS stream. Its thin adapter maps the endpoint/TLS configuration
-  (`clientKind := .pinned`, `caFile`, 8 MiB message bound, 65,536 fragments,
+  TLS stream. Its thin adapter validates a `.wss` `Tls.Config` before any dial and
+  maps the endpoint/TLS configuration
+  (`clientKind := .pinned`; `caFile`, `clientCertFile` and `clientKeyFile` to
+  `TransportLeanin.Config`'s `caFile`, `tlsClientCertFile` and
+  `tlsClientKeyFile`; a `serverName` override as the URL authority with a
+  resolver mapping it to the endpoint host, so the interim Upgrade `Host`
+  authority is the effective name — sc-http-lean #248 tracks a first-class
+  override and supersedes the workaround; 8 MiB message bound, 65,536 fragments,
   plus the W3 `writeQueue`, `outboundFragmentBytes`, `maxOutboundMessageBytes`,
   `socketWriteChunkBytes` defaulting to `writeFrameBytes` 1 MiB with `0` falling
   back, and `closeTimeout` defaulting to `none`), validates the target before
@@ -432,7 +438,8 @@ The core library does not provide these, and no theorem is about them:
   `Tls.Stream.transport` and is verified by the package's own `Tls.lean` over
   the directly required `sc_tls` v0.9.0 session's OpenSSL bridge, while
   `wss://` is verified inside `WebSocketLeanin`'s `TransportLeanin` over that
-  same `sc_tls` v0.9.0 session with the endpoint's `caFile` mapped into
+  same `sc_tls` v0.9.0 session with the endpoint's `caFile`, client
+  certificate/key pair and server-name resolver mapped into
   `TransportLeanin.Config`; `Tls.startOn` and `Tls.readPrefaceOn` accept any
   `LeanIn.Net.Transport` handle, while `Tls.start`, `Tls.readPreface` and
   `Tls.readPrefaceUntil` stay `PinnedClient` wrappers. The package supplies the
@@ -555,23 +562,39 @@ The core library does not provide these, and no theorem is about them:
   `Nats/Connection.lean:361`); a verified `wss://` or direct `tls://` carrier answers
   the same greeting, and `CONNECT` then declares `tls_required:true`. A plaintext
   carrier declares `tls_required:false`, and the core itself holds no certificate, key
-  or cipher. The LeanIn `tls://` route uses the package's own `Tls.lean` over
-  the directly required `sc_tls` v0.9.0 session's OpenSSL bridge, and `wss://`
-  uses `WebSocketLeanin`'s `TransportLeanin` over that same `sc_tls` v0.9.0
-  session with the endpoint's `caFile`; trust, chain and host-name decisions are
-  OpenSSL's, so no theorem here covers
-  them. The LeanIn channel contracts observed on the current pin are `tls1`–`tls8`,
-  `ws1`, `ws2`, `ws4`, `ws18`–`ws25`, `wss1`–`wss3` and `wsf`; the client `tls`
-  selector includes the ported TLS2/3/5/8/9 relations and the service driver has
-  its `tls` selector. Channel
-  WSS2 (C11) passes with the exact refusal `the server's certificate chain did
-  not verify`; the untrusted connection receives no Upgrade. The direct route's
-  startup boundary is the LeanIn endpoint: the server's first plaintext `INFO` is
-  read and bounded on the raw socket, that same socket is upgraded to TLS and
-  verified, and only then is `CONNECT` sent over the stream. Nothing here proves
-  a server sends `INFO` before its TLS handshake, or that a peer's certificate
-  was valid; the LeanIn TLS contracts observe that sequence against a loopback
-  `nats-server` 2.15.3 TLS listener and test-controlled peers.
+  or cipher. A plaintext carrier whose greeting sets `tls_required` is refused
+  as `ConnectionError.handshake .tlsRequired` with no `CONNECT` written; the
+  `tls-required` selector (C23) keeps that refusal live. The LeanIn `tls://`
+  route uses the package's own `Tls.lean` over the directly required `sc_tls`
+  v0.9.0 session's OpenSSL bridge, and `wss://` uses `WebSocketLeanin`'s
+  `TransportLeanin` over that same `sc_tls` v0.9.0 session, mapping the
+  endpoint's `caFile`, `clientCertFile`/`clientKeyFile` and server-name resolver
+  into `TransportLeanin.Config`. Both secure routes validate `Tls.Config` before
+  any connection or TLS byte (typed refusals for `insecureSkipVerify := true`, an
+  unpaired client certificate/key and an invalid `serverName`), verify the
+  effective server name (`serverName` when set, otherwise the endpoint host),
+  present a configured client certificate/key pair for mTLS, and read the
+  certificate, key and CA files per new session; verification is mandatory
+  because pinned `sc_tls` v0.9.0 exposes no verification-off hook (sc-tls-lean
+  #26), and `Tls.Facts.verified` is derived from mandatory-verification
+  handshake completion rather than an independently observed flag (sc-tls-lean
+  #27). Trust, chain and host-name decisions are OpenSSL's, so no theorem here
+  covers them. The LeanIn channel contracts observed on the current pin are
+  `tls1`–`tls8`, `tls-mtls`, `tls-server-name`, `tls-insecure-refused`,
+  `tls-facts`, `tls-reload`, `ws1`, `ws2`, `ws4`, `ws18`–`ws25`, `wss1`–`wss3`,
+  `wss-server-name`, `wss-mtls` and `wsf`; the client `tls`/`wss` selectors
+  include the ported TLS2/3/5/8/9 relations and the new `tls-required` (C23),
+  `connection-tls-facts` (C24), `client-tls-config` (C25) and
+  `client-wss-config` (C26) selectors, and the service driver has its `tls`
+  selector. Channel WSS2 (C11) passes with the exact refusal `the server's
+  certificate chain did not verify`; the untrusted connection receives no
+  Upgrade. The direct route's startup boundary is the LeanIn endpoint: the
+  server's first plaintext `INFO` is read and bounded on the raw socket, that
+  same socket is upgraded to TLS and verified, and only then is `CONNECT` sent
+  over the stream. Nothing here proves a server sends `INFO` before its TLS
+  handshake, or that a peer's certificate was valid; the LeanIn TLS contracts
+  observe that sequence against loopback `nats-server` 2.15.3 listeners and
+  test-controlled peers.
 - **Cryptography and authentication happening.** `Nats.Auth` assembles the `CONNECT`
   fields and encodes a user public NKey; it does not verify a JWT signature, derive a
   key from a seed, or sign anything. `packages/auth-nkey` supplies the OpenSSL Ed25519
@@ -694,8 +717,9 @@ H2 non-retaining client streaming (#240, `TransportLeanin` client streaming with
 server-side TLS (#238, `packages/http-server-leanin`) and `Tls.Server`;
 the LeanIn client retries an
 established loss and replays retained state through the shared
-`Nats.Client.Recovery` decisions, while client-certificate authentication is not
-in the tree)
+`Nats.Client.Recovery` decisions, while client-certificate authentication (mTLS)
+is in the tree through the package's `Tls.Config` client identity pair and its
+loopback contracts, not beyond them)
 (`docs/architecture.md`, "Phases").
 
 ## 5. What no theorem here says
@@ -728,9 +752,13 @@ transport package's broker checks are observations of one server build and
 configuration — delivery, request/reply, flush, drain and close against
 `nats-server v2.15.3` — and not guarantees, and the examples' JetStream contract
 runs are observations of that build and its temporary store. Their TLS
-contracts add chain and name refusals, a bounded handshake and a typed stream
-failure against that build, two test-controlled peers and fixture certificates;
-none of them says anything about another server version, a proxy or a trust store.
+contracts add chain and name refusals, a bounded handshake, a typed stream
+failure, mTLS acceptance/refusal, server-name overrides, the refused insecure
+switch, negotiated facts, the `tls_required` plaintext refusal and per-session
+reload against that build, test-controlled loopback peers (including an
+`sc_tls` `Tls.Server` mTLS peer and a counting listener for pre-dial refusals)
+and fixture certificates; none of them says anything about another server
+version, a proxy or a trust store.
 
 ## 6. Re-deriving this page
 

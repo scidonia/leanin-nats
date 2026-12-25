@@ -98,9 +98,17 @@ later public read that claims it resumes the same send before reading another
 frame.
 
 Trust, certificate verification and the host-name decision are the package
-TLS adapter's over `sc_tls` v0.9.0: this module passes the endpoint's host and
-the adapter's `Config` through unchanged and adds no policy of its own. There is
-no setting that skips verification.
+TLS adapter's over `sc_tls` v0.9.0: this module validates the endpoint's
+`Tls.Config` before dialing a `tls://` or `wss://` endpoint and passes the
+endpoint host and the adapter's `Config` through, whose `serverName` selects the
+effective verified identity while the endpoint host remains what TCP dials.
+For `wss://`, `WebSocket.Config` carries the effective name into the URL
+authority and maps it back to the endpoint host through a resolver wrapper, so
+the Upgrade `Host` authority becomes the effective server name; sc-http-lean
+#248 supersedes that interim workaround with an override distinct from URL
+authority. Verification is mandatory: `Tls.Config.insecureSkipVerify := true` is
+refused with `Tls.Error.insecureSkipVerify` before any connection or TLS byte,
+and no configuration path disables verification.
 
 **Failure categories stay the pinned layer's, and establishment is separate
 from operation.** A failed TCP connection reports `LeanIn.Net.Error` unchanged,
@@ -142,9 +150,10 @@ namespace Nats.Transport.LeanIn
 
 Every route carries the server's host and port and the read size one byte-stream
 read asks for. The TLS routes additionally carry the configuration the handshake
-uses, with the host also the identity the peer's certificate must carry. The
-WebSocket routes carry the origin-form `target` the upgrade requests, and both
-default it to `/`.
+uses; the endpoint host is what the TCP dial reaches, and the verified identity
+is `config.effectiveServerName host`, which is the configured `serverName` when
+one is set. The WebSocket routes carry the origin-form `target` the upgrade
+requests, and both default it to `/`.
 -/
 inductive Endpoint where
   /-- A `tcp://` server: connect one TCP client and carry bytes over it. -/
@@ -250,6 +259,9 @@ structure Channel where
   message-level receive lease; releasing the cell when the guarded read
   settles is what lets a later read proceed after any terminal result. -/
   private readAdmission : Std.Mutex Bool
+  /-- The negotiated TLS facts the successful establishment observed: `some`
+  for a verified `tls` or `wss` carrier, `none` for `tcp` and `ws`. -/
+  private facts : Option Tls.Facts
 
 /-- Re-expose a computation's failure as its `Except` value on a wider error
 channel, so `connect` can name the stage that failed instead of letting either
@@ -294,7 +306,8 @@ private def failPreface {α : Type} (pc : LeanIn.Net.Tcp.PinnedClient)
     throw (.tls (match original with
       | .connect message => .connect (message ++ detail)
       | .io message => .io (message ++ detail)
-      | .timeout => .io ("the preface read timed out" ++ detail)))
+      | .timeout => .io ("the preface read timed out" ++ detail)
+      | .insecureSkipVerify | .clientIdentityPair | .invalidServerName => original))
 
 /-- Report an expired preface deadline after closing the handle the preface read
 was admitted on. The failure stays the TLS layer's `.timeout`, as it would have
@@ -407,12 +420,13 @@ private def takePreface (preface : Std.Mutex Preface) (size : UInt64) :
 namespace Channel
 
 /-- Build a connected channel, creating the one read admission it owns. -/
-private def mkConnected (connected : Connected) (readSize : UInt64)
-    (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock) :
+private def mkConnected (connected : Connected) (facts : Option Tls.Facts)
+    (readSize : UInt64) (hooks : LeanIn.Runtime.Hooks)
+    (clock : LeanIn.Runtime.Clock) :
     LeanIn.Task.EAsync Error Channel := do
   let readAdmission ← (liftIO (Std.Mutex.new false) :
     LeanIn.Task.EAsync Error (Std.Mutex Bool))
-  return ⟨connected, readSize, hooks, clock, readAdmission⟩
+  return ⟨connected, readSize, hooks, clock, readAdmission, facts⟩
 
 /-- The transport category a resolution failure keeps. -/
 private def resolveError : LeanIn.Runtime.Io.ResolveFailure → LeanIn.Net.Error
@@ -494,29 +508,33 @@ private def connectWith (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.C
     LeanIn.Task.EAsync Error Channel := do
   match endpoint with
   | .tcp host port readSize =>
-    return ← mkConnected (.tcp (← connectPinned host port)) readSize hooks clock
+    return ← mkConnected (.tcp (← connectPinned host port)) none readSize hooks clock
   | .tls host port config readSize =>
-    let client ← connectPinned host port
-    let prefaceResult ← match prefaceDeadlineMs with
-      | none => captureAs (Tls.readPreface client)
-      | some deadline => captureAs (Tls.readPrefaceUntil client 65536 deadline)
-    match prefaceResult with
-    | .error .timeout =>
-      -- With no caller deadline the preface read's own constructors are the
-      -- only ones that can reach here, so a timeout value keeps the
-      -- pre-existing reporting rather than becoming the deadline's.
-      match prefaceDeadlineMs with
-      | some _ => failPrefaceTimeout client
-      | none => failPreface client .timeout
-    | .error error => failPreface client error
-    | .ok info =>
-      match (← captureAs (startTls tlsClock client host config) :
-          Except Tls.Error Tls.Stream) with
-      | .error error => throw (.tls error)
-      | .ok stream =>
-        let preface ← (liftIO (Std.Mutex.new { bytes := info, delivered := 0 }) :
-          LeanIn.Task.EAsync Error (Std.Mutex Preface))
-        return ← mkConnected (.tls stream preface) readSize hooks clock
+    match config.validate with
+    | .error error => throw (.tls error)
+    | .ok () =>
+      let client ← connectPinned host port
+      let prefaceResult ← match prefaceDeadlineMs with
+        | none => captureAs (Tls.readPreface client)
+        | some deadline => captureAs (Tls.readPrefaceUntil client 65536 deadline)
+      match prefaceResult with
+      | .error .timeout =>
+        -- With no caller deadline the preface read's own constructors are the
+        -- only ones that can reach here, so a timeout value keeps the
+        -- pre-existing reporting rather than becoming the deadline's.
+        match prefaceDeadlineMs with
+        | some _ => failPrefaceTimeout client
+        | none => failPreface client .timeout
+      | .error error => failPreface client error
+      | .ok info =>
+        match (← captureAs (startTls tlsClock client host config) :
+            Except Tls.Error Tls.Stream) with
+        | .error error => throw (.tls error)
+        | .ok stream =>
+          let preface ← (liftIO (Std.Mutex.new { bytes := info, delivered := 0 }) :
+            LeanIn.Task.EAsync Error (Std.Mutex Preface))
+          return ← mkConnected (.tls stream preface)
+            (some (Tls.Stream.tlsFacts stream)) readSize hooks clock
   | .ws host port target readSize =>
     let stop ← liftIO newStop
     let wsConfig : WebSocket.Config :=
@@ -524,15 +542,20 @@ private def connectWith (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.C
     match (← captureAs (WebSocket.connect wsConfig hooks clock stop) :
         Except WebSocket.ConnectError WebSocket.Client) with
     | .error error => throw (channelErrorOfConnect error)
-    | .ok ws => return ← mkConnected (.ws ws) readSize hooks clock
+    | .ok ws => return ← mkConnected (.ws ws) none readSize hooks clock
   | .wss host port config target readSize =>
-    let stop ← liftIO newStop
-    let wsConfig : WebSocket.Config :=
-      { host := host, port := port, target := target, tls := some config }
-    match (← captureAs (WebSocket.connect wsConfig hooks clock stop) :
-        Except WebSocket.ConnectError WebSocket.Client) with
-    | .error error => throw (channelErrorOfConnect error)
-    | .ok ws => return ← mkConnected (.wss ws) readSize hooks clock
+    match config.validate with
+    | .error error => throw (.tls error)
+    | .ok () =>
+      let stop ← liftIO newStop
+      let wsConfig : WebSocket.Config :=
+        { host := host, port := port, target := target, tls := some config }
+      match (← captureAs (WebSocket.connect wsConfig hooks clock stop) :
+          Except WebSocket.ConnectError WebSocket.Client) with
+      | .error error => throw (channelErrorOfConnect error)
+      | .ok ws =>
+        return ← mkConnected (.wss ws) (WebSocket.tlsFacts wsConfig)
+          readSize hooks clock
 
 /-- Connect a channel from its endpoint.
 
@@ -564,6 +587,15 @@ def connect (endpoint : Endpoint) (prefaceDeadlineMs : Option Nat := none) :
     LeanIn.Task.EAsync Error LeanIn.Runtime.Hooks)
   let clock := LeanIn.Runtime.Clock.live hooks
   connectWith hooks clock none endpoint prefaceDeadlineMs
+
+/-- The negotiated TLS facts this established channel observed, read-only:
+`some { serverName, verified := true }` after a verified `tls://` or `wss://`
+establishment — naming the effective server name — and `none` for `tcp://` and
+`ws://`. No channel exists for a failed establishment. `verified = true` is
+derived from mandatory-verification `sc_tls` handshake completion, not an
+independently observed flag: pinned `sc_tls` v0.9.0 exposes no verified query
+(sc-tls-lean #27). -/
+def tlsFacts? (channel : Channel) : Option Tls.Facts := channel.facts
 
 /-- Read the next chunk of the byte stream.
 

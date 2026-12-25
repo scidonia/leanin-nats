@@ -11000,6 +11000,891 @@ private def runClientHandle : IO UInt32 := do
   catch error =>
     setupFailure s!"client-handle: {error}"
 
+/-! ## `C25` — public client TLS configuration over direct TLS
+
+`C25` drives the public `Connection.startOn` boundary with the direct-TLS
+configuration fields: a client certificate and key for mTLS, a server-name
+override, the refused insecure-skip-verify switch, and the preserved custom-root
+and untrusted-chain controls. Every authority and leaf is generated into the
+run's temporary directory by the pinned OpenSSL; brokers listen on loopback only
+and are stopped before the scenario returns. -/
+
+/-- The exact wording the TLS layer reports for a refused insecure-skip-verify
+switch. -/
+private def c25InsecureText : String :=
+  "the insecure-skip-verify switch is not supported: the pinned TLS session always verifies the server certificate and name"
+
+/-- A `tls` configuration block carrying extra listener fields. -/
+private def c25TlsBlockFields (certFile keyFile : System.FilePath) (fields : String) :
+    String :=
+  "tls {\n  cert_file: \"" ++ certFile.toString ++ "\"\n  key_file: \"" ++
+    keyFile.toString ++ "\"\n" ++ fields ++ "}\n"
+
+/-- Run `action` against a freshly started loopback broker with the given TLS
+configuration block, stopping the server on every exit. -/
+private def withConfiguredTlsBrokerC {α : Type} (tlsConfig : String)
+    (action : Broker → IO α) : IO α :=
+  IO.FS.withTempDir fun directory => do
+    let logFile := directory / "nats.log"
+    let configPath := directory / "nats.conf"
+    IO.FS.writeFile configPath
+      ("host: \"127.0.0.1\"\nport: -1\ndebug: true\ntrace: true\n" ++
+        "log_file: \"" ++ logFile.toString ++ "\"\n" ++ tlsConfig)
+    let child ← IO.Process.spawn
+      { cmd := "nats-server"
+        args := #["-c", toString configPath, "--ports_file_dir", toString directory]
+        stdout := .null
+        stderr := .null }
+    let stopped ← IO.mkRef false
+    let stop : IO Unit := do
+      if ← stopped.get then return ()
+      stopped.set true
+      match ← child.tryWait with
+      | some _ => pure ()
+      | none => do
+        child.kill
+        IO.sleep 100
+        match ← child.tryWait with
+        | some _ => pure ()
+        | none => do
+          let _ ← IO.Process.output { cmd := "kill", args := #["-9", toString child.pid] }
+          let _ ← child.wait
+          pure ()
+    let log : IO String := do
+      try
+        IO.FS.readFile logFile
+      catch error =>
+        match error with
+        | .noFileOrDirectory .. => pure ""
+        | _ => throw <| IO.userError s!"cannot read the broker log {logFile}: {error}"
+    try
+      let port ← waitForPort directory child (schemeUrlPrefix "tls") 500
+      action { port, log, stop, abruptStop := stop }
+    finally
+      stop
+
+/-- Sign one client-authentication leaf with the given authority. -/
+private def makeClientLeaf (directory : System.FilePath) (stem : String)
+    (authority : Authority) (cn : String) :
+    IO (System.FilePath × System.FilePath) := do
+  let key := directory / s!"{stem}.key"
+  let request := directory / s!"{stem}.csr"
+  let certificate := directory / s!"{stem}.pem"
+  let extensions := directory / s!"{stem}.ext"
+  IO.FS.writeFile extensions <|
+    "basicConstraints=critical,CA:FALSE\n" ++
+    "keyUsage=critical,digitalSignature,keyEncipherment\n" ++
+    "extendedKeyUsage=clientAuth\n"
+  runTool "openssl" #["req", "-new", "-newkey", "rsa:2048", "-nodes", "-sha256",
+    "-keyout", key.toString, "-out", request.toString, "-subj", s!"/CN={cn}"]
+  runTool "openssl" #["x509", "-req", "-in", request.toString,
+    "-CA", authority.certificate.toString, "-CAkey", authority.key.toString,
+    "-CAserial", (directory / s!"{stem}.srl").toString, "-CAcreateserial",
+    "-days", "2", "-sha256", "-out", certificate.toString,
+    "-extfile", extensions.toString]
+  return (certificate, key)
+
+private partial def c25Poll {α : Type} (clock : Runtime.Clock) (fuel : Nat)
+    (probe : IO (Option α)) : Task.EAsync IO.Error (Option α) := do
+  match ← liftIOAsync probe with
+  | some value => pure (some value)
+  | none =>
+    if fuel == 0 then pure none
+    else do
+      sleepMs clock 10
+      c25Poll clock (fuel - 1) probe
+
+/-- Whether a start result is a TLS-stage connect refusal with exactly `text`. -/
+private def c25TlsConnectExact (text : String)
+    (result : Except Nats.Transport.LeanIn.ConnectionError Unit) : Bool :=
+  match result with
+  | .error (.tls (.connect message)) => message == text
+  | _ => false
+
+/-- The accepted-route relations: the start/publish/flush succeeded, the broker
+completed TLS before parsing `CONNECT` on the same connection, and the same
+connection carried the publication and the sent `PONG`. -/
+private def c25AcceptedRelations (tagPrefix : String) (attempt : ControlAttempt)
+    (rows : List TraceRow) : List Relation :=
+  let connectRow := rows.find? TraceRow.connect
+  let cid := match connectRow with | some row => row.cid | none => 0
+  let bound := rowsOf rows cid
+  let handshakeIndex := firstIndexOf bound TraceRow.tlsComplete
+  let connectIndex := firstIndexOf bound TraceRow.connect
+  let handshakeFirst := match handshakeIndex, connectIndex with
+    | some handshake, some connect => decide (handshake < connect)
+    | _, _ => false
+  let pubOk := bound.any (fun row => match row.publication with
+    | some (subject, size) =>
+        subject == "l3.control.publish" && size == "control".toUTF8.size
+    | none => false)
+  let pongOk := bound.any TraceRow.pongSent
+  [ { name := s!"{tagPrefix}-accepted", holds := attempt.succeeded,
+      detail := renderControl attempt },
+    { name := s!"{tagPrefix}-handshake-before-connect", holds := handshakeFirst,
+      detail := s!"on accepted connection {cid} the broker completed TLS at index \
+{handshakeIndex} and parsed CONNECT at index {connectIndex}" },
+    { name := s!"{tagPrefix}-publish-flush", holds := pubOk && pongOk,
+      detail := s!"on accepted connection {cid} the broker parsed the caller's PUB and \
+sent the PONG: PUB={pubOk}, PONG={pongOk}" } ]
+
+private def c25MtlsPart (broker : Broker) (ca : Authority)
+    (clientCert clientKey : System.FilePath) : IO (List Relation) := do
+  let absent ← runClient "C25 absent" fun executor => attempt executor
+    { endpoint := .tls "127.0.0.1" broker.port { caFile := some ca.certificate } 65536,
+      connectTimeoutMs := 5000 }
+  match absent with
+  | .error error => throw (IO.userError s!"C25 absent: {error}")
+  | .ok absentResult => do
+    let rowsBefore ← traceRows <$> broker.log
+    let noConnectBefore := !rowsBefore.any TraceRow.connect
+    let noPongBefore := !rowsBefore.any TraceRow.pongSent
+    let absentTyped := match absentResult with
+      | .error _ => true
+      | .ok () => false
+    let accepted ← runClient "C25 mtls" fun executor => startFlushAttempt executor
+      { endpoint := .tls "127.0.0.1" broker.port
+          { caFile := some ca.certificate, clientCertFile := some clientCert,
+            clientKeyFile := some clientKey } 65536,
+        connectTimeoutMs := 5000 }
+    match accepted with
+    | .error error => throw (IO.userError s!"C25 mtls: {error}")
+    | .ok acceptedAttempt => do
+      let rows ← pollTrace broker (fun rows => rows.any TraceRow.connect) 3000
+      let connectRows := rows.filter TraceRow.connect
+      pure ([
+        { name := "c25-mtls-absent-refused", holds := absentTyped,
+          detail := s!"the endpoint without a client certificate returned \
+{renderAttempt absentResult}; expected a typed start failure, not a live connection" },
+        { name := "c25-mtls-absent-no-exchange",
+          holds := noConnectBefore && noPongBefore,
+          detail := s!"before the accepted call the broker trace carried no CONNECT = \
+{noConnectBefore} and no sent PONG = {noPongBefore}" },
+        { name := "c25-mtls-only-accepted-connect",
+          holds := noConnectBefore && connectRows.length == 1,
+          detail := s!"before the accepted call the broker trace carried no CONNECT = \
+{noConnectBefore}; after it carried {connectRows.length} CONNECT row(s)" }]
+        ++ c25AcceptedRelations "c25-mtls" acceptedAttempt rows)
+
+private def c25NamePart (broker : Broker) (ca : Authority) : IO (List Relation) := do
+  let mismatch ← runClient "C25 name mismatch" fun executor => attempt executor
+    { endpoint := .tls "127.0.0.1" broker.port { caFile := some ca.certificate } 65536,
+      connectTimeoutMs := 5000 }
+  match mismatch with
+  | .error error => throw (IO.userError s!"C25 name mismatch: {error}")
+  | .ok mismatchResult => do
+    let rowsBefore ← traceRows <$> broker.log
+    let noConnectBefore := !rowsBefore.any TraceRow.connect
+    let accepted ← runClient "C25 name override" fun executor => startFlushAttempt executor
+      { endpoint := .tls "127.0.0.1" broker.port
+          { caFile := some ca.certificate, serverName := some "nats.test.invalid" } 65536,
+        connectTimeoutMs := 5000 }
+    match accepted with
+    | .error error => throw (IO.userError s!"C25 name override: {error}")
+    | .ok acceptedAttempt => do
+      let rows ← pollTrace broker (fun rows => rows.any TraceRow.connect) 3000
+      let connectRows := rows.filter TraceRow.connect
+      pure ([
+        { name := "c25-server-name-mismatch-refused",
+          holds := c25TlsConnectExact nameRefusalText mismatchResult,
+          detail := s!"the endpoint without an override returned \
+{renderAttempt mismatchResult}; expected Error.tls (.connect {repr nameRefusalText})" },
+        { name := "c25-server-name-only-accepted-connect",
+          holds := noConnectBefore && connectRows.length == 1,
+          detail := s!"before the accepted call the broker trace carried no CONNECT = \
+{noConnectBefore}; after it carried {connectRows.length} CONNECT row(s)" }]
+        ++ c25AcceptedRelations "c25-server-name" acceptedAttempt rows)
+
+private def c25TrustedPart (broker : Broker) (ca otherCa : Authority) :
+    IO (List Relation) := do
+  let untrusted ← runClient "C25 untrusted" fun executor => attempt executor
+    { endpoint := .tls "127.0.0.1" broker.port
+        { caFile := some otherCa.certificate, insecureSkipVerify := false } 65536,
+      connectTimeoutMs := 5000 }
+  match untrusted with
+  | .error error => throw (IO.userError s!"C25 untrusted: {error}")
+  | .ok untrustedResult => do
+    let rowsBefore ← traceRows <$> broker.log
+    let noConnectBefore := !rowsBefore.any TraceRow.connect
+    let accepted ← runClient "C25 trusted" fun executor => startFlushAttempt executor
+      { endpoint := .tls "127.0.0.1" broker.port
+          { caFile := some ca.certificate, insecureSkipVerify := false } 65536,
+        connectTimeoutMs := 5000 }
+    match accepted with
+    | .error error => throw (IO.userError s!"C25 trusted: {error}")
+    | .ok acceptedAttempt => do
+      let rows ← pollTrace broker (fun rows => rows.any TraceRow.connect) 3000
+      let connectRows := rows.filter TraceRow.connect
+      pure ([
+        { name := "c25-untrusted-chain-refused",
+          holds := c25TlsConnectExact chainRefusalText untrustedResult,
+          detail := s!"the unrelated trust anchor returned {renderAttempt untrustedResult}; \
+expected Error.tls (.connect {repr chainRefusalText})" },
+        { name := "c25-default-false-accepted", holds := acceptedAttempt.succeeded,
+          detail := s!"the trusted endpoint with insecureSkipVerify := false: \
+{renderControl acceptedAttempt}" },
+        { name := "c25-custom-root-only-accepted-connect",
+          holds := noConnectBefore && connectRows.length == 1,
+          detail := s!"before the accepted call the broker trace carried no CONNECT = \
+{noConnectBefore}; after it carried {connectRows.length} CONNECT row(s)" }]
+        ++ c25AcceptedRelations "c25-custom-root" acceptedAttempt rows)
+
+private def c25InsecureBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (peer : NatsTransportLeanInTest.ClientPeers.TlsTailPeer) :
+    Task.EAsync IO.Error (List Relation) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  let result ← captureClient (Nats.Transport.LeanIn.Connection.startOn executor
+    { endpoint := .tls "127.0.0.1" peer.port { insecureSkipVerify := true } 65536,
+      connectTimeoutMs := 5000 })
+  match result with
+  | .ok connection => do
+      let _ ← captureClient (Nats.Transport.LeanIn.Connection.close connection)
+      pure ()
+  | .error _ => pure ()
+  sleepMs clock 100
+  let accepts ← liftIOAsync peer.acceptedCount
+  let controlResult ← attempt executor
+    { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 1000 }
+  let controlAccepted ← c25Poll clock 200 (do
+    let count ← peer.acceptedCount
+    if count >= 1 then pure (some count) else pure none)
+  let typed := match result with
+    | .error (.tls .insecureSkipVerify) => true
+    | _ => false
+  let messageOk := match result with
+    | .error error => error.message == c25InsecureText
+    | .ok _ => false
+  let detail := match result with
+    | .error error =>
+        s!"the public Connection.startOn returned {renderAttempt (.error error)}"
+    | .ok _ => "the public Connection.startOn returned an established connection"
+  pure [
+    { name := "c25-insecure-refused", holds := typed, detail := detail },
+    { name := "c25-insecure-message", holds := messageOk,
+      detail := s!"the public Connection.startOn message equals \
+{repr c25InsecureText} = {messageOk}" },
+    { name := "c25-insecure-zero-accepts", holds := accepts == 0 && typed,
+      detail := s!"the counting listener recorded {accepts} accepted connection(s) after \
+the insecure call returned" },
+    { name := "c25-counting-listener-control", holds := controlAccepted.isSome,
+      detail := s!"after one public TCP connection the counting listener recorded \
+{repr controlAccepted}; control start result {renderAttempt controlResult}" } ]
+
+private def c25InsecurePart : IO (List Relation) := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  match ← runOnOwnerLoop "C25 insecure" executor
+      NatsTransportLeanInTest.ClientPeers.TlsTailPeer.start
+      (fun executor peer => c25InsecureBody executor peer) with
+  | (_, .error error) => throw (IO.userError s!"C25 insecure: {error}")
+  | (_, .ok relations) => pure relations
+
+private def scenarioC25 : IO (List Relation) := do
+  IO.FS.withTempDir fun directory => do
+    let ca ← makeAuthority directory "ca"
+    let other ← makeAuthority directory "other-ca"
+    let clientCa ← makeAuthority directory "client-ca"
+    let (serverCert, serverKey) ← makeLeaf directory "server" ca "IP:127.0.0.1"
+    let (nameCert, nameKey) ← makeLeaf directory "name-server" ca "DNS:nats.test.invalid"
+    let (clientCert, clientKey) ← makeClientLeaf directory "client" clientCa "c25-client"
+    let mtlsTls := c25TlsBlockFields serverCert serverKey
+      ("  ca_file: \"" ++ clientCa.certificate.toString ++ "\"\n  verify: true\n")
+    let nameTls := c25TlsBlockFields nameCert nameKey ""
+    let trustedTls := c25TlsBlockFields serverCert serverKey ""
+    withConfiguredTlsBrokerC mtlsTls fun mtlsBroker =>
+      withConfiguredTlsBrokerC nameTls fun nameBroker =>
+        withConfiguredTlsBrokerC trustedTls fun trustedBroker => do
+          let mtls ← c25MtlsPart mtlsBroker ca clientCert clientKey
+          let name ← c25NamePart nameBroker ca
+          let trusted ← c25TrustedPart trustedBroker ca other
+          let insecure ← c25InsecurePart
+          pure (mtls ++ name ++ trusted ++ insecure)
+
+/-- The `client-tls-config` selector: C25 public client TLS configuration over
+direct TLS. -/
+private def runClientTlsConfig : IO UInt32 := do
+  unless ← checkBrokerVersion do return 2
+  let failedRef ← IO.mkRef false
+  try
+    step failedRef scenarioC25
+    finishAccumulated "client-tls-config" failedRef
+  catch error =>
+    setupFailure s!"client-tls-config: {error}"
+
+/-! ## `C26` — public client TLS configuration over secure WebSocket
+
+`C26` drives the public `Connection.startOn` boundary over `wss://` with the
+client TLS configuration fields: a client certificate and key for mTLS, a
+server-name override, the refused insecure-skip-verify and pair-only
+configurations before any dial, and the preserved custom-root control. Every
+authority and leaf is generated into the run's temporary directory by the
+pinned OpenSSL; brokers listen on loopback only and are stopped before the
+scenario returns. -/
+
+/-- A loopback WebSocket TLS listener block carrying extra listener fields. -/
+private def c26WssTlsBlockFields (certFile keyFile : System.FilePath)
+    (fields : String) : String :=
+  "websocket {\n  host: \"127.0.0.1\"\n  port: -1\n  tls {\n    cert_file: \"" ++
+    certFile.toString ++ "\"\n    key_file: \"" ++ keyFile.toString ++ "\"\n" ++
+    fields ++ "  }\n}\n"
+
+/-- Run `action` against a freshly started loopback WSS broker with the given
+TLS listener block, stopping the server on every exit. -/
+private def withConfiguredWssBrokerC {α : Type} (wssConfig : String)
+    (action : Broker → IO α) : IO α :=
+  IO.FS.withTempDir fun directory => do
+    let logFile := directory / "nats.log"
+    let configPath := directory / "nats.conf"
+    IO.FS.writeFile configPath
+      ("host: \"127.0.0.1\"\nport: -1\ndebug: true\ntrace: true\n" ++
+        "log_file: \"" ++ logFile.toString ++ "\"\n" ++ wssConfig)
+    let child ← IO.Process.spawn
+      { cmd := "nats-server"
+        args := #["-c", toString configPath, "--ports_file_dir", toString directory]
+        stdout := .null
+        stderr := .null }
+    let stopped ← IO.mkRef false
+    let stop : IO Unit := do
+      if ← stopped.get then return ()
+      stopped.set true
+      match ← child.tryWait with
+      | some _ => pure ()
+      | none => do
+        child.kill
+        IO.sleep 100
+        match ← child.tryWait with
+        | some _ => pure ()
+        | none => do
+          let _ ← IO.Process.output { cmd := "kill", args := #["-9", toString child.pid] }
+          let _ ← child.wait
+          pure ()
+    let log : IO String := do
+      try
+        IO.FS.readFile logFile
+      catch error =>
+        match error with
+        | .noFileOrDirectory .. => pure ""
+        | _ => throw <| IO.userError s!"cannot read the broker log {logFile}: {error}"
+    try
+      let port ← waitForPort directory child (schemeUrlPrefix "wss") 500
+      action { port, log, stop, abruptStop := stop }
+    finally
+      stop
+
+/-- Whether a broker trace row records the accepted WebSocket connection. -/
+private def TraceRow.c26ConnectionCreated (row : TraceRow) : Bool :=
+  row.text.startsWith "Client connection created"
+
+/-- Whether the broker log records its secure WebSocket listener line for the
+endpoint port the caller used. -/
+private def c26WssListenerLogged (broker : Broker) : IO Bool := do
+  let raw ← broker.log
+  let line := s!"Listening for websocket clients on wss://127.0.0.1:{broker.port}"
+  pure ((raw.splitOn "\n").any (fun entry => (entry.splitOn line).length > 1))
+
+/-- The exact wording for a client certificate/key pair with only one side. -/
+private def c26PairText : String :=
+  "the TLS client certificate and private key must be supplied together"
+
+/-- The accepted WSS control's relations: the start/publish/flush succeeded,
+the broker logged its wss listener and created the WebSocket connection before
+the parsed `CONNECT` on the same accepted connection, and the same connection
+carried the publication and the sent `PONG`. -/
+private def c26AcceptedRelations (tagPrefix : String) (attempt : ControlAttempt)
+    (rows : List TraceRow) (listenerOk : Bool) : List Relation :=
+  let connectRow := rows.find? TraceRow.connect
+  let cid := match connectRow with | some row => row.cid | none => 0
+  let bound := rowsOf rows cid
+  let createdIndex := firstIndexOf bound TraceRow.c26ConnectionCreated
+  let connectIndex := firstIndexOf bound TraceRow.connect
+  let createdFirst := match createdIndex, connectIndex with
+    | some created, some connect => decide (created < connect)
+    | _, _ => false
+  let pubOk := bound.any (fun row => match row.publication with
+    | some (subject, size) =>
+        subject == "l3.control.publish" && size == "control".toUTF8.size
+    | none => false)
+  let pongOk := bound.any TraceRow.pongSent
+  [ { name := s!"{tagPrefix}-accepted", holds := attempt.succeeded,
+      detail := renderControl attempt },
+    { name := s!"{tagPrefix}-wss-trace",
+      holds := listenerOk && createdFirst,
+      detail := s!"the broker logged its wss listener = {listenerOk}; on accepted \
+connection {cid} it created the WebSocket connection at index {createdIndex} and parsed CONNECT \
+at index {connectIndex}" },
+    { name := s!"{tagPrefix}-publish-flush", holds := pubOk && pongOk,
+      detail := s!"on accepted connection {cid} the broker parsed the caller's PUB and \
+sent the PONG: PUB={pubOk}, PONG={pongOk}" } ]
+
+private def c26MtlsPart (broker : Broker) (ca : Authority)
+    (clientCert clientKey : System.FilePath) : IO (List Relation) := do
+  let absent ← runClient "C26 absent" fun executor => attempt executor
+    { endpoint := .wss "127.0.0.1" broker.port { caFile := some ca.certificate },
+      connectTimeoutMs := 5000 }
+  match absent with
+  | .error error => throw (IO.userError s!"C26 absent: {error}")
+  | .ok absentResult => do
+    IO.sleep 150
+    let rowsBefore ← traceRows <$> broker.log
+    let noConnectBefore := !rowsBefore.any TraceRow.connect
+    let noPongBefore := !rowsBefore.any TraceRow.pongSent
+    let absentTyped := match absentResult with
+      | .error _ => true
+      | .ok () => false
+    let accepted ← runClient "C26 mtls" fun executor => startFlushAttempt executor
+      { endpoint := .wss "127.0.0.1" broker.port
+          { caFile := some ca.certificate, clientCertFile := some clientCert,
+            clientKeyFile := some clientKey },
+        connectTimeoutMs := 5000 }
+    match accepted with
+    | .error error => throw (IO.userError s!"C26 mtls: {error}")
+    | .ok acceptedAttempt => do
+      let rows ← pollTrace broker (fun rows => rows.any TraceRow.connect) 3000
+      let connectRows := rows.filter TraceRow.connect
+      let listenerOk ← c26WssListenerLogged broker
+      pure ([
+        { name := "c26-mtls-absent-refused", holds := absentTyped,
+          detail := s!"the endpoint without a client certificate returned \
+{renderAttempt absentResult}; expected a typed start failure, not a live connection" },
+        { name := "c26-mtls-absent-no-exchange",
+          holds := noConnectBefore && noPongBefore,
+          detail := s!"before the accepted call the broker trace carried no CONNECT = \
+{noConnectBefore} and no sent PONG = {noPongBefore}" },
+        { name := "c26-mtls-only-accepted-connect",
+          holds := noConnectBefore && connectRows.length == 1,
+          detail := s!"before the accepted call the broker trace carried no CONNECT = \
+{noConnectBefore}; after it carried {connectRows.length} CONNECT row(s)" }]
+        ++ c26AcceptedRelations "c26-mtls" acceptedAttempt rows listenerOk)
+
+private def c26NamePart (broker : Broker) (ca : Authority) : IO (List Relation) := do
+  let mismatch ← runClient "C26 name mismatch" fun executor => attempt executor
+    { endpoint := .wss "127.0.0.1" broker.port { caFile := some ca.certificate },
+      connectTimeoutMs := 5000 }
+  match mismatch with
+  | .error error => throw (IO.userError s!"C26 name mismatch: {error}")
+  | .ok mismatchResult => do
+    IO.sleep 150
+    let rowsBefore ← traceRows <$> broker.log
+    let noConnectBefore := !rowsBefore.any TraceRow.connect
+    let accepted ← runClient "C26 name override" fun executor => startFlushAttempt executor
+      { endpoint := .wss "127.0.0.1" broker.port
+          { caFile := some ca.certificate, serverName := some "nats.test.invalid" },
+        connectTimeoutMs := 5000 }
+    match accepted with
+    | .error error => throw (IO.userError s!"C26 name override: {error}")
+    | .ok acceptedAttempt => do
+      let rows ← pollTrace broker (fun rows => rows.any TraceRow.connect) 3000
+      let connectRows := rows.filter TraceRow.connect
+      let listenerOk ← c26WssListenerLogged broker
+      pure ([
+        { name := "c26-server-name-mismatch-refused",
+          holds := c25TlsConnectExact nameRefusalText mismatchResult,
+          detail := s!"the endpoint without an override returned \
+{renderAttempt mismatchResult}; expected Error.tls (.connect {repr nameRefusalText})" },
+        { name := "c26-server-name-only-accepted-connect",
+          holds := noConnectBefore && connectRows.length == 1,
+          detail := s!"before the accepted call the broker trace carried no CONNECT = \
+{noConnectBefore}; after it carried {connectRows.length} CONNECT row(s)" }]
+        ++ c26AcceptedRelations "c26-server-name" acceptedAttempt rows listenerOk)
+
+private def c26TrustedPart (broker : Broker) (ca : Authority) :
+    IO (List Relation) := do
+  let accepted ← runClient "C26 custom root" fun executor => startFlushAttempt executor
+    { endpoint := .wss "127.0.0.1" broker.port
+        { caFile := some ca.certificate, insecureSkipVerify := false },
+      connectTimeoutMs := 5000 }
+  match accepted with
+  | .error error => throw (IO.userError s!"C26 custom root: {error}")
+  | .ok acceptedAttempt => do
+    let rows ← pollTrace broker (fun rows => rows.any TraceRow.connect) 3000
+    let listenerOk ← c26WssListenerLogged broker
+    pure (c26AcceptedRelations "c26-custom-root" acceptedAttempt rows listenerOk)
+
+private def c26PreflightBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (peer : NatsTransportLeanInTest.ClientPeers.TlsTailPeer)
+    (someCert someKey : System.FilePath) :
+    Task.EAsync IO.Error (List Relation) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  let insecureResult ← captureClient (Nats.Transport.LeanIn.Connection.startOn executor
+    { endpoint := .wss "127.0.0.1" peer.port { insecureSkipVerify := true },
+      connectTimeoutMs := 5000 })
+  match insecureResult with
+  | .ok connection => do
+      let _ ← captureClient (Nats.Transport.LeanIn.Connection.close connection)
+      pure ()
+  | .error _ => pure ()
+  let pairCertResult ← captureClient (Nats.Transport.LeanIn.Connection.startOn executor
+    { endpoint := .wss "127.0.0.1" peer.port { clientCertFile := some someCert },
+      connectTimeoutMs := 5000 })
+  match pairCertResult with
+  | .ok connection => do
+      let _ ← captureClient (Nats.Transport.LeanIn.Connection.close connection)
+      pure ()
+  | .error _ => pure ()
+  let pairKeyResult ← captureClient (Nats.Transport.LeanIn.Connection.startOn executor
+    { endpoint := .wss "127.0.0.1" peer.port { clientKeyFile := some someKey },
+      connectTimeoutMs := 5000 })
+  match pairKeyResult with
+  | .ok connection => do
+      let _ ← captureClient (Nats.Transport.LeanIn.Connection.close connection)
+      pure ()
+  | .error _ => pure ()
+  sleepMs clock 100
+  let accepts ← liftIOAsync peer.acceptedCount
+  let controlResult ← attempt executor
+    { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 1000 }
+  let controlAccepted ← c25Poll clock 200 (do
+    let count ← peer.acceptedCount
+    if count >= 1 then pure (some count) else pure none)
+  let insecureTyped := match insecureResult with
+    | .error (.tls .insecureSkipVerify) => true
+    | _ => false
+  let insecureMessageOk := match insecureResult with
+    | .error error => error.message == c25InsecureText
+    | .ok _ => false
+  let pairCertTyped := match pairCertResult with
+    | .error (.tls .clientIdentityPair) => true
+    | _ => false
+  let pairKeyTyped := match pairKeyResult with
+    | .error (.tls .clientIdentityPair) => true
+    | _ => false
+  let pairMessageOk :=
+    (match pairCertResult with
+      | .error error => error.message == c26PairText
+      | .ok _ => false) &&
+    (match pairKeyResult with
+      | .error error => error.message == c26PairText
+      | .ok _ => false)
+  let detailOf : Except Nats.Transport.LeanIn.ConnectionError
+      Nats.Transport.LeanIn.Connection → String :=
+    fun result => match result with
+      | .error error => renderAttempt (.error error)
+      | .ok _ => "the public Connection.startOn returned an established connection"
+  pure [
+    { name := "c26-insecure-refused", holds := insecureTyped,
+      detail := detailOf insecureResult },
+    { name := "c26-insecure-message", holds := insecureMessageOk,
+      detail := s!"the public Connection.startOn message equals \
+{repr c25InsecureText} = {insecureMessageOk}" },
+    { name := "c26-pair-cert-refused", holds := pairCertTyped,
+      detail := detailOf pairCertResult },
+    { name := "c26-pair-key-refused", holds := pairKeyTyped,
+      detail := detailOf pairKeyResult },
+    { name := "c26-pair-message", holds := pairMessageOk,
+      detail := s!"the pair-only starts carry the exact pair wording {repr c26PairText} = \
+{pairMessageOk}" },
+    { name := "c26-preflight-zero-accepts",
+      holds := accepts == 0 && insecureTyped && pairCertTyped && pairKeyTyped,
+      detail := s!"the counting listener recorded {accepts} accepted connection(s) after \
+the insecure and pair-only calls returned; typed results = \
+{insecureTyped && pairCertTyped && pairKeyTyped}" },
+    { name := "c26-counting-listener-control", holds := controlAccepted.isSome,
+      detail := s!"after one public TCP connection the counting listener recorded \
+{repr controlAccepted}; control start result {renderAttempt controlResult}" } ]
+
+private def c26PreflightPart (someCert someKey : System.FilePath) :
+    IO (List Relation) := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  match ← runOnOwnerLoop "C26 preflight" executor
+      NatsTransportLeanInTest.ClientPeers.TlsTailPeer.start
+      (fun executor peer => c26PreflightBody executor peer someCert someKey) with
+  | (_, .error error) => throw (IO.userError s!"C26 preflight: {error}")
+  | (_, .ok relations) => pure relations
+
+private def scenarioC26 : IO (List Relation) := do
+  IO.FS.withTempDir fun directory => do
+    let ca ← makeAuthority directory "ca"
+    let clientCa ← makeAuthority directory "client-ca"
+    let (serverCert, serverKey) ← makeLeaf directory "server" ca "IP:127.0.0.1"
+    let (nameCert, nameKey) ← makeLeaf directory "name-server" ca "DNS:nats.test.invalid"
+    let (clientCert, clientKey) ← makeClientLeaf directory "client" clientCa "c26-client"
+    let mtlsTls := c26WssTlsBlockFields serverCert serverKey
+      ("    ca_file: \"" ++ clientCa.certificate.toString ++ "\"\n    verify: true\n")
+    withConfiguredWssBrokerC mtlsTls fun mtlsBroker =>
+      withBroker "wss" nameCert nameKey fun nameBroker =>
+        withBroker "wss" serverCert serverKey fun trustedBroker => do
+          let mtls ← c26MtlsPart mtlsBroker ca clientCert clientKey
+          let name ← c26NamePart nameBroker ca
+          let trusted ← c26TrustedPart trustedBroker ca
+          let preflight ← c26PreflightPart clientCert clientKey
+          pure (mtls ++ name ++ trusted ++ preflight)
+
+/-- The `client-wss-config` selector: C26 public client TLS configuration over
+secure WebSocket. -/
+private def runClientWssConfig : IO UInt32 := do
+  unless ← checkBrokerVersion do return 2
+  let failedRef ← IO.mkRef false
+  try
+    step failedRef scenarioC26
+    finishAccumulated "client-wss-config" failedRef
+  catch error =>
+    setupFailure s!"client-wss-config: {error}"
+
+/-! ## `C24` — the public client states its attached carrier's TLS facts
+
+`C24` starts one public `Connection.startOn` per route — direct TLS, secure
+WebSocket, both with and without a server-name override, plaintext TCP and
+plaintext WebSocket — reads the public lane-free `Connection.tlsFacts?` while
+the carrier is attached, closes the connection, and reads the accessor again
+after the terminal end. Every authority and leaf is generated into the run's
+temporary directory by the pinned OpenSSL; brokers listen on loopback only and
+are stopped before the scenario returns. -/
+
+/-- One route's facts observation: after `Connection.startOn` returns, read
+`Connection.tlsFacts?`, close, and read it again; bind the secure routes' broker
+trace to an accepted connection. -/
+private def c24RouteBody {cap : Nat} (tag : String)
+    (executor : Sched.Executor LeanIn.Task.Item cap)
+    (config : Nats.Transport.LeanIn.Connection.Config)
+    (expected : Option Nats.Transport.LeanIn.Tls.Facts)
+    (broker? : Option Broker) (requireTls : Bool) :
+    Task.EAsync IO.Error (List Relation) := do
+  match ← captureClient (startSession executor config) with
+  | .error error =>
+      pure [
+        { name := s!"{tag}-facts", holds := false,
+          detail := s!"the public Connection.startOn returned {renderAttempt (.error error)}; \
+no connection value existed to read Connection.tlsFacts?" },
+        { name := s!"{tag}-after-close-none", holds := false,
+          detail := "no connection value existed to close or read facts after close" } ]
+  | .ok session => do
+      let attached ← liftIOAsync
+        (Nats.Transport.LeanIn.Connection.tlsFacts? session.connection)
+      let closeResult ← captureClient
+        (Nats.Transport.LeanIn.Connection.close session.connection)
+      let afterClose ← liftIOAsync
+        (Nats.Transport.LeanIn.Connection.tlsFacts? session.connection)
+      let closeText := match closeResult with
+        | .ok () => "the close succeeded"
+        | .error error => s!"the close failed: {error.message}"
+      let traceRelations ← match broker? with
+        | none => pure []
+        | some broker => do
+          let rows ← liftIOAsync (pollTrace broker
+            (fun rows => rows.any TraceRow.connect &&
+              (!requireTls || rows.any TraceRow.tlsComplete)) 3000)
+          let connectOk := rows.any TraceRow.connect
+          let handshakeOk := rows.any TraceRow.tlsComplete
+          pure [ { name := s!"{tag}-broker-accepted",
+                   holds := connectOk && (!requireTls || handshakeOk),
+                   detail := s!"the broker trace carried parsed CONNECT = {connectOk} and \
+completed TLS handshake = {handshakeOk} for the route (TLS handshake required = \
+{requireTls})" } ]
+      pure ([
+        { name := s!"{tag}-facts", holds := attached == expected,
+          detail := s!"the public Connection.tlsFacts? after start returned {repr attached}; \
+expected {repr expected}" },
+        { name := s!"{tag}-after-close-none", holds := closeResult.isOk && afterClose == none,
+          detail := s!"after Connection.close ({closeText}) the public \
+Connection.tlsFacts? returned {repr afterClose}; expected none" } ] ++ traceRelations)
+
+private def c24SecureRoute (tag scheme : String) (certFile keyFile : System.FilePath)
+    (configOf : UInt16 → Nats.Transport.LeanIn.Connection.Config)
+    (expected : Option Nats.Transport.LeanIn.Tls.Facts) (requireTls : Bool) :
+    IO (List Relation) := do
+  withBroker scheme certFile keyFile fun broker => do
+    match ← runClient tag fun executor =>
+        c24RouteBody tag executor (configOf broker.port) expected (some broker) requireTls with
+    | .error error => throw (IO.userError s!"{tag}: {error}")
+    | .ok relations => pure relations
+
+private def c24PlainRoute (tag scheme : String)
+    (configOf : UInt16 → Nats.Transport.LeanIn.Connection.Config) :
+    IO (List Relation) := do
+  withBroker scheme "" "" fun broker => do
+    match ← runClient tag fun executor =>
+        c24RouteBody tag executor (configOf broker.port) none none false with
+    | .error error => throw (IO.userError s!"{tag}: {error}")
+    | .ok relations => pure relations
+
+private def c24Config (endpoint : Nats.Transport.LeanIn.Endpoint) :
+    Nats.Transport.LeanIn.Connection.Config :=
+  { endpoint := endpoint, connectTimeoutMs := 5000 }
+
+private def scenarioConnectionTlsFacts : IO (List Relation) := do
+  IO.FS.withTempDir fun directory => do
+    let ca ← makeAuthority directory "ca"
+    let other ← makeAuthority directory "other-ca"
+    let (serverCert, serverKey) ← makeLeaf directory "server" ca "IP:127.0.0.1"
+    let (nameCert, nameKey) ← makeLeaf directory "name-server" ca "DNS:nats.test.invalid"
+    let defaultFacts : Option Nats.Transport.LeanIn.Tls.Facts :=
+      some { serverName := "127.0.0.1", verified := true }
+    let overrideFacts : Option Nats.Transport.LeanIn.Tls.Facts :=
+      some { serverName := "nats.test.invalid", verified := true }
+    let tlsRels ← c24SecureRoute "c24-tls" "tls" serverCert serverKey
+      (fun port => c24Config (.tls "127.0.0.1" port
+        { caFile := some ca.certificate } 65536)) defaultFacts true
+    let wssRels ← c24SecureRoute "c24-wss" "wss" serverCert serverKey
+      (fun port => c24Config (.wss "127.0.0.1" port
+        { caFile := some ca.certificate })) defaultFacts false
+    let tlsNameRels ← c24SecureRoute "c24-tls-override" "tls" nameCert nameKey
+      (fun port => c24Config (.tls "127.0.0.1" port
+        { caFile := some ca.certificate, serverName := some "nats.test.invalid" } 65536))
+      overrideFacts true
+    let wssNameRels ← c24SecureRoute "c24-wss-override" "wss" nameCert nameKey
+      (fun port => c24Config (.wss "127.0.0.1" port
+        { caFile := some ca.certificate, serverName := some "nats.test.invalid" }))
+      overrideFacts false
+    let tcpRels ← c24PlainRoute "c24-tcp" "tcp"
+      (fun port => c24Config (.tcp "127.0.0.1" port 65536))
+    let wsRels ← c24PlainRoute "c24-ws" "ws"
+      (fun port => c24Config (.ws "127.0.0.1" port))
+    withBroker "tls" serverCert serverKey fun broker => do
+      let failed? ← runClient "c24-failed-start" fun executor => do
+        match ← captureClient (Nats.Transport.LeanIn.Connection.startOn executor
+            { endpoint := .tls "127.0.0.1" broker.port
+                { caFile := some other.certificate } 65536,
+              connectTimeoutMs := 5000 }) with
+        | .ok connection => do
+            let _ ← captureClient (Nats.Transport.LeanIn.Connection.close connection)
+            pure [ { name := "c24-failed-start-no-connection", holds := false,
+                     detail := "the public Connection.startOn returned a connection for an \
+unrelated trust anchor" } ]
+        | .error error =>
+            let holds := match error with
+              | .tls (.connect message) => message == chainRefusalText
+              | _ => false
+            pure [ { name := "c24-failed-start-no-connection", holds := holds,
+                     detail := s!"the public Connection.startOn returned \
+{renderAttempt (.error error)}; expected Error.tls (.connect {repr chainRefusalText}) with no \
+connection value" } ]
+      let failedRels ← match failed? with
+        | .error error => throw (IO.userError s!"c24-failed-start: {error}")
+        | .ok relations => pure relations
+      pure (tlsRels ++ wssRels ++ tlsNameRels ++ wssNameRels ++ tcpRels ++ wsRels ++
+        failedRels)
+
+/-- The `connection-tls-facts` selector: C24 public client TLS facts. -/
+private def runConnectionTlsFacts : IO UInt32 := do
+  unless ← checkBrokerVersion do return 2
+  let failedRef ← IO.mkRef false
+  try
+    step failedRef scenarioConnectionTlsFacts
+    finishAccumulated "connection-tls-facts" failedRef
+  catch error =>
+    setupFailure s!"connection-tls-facts: {error}"
+
+/-! ## `C23` — a plain `tcp://` connection to a `tls_required` broker is refused
+
+`C23` drives public `Connection.startOn` with a plain `Endpoint.tcp` against a
+real loopback `nats-server` 2.15.3 direct-TLS listener and audits the broker's
+debug/trace log: the start returns `ConnectionError.handshake .tlsRequired` with
+its exact message while the accepted plaintext connection carries no parsed
+`CONNECT` or `PONG` and no completed TLS handshake; a direct-TLS control `start`
+on the same broker and listener succeeds with the handshake before `CONNECT`.
+The refusal path is preserved from the core, not changed by this package. -/
+
+/-- The exact wording a `tls_required` greeting produces on a plaintext carrier. -/
+private def c23MessageText : String :=
+  "the server requires TLS, but the endpoint did not establish it"
+
+private def scenarioTlsRequired : IO (List Relation) := do
+  IO.FS.withTempDir fun directory => do
+    let ca ← makeAuthority directory "ca"
+    let (serverCert, serverKey) ← makeLeaf directory "server" ca "IP:127.0.0.1"
+    withBroker "tls" serverCert serverKey fun broker => do
+      let plain? ← runClient "tls-required plain" fun executor => do
+        match ← captureClient (Nats.Transport.LeanIn.Connection.startOn executor
+            { endpoint := .tcp "127.0.0.1" broker.port 65536,
+              connectTimeoutMs := 5000, allowReconnect := false }) with
+        | .ok connection => do
+            let _ ← captureClient (Nats.Transport.LeanIn.Connection.close connection)
+            pure (.ok () : Except Nats.Transport.LeanIn.ConnectionError Unit)
+        | .error error =>
+            pure (.error error : Except Nats.Transport.LeanIn.ConnectionError Unit)
+      let plainResult ← match plain? with
+        | .error error => throw (IO.userError s!"tls-required plain: {error}")
+        | .ok result => pure result
+      let rowsBefore ← pollTrace broker
+        (fun rows => rows.any TraceRow.c26ConnectionCreated) 3000
+      let createdRows := rowsBefore.filter TraceRow.c26ConnectionCreated
+      let plainCid := match createdRows with
+        | row :: _ => some row.cid
+        | [] => none
+      let plainBound := match plainCid with
+        | some cid => rowsOf rowsBefore cid
+        | none => []
+      let plainCreated := plainCid.isSome && !plainBound.isEmpty
+      let plainHasConnect := plainBound.any TraceRow.connect
+      let plainHasPong := plainBound.any TraceRow.pongSent
+      let plainHasTls := plainBound.any TraceRow.tlsComplete
+      let typed := match plainResult with
+        | .error (.handshake .tlsRequired) => true
+        | _ => false
+      let messageOk := match plainResult with
+        | .error error => error.message == c23MessageText
+        | .ok () => false
+      let refusalDetail := match plainResult with
+        | .error error =>
+            s!"the public Connection.startOn returned {renderAttempt (.error error)}"
+        | .ok () =>
+            "the public Connection.startOn returned a live connection for a tls_required broker"
+      let control? ← runClient "tls-required control" fun executor =>
+        startFlushAttempt executor
+          { endpoint := .tls "127.0.0.1" broker.port
+              { caFile := some ca.certificate } 65536,
+            connectTimeoutMs := 5000 }
+      let control ← match control? with
+        | .error error => throw (IO.userError s!"tls-required control: {error}")
+        | .ok attempt => pure attempt
+      let rowsAfter ← pollTrace broker (fun rows =>
+        (rows.filter TraceRow.connect).any (fun row =>
+          match plainCid with
+          | some plain => row.cid != plain
+          | none => true)) 3000
+      let controlConnect := rowsAfter.find? (fun row => row.connect &&
+        match plainCid with
+        | some plain => row.cid != plain
+        | none => true)
+      let controlCid := match controlConnect with
+        | some row => some row.cid
+        | none => none
+      let controlBound := match controlCid with
+        | some cid => rowsOf rowsAfter cid
+        | none => []
+      let handshakeIdx := firstIndexOf controlBound TraceRow.tlsComplete
+      let connectIdx := firstIndexOf controlBound TraceRow.connect
+      let handshakeFirst := match handshakeIdx, connectIdx with
+        | some handshake, some connect => decide (handshake < connect)
+        | _, _ => false
+      let controlDifferent := match plainCid, controlCid with
+        | some plain, some control => plain != control
+        | _, _ => false
+      pure [
+        { name := "tls-required-refusal", holds := typed, detail := refusalDetail },
+        { name := "tls-required-exact-message", holds := messageOk,
+          detail := s!"the public Connection.startOn message equals \
+{repr c23MessageText} = {messageOk}" },
+        { name := "tls-required-plaintext-accepted",
+          holds := plainCreated,
+          detail := s!"the broker trace recorded {createdRows.length} accepted connection \
+row(s) before the control; plaintext connection id = {repr plainCid}" },
+        { name := "tls-required-no-connect",
+          holds := plainCreated && !plainHasConnect && !plainHasPong && !plainHasTls,
+          detail := s!"on plaintext connection {repr plainCid} the broker trace carried parsed \
+CONNECT = {plainHasConnect}, sent PONG = {plainHasPong}, completed TLS handshake = {plainHasTls}" },
+        { name := "tls-required-control-succeeds",
+          holds := control.succeeded, detail := renderControl control },
+        { name := "tls-required-control-handshake-before-connect",
+          holds := controlDifferent && handshakeFirst,
+          detail := s!"the direct-TLS control ran on connection {repr controlCid} distinct from \
+plaintext {repr plainCid}; TLS handshake complete at index {handshakeIdx} and parsed CONNECT \
+at index {connectIdx}" } ]
+
+/-- The `tls-required` selector: C23 plain `tcp://` refusal against a
+`tls_required` broker. -/
+private def runTlsRequired : IO UInt32 := do
+  unless ← checkBrokerVersion do return 2
+  let failedRef ← IO.mkRef false
+  try
+    step failedRef scenarioTlsRequired
+    finishAccumulated "tls-required" failedRef
+  catch error =>
+    setupFailure s!"tls-required: {error}"
+
 end NatsTransportLeanInTest.ContractClient
 
 open NatsTransportLeanInTest.ContractClient
@@ -11026,6 +11911,10 @@ def main (args : List String) : IO UInt32 :=
   | ["ws"] => runWs
   | ["wss"] => runWss
   | ["tls"] => runTls
+  | ["client-tls-config"] => runClientTlsConfig
+  | ["client-wss-config"] => runClientWssConfig
+  | ["connection-tls-facts"] => runConnectionTlsFacts
+  | ["tls-required"] => runTlsRequired
   | ["lifecycle"] => runLifecycle
   | ["cross-call"] => runCrossCall
   | ["released-loop"] => runReleasedLoop

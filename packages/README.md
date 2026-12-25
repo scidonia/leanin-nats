@@ -76,7 +76,10 @@ contracts from its directory
 (`nix develop -c bash -c 'cd packages/transport-leanin && lake build'`);
 `scripts/check.sh` builds its five contract drivers and runs a partial selector
 list (full list: `scripts/check.sh:74-124,269-289`), leaving its TLS and
-`wss://` selectors, service `tls` and channel `wsf` in the slow set. Each
+`wss://` selectors (including `tls-mtls`, `tls-server-name`,
+`tls-insecure-refused`, `tls-facts`, `tls-reload`, `wss-server-name`,
+`wss-mtls`, `tls-required`, `connection-tls-facts`, `client-tls-config` and
+`client-wss-config`), service `tls` and channel `wsf` in the slow set. Each
 NATS-using worker owns one connection started by `Connection.startOn` on that
 worker's executor; worker selection uses the public machine-awaitable
 `Task.Async.currentOwnerLane?` accessor directly.
@@ -99,8 +102,13 @@ consumes the typed `PinnedBodyExit` `.done`/`.lost` outcomes and re-dials per
 episode. There is no hand-built writer child or custom owner-route awaitable,
 and no `Channel.connect` or `PinnedClient.transport` fallback. The WebSocket
 connection layer is sc-http-lean's `WebSocketLeanin` (`packages/websocket-leanin`
-over `packages/transport-leanin`, pinned at `b3e08795…`); the adapter maps the
-endpoint/TLS configuration (`clientKind := .pinned`, `caFile`, 8 MiB message
+over `packages/transport-leanin`, pinned at `b3e08795…`); the adapter validates
+a `.wss` `Tls.Config` before any dial and maps the endpoint/TLS configuration
+(`clientKind := .pinned`; `caFile`, `clientCertFile` and `clientKeyFile` mapped
+to `TransportLeanin.Config`'s `caFile`, `tlsClientCertFile` and
+`tlsClientKeyFile`; a `serverName` override as the URL authority with a resolver
+mapping it to the endpoint host, making the Upgrade `Host` authority the
+effective name — sc-http-lean #248 supersedes the workaround; 8 MiB message
 bound, 65,536 fragments, and the W3 knobs `writeQueue`, `outboundFragmentBytes`,
 `maxOutboundMessageBytes`, `socketWriteChunkBytes` defaulting to
 `writeFrameBytes` 1 MiB with `0` falling back, and `closeTimeout` defaulting to
@@ -332,10 +340,19 @@ so its plain TCP and WebSocket channel selectors, the client `tcp`, `ws`,
 broker-backed JetStream driver's selectors (`c1`–`c6`, `c7a`, `c7b`, `c8`,
 `c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`, `broker`) run by
 default. The slow set — `scripts/check-slow.sh` or `NATS_LEAN_SLOW=1` — holds
-LeanIn's channel and client TLS and `wss://` selectors, the service `tls`
-selector and the channel `wsf` framing probe, not the default gate. The LeanIn boundary's observed
-coverage is the channel `tls1`–`tls8`, `wss1`–`wss3` and `wsf` selectors, the
-client `tls`/`wss` selectors including the ported TLS2/3/5/8/9 relations, and
+LeanIn's channel and client TLS and `wss://` selectors (including the channel
+`tls-mtls`, `tls-server-name`, `tls-insecure-refused`, `tls-facts`,
+`tls-reload`, `wss-server-name` and `wss-mtls` selectors and the client
+`tls-required`, `connection-tls-facts`, `client-tls-config` and
+`client-wss-config` selectors), the service `tls`
+selector and the channel `wsf` framing probe, not the default gate. The LeanIn
+boundary's observed coverage is the channel `tls1`–`tls8`, `wss1`–`wss3` and
+`wsf` selectors, the channel `tls-mtls` (TLS10–TLS11), `tls-server-name`
+(TLS12), `tls-insecure-refused` (TLS13), `tls-facts` (TLS14), `tls-reload`
+(TLS15), `wss-server-name` (WSS8) and `wss-mtls` (WSS9) selectors, the client
+`tls`/`wss` selectors including the ported TLS2/3/5/8/9 relations and the new
+`client-tls-config` (C25), `client-wss-config` (C26), `tls-required` (C23) and
+`connection-tls-facts` (C24) selectors, and
 the service `tls` selector. Channel WSS2 passes with the exact TLS refusal
 `the server's certificate chain did not verify`; the untrusted connection
 receives no Upgrade. TLS2/3/5 are kept-as and ported, TLS7 is ported to the
@@ -372,9 +389,14 @@ transport's direct `tls://` and `wss://` TLS peers reached through it, and the
 contracts observe the refusals and the accepted connections rather than proving
 that a peer was verified. `packages/transport-leanin` drives that session for
 direct `tls://` through its own `Tls.lean` adapter; for `wss://` the endpoint's
-`caFile` is mapped into `WebSocketLeanin`'s `TransportLeanin.Config`, whose
+`caFile`, `clientCertFile`/`clientKeyFile` and `serverName` resolver are mapped
+into `WebSocketLeanin`'s `TransportLeanin.Config`, whose
 `TransportLeanin` drives the same shared `sc_tls` v0.9.0 session before the
-Upgrade; no transport reimplements the bridge. `sc_tls` v0.9.0 keeps the client
+Upgrade; no transport reimplements the bridge. The package's `Tls.Config`
+extends `caFile` with the client identity pair, `serverName` override and the
+refused `insecureSkipVerify := true` (mandatory verification; sc-tls-lean #26),
+exposes `Tls.Facts` (#27), and reads the certificate/key/CA files per new
+session. `sc_tls` v0.9.0 keeps the client
 `Tls.Session`, `Tls.Config` and `Tls.Error` unchanged, keeps `Tls.Handshake`
 available and not adopted, and adds `Tls.Server` (server-mode record session),
 available and not adopted. sc-http-lean v0.29.0 is compile-cone

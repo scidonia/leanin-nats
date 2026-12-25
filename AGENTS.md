@@ -51,10 +51,19 @@ service `tls` selector (TLS7 plus the WS2 wss service routes) and the channel
 `wsf` framing probe: they generate
 certificates or start real brokers or test-controlled loopback peers, so
 `scripts/check-slow.sh` (or `NATS_LEAN_SLOW=1` with `scripts/check.sh`) runs
-them and the default gate skips them. The LeanIn boundary's observed coverage
-is the channel `tls1`–`tls8`, `wss1`–`wss3` and `wsf` selectors, the client
-`tls`/`wss` selectors including the ported TLS2/3/5/8/9 relations, and the
-service `tls` selector (TLS7 plus the WS2 wss service routes); channel WSS2
+them and the default gate skips them. The slow set includes the channel
+`tls-mtls`, `tls-server-name`, `tls-insecure-refused`, `tls-facts`,
+`tls-reload`, `wss-server-name` and `wss-mtls` selectors and the client
+`tls-required`, `connection-tls-facts`, `client-tls-config` and
+`client-wss-config` selectors. The LeanIn boundary's observed coverage
+is the channel `tls1`–`tls8`, `wss1`–`wss3` and `wsf` selectors, the channel
+`tls-mtls` (TLS10–TLS11), `tls-server-name` (TLS12), `tls-insecure-refused`
+(TLS13), `tls-facts` (TLS14), `tls-reload` (TLS15), `wss-server-name` (WSS8)
+and `wss-mtls` (WSS9) selectors, the client `tls`/`wss` selectors including the
+ported TLS2/3/5/8/9 relations and the new `client-tls-config` (C25),
+`client-wss-config` (C26), `tls-required` (C23) and `connection-tls-facts`
+(C24) selectors, and the service `tls` selector (TLS7 plus the WS2 wss service
+routes); channel WSS2
 passes with the exact TLS refusal
 `the server's certificate chain did not verify`, and the untrusted connection
 receives no Upgrade. The TLS mapping is: TLS2/3/5 kept-as and ported, TLS7
@@ -84,9 +93,14 @@ fragmentation, reassembly and UTF-8 checks, ping/pong, close handshake and close
 code/reason) and the `Socket`-pattern byte-stream view; its RFC 6455 contracts
 are sc-http-lean's `Http/WebSocket/*`, `packages/websocket-leanin/check/*` and
 `tests/websocket/*`. `NatsTransport/LeanIn/WebSocket.lean` is only a thin
-adapter: it maps the endpoint/TLS configuration onto `WebSocketLeanin.Config`
-(`clientKind := .pinned`, `caFile` from `Tls.Config.caFile`, 8 MiB message bound,
-65,536 fragments, connect timeout, and the W3 knobs `writeQueue`,
+adapter: it validates a `.wss` `Tls.Config` before any dial and maps the
+endpoint/TLS configuration onto `WebSocketLeanin.Config` and its
+`TransportLeanin.Config` (`clientKind := .pinned`; `caFile`, `clientCertFile`
+and `clientKeyFile` from `Tls.Config`, mapped to `caFile`,
+`tlsClientCertFile` and `tlsClientKeyFile`; a `serverName` override as the URL
+authority with a resolver mapping it to the endpoint host, so the Upgrade `Host`
+authority is the effective name — sc-http-lean #248 supersedes the workaround;
+8 MiB message bound, 65,536 fragments, connect timeout, and the W3 knobs `writeQueue`,
 `outboundFragmentBytes`, `maxOutboundMessageBytes`, `socketWriteChunkBytes`
 defaulting to `writeFrameBytes` (1 MiB; `0` falls back) and `closeTimeout`
 defaulting to `none`) and the worker's hooks/clock/stop onto
@@ -156,7 +170,8 @@ remain deferred migrations: H2 non-retaining client streaming (#240,
 HTTPS `.negotiate` ALPN backend (#241), and server-side TLS (#238,
 `packages/http-server-leanin`). Its own `Tls.lean` module drives the directly
 required `sc_tls` v0.9.0 `Tls` library for direct `tls://` over that connected
-handle; `wss://` maps `caFile` into `WebSocketLeanin`'s `TransportLeanin`, which
+handle; `wss://` maps its `caFile`, `clientCertFile`/`clientKeyFile` and
+`serverName` resolver into `WebSocketLeanin`'s `TransportLeanin`, which
 drives the same `sc_tls` v0.9.0 session before the Upgrade. LeanIn
 v0.34.0 declares no `sc_tls` dependency, and upstream LeanIn v0.18.0 removed
 `LeanIn.Net.Tls` entirely and moved its `Http.*` modules to `sc-http-lean`. This
@@ -182,7 +197,10 @@ check inputs and in that package's manifest, never in the core.
 
 `packages/transport-leanin` runs in that gate: `scripts/check.sh` builds its five contract drivers and runs a partial selector
 list (full list: `scripts/check.sh:74-124,269-289`); its TLS and `wss://`
-selectors, service `tls` and channel `wsf` are in the slow set.
+selectors (including `tls-mtls`, `tls-server-name`, `tls-insecure-refused`,
+`tls-facts`, `tls-reload`, `wss-server-name`, `wss-mtls`, `tls-required`,
+`connection-tls-facts`, `client-tls-config` and `client-wss-config`), service
+`tls` and channel `wsf` are in the slow set.
 `packages/transport-leanin/tests/L0-pin-migration.contract.md` M7 pins the
 three sc-http-lean requirements and the flake/manifest staging for them; M2–M5
 retain their selector accounting, and the focused `ws3`/`ws18`–`ws25` selectors
@@ -292,9 +310,11 @@ says which instrument produced it.
   service selectors, dispatch selectors (`ar`, `ha`, `hc`, `hb`, `hw`, `hf`,
   `hq`, `hd`, `ec`) and the broker-backed JetStream driver's selectors (`c1`–`c6`,
   `c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`,
-  `broker`) are in the default set. The slow set under `scripts/check-slow.sh`
-  is LeanIn's channel and client TLS/`wss://` selectors, the service `tls`
-  selector and the channel `wsf` framing probe; `nix flake check` builds the
+  `broker`)   are in the default set. The slow set under `scripts/check-slow.sh`
+  is LeanIn's channel and client TLS/`wss://` selectors (including the
+  mTLS, server-name, insecure-refusal, facts, reload, `tls_required` and
+  TLS/WSS configuration selectors), the service `tls` selector and the channel
+  `wsf` framing probe; `nix flake check` builds the
   packages, the gate's explicit example builds and the pure checks in a sandbox
   and prints `skipped` for each live step, while the live example scenarios run
   in the workspace gate (the check workflow runs it too).
@@ -311,14 +331,23 @@ says which instrument produced it.
   the accepted connections rather than proving that a peer was verified.
   `packages/transport-leanin` drives it for direct `tls://` through its own
   `Tls.lean` over the directly required `sc_tls` v0.9.0 session; for `wss://` it
-  passes the endpoint's `caFile` into `WebSocketLeanin`/`TransportLeanin`, which
+  maps the endpoint's `caFile`, `clientCertFile`/`clientKeyFile` and
+  `serverName` resolver into `WebSocketLeanin`/`TransportLeanin`, which
   drives that same shared `sc_tls` v0.9.0 session before the Upgrade.
 - `packages/transport-leanin`'s TLS boundary is its own `Tls.lean` adapter over
   the directly required `sc_tls` v0.9.0 session and its OpenSSL bridge, trusted on the
-  same terms. The observed LeanIn boundary coverage is the channel `tls1`–`tls8`
-  and `wss1`–`wss3` selectors, the channel `wsf` framing probe, the client
-  `tls`/`wss` selectors including the ported TLS2/3/5/8/9 relations, and the
-  service `tls` selector (TLS7 plus the WS2 wss service routes). Channel WSS2
+  same terms. Verification is mandatory: `insecureSkipVerify := true` is refused
+  typed before any connection or TLS byte because pinned `sc_tls` v0.9.0 exposes
+  no verification-off hook (sc-tls-lean #26); `Tls.Facts.verified` is derived
+  from mandatory-verification handshake completion (sc-tls-lean #27). The
+  observed LeanIn boundary coverage is the channel `tls1`–`tls8`, `wss1`–`wss3`
+  and `wsf` selectors, the channel `tls-mtls` (TLS10–TLS11), `tls-server-name`
+  (TLS12), `tls-insecure-refused` (TLS13), `tls-facts` (TLS14), `tls-reload`
+  (TLS15), `wss-server-name` (WSS8) and `wss-mtls` (WSS9) selectors, the client
+  `tls`/`wss` selectors including the ported TLS2/3/5/8/9 relations and the new
+  `client-tls-config` (C25), `client-wss-config` (C26), `tls-required` (C23)
+  and `connection-tls-facts` (C24) selectors, and the service `tls` selector
+  (TLS7 plus the WS2 wss service routes). Channel WSS2
   (C11) passes with the exact TLS refusal
   `the server's certificate chain did not verify`; the untrusted connection
   receives no Upgrade. TLS2/3/5 are kept-as and ported, TLS7 is ported to the
@@ -341,8 +370,10 @@ says which instrument produced it.
   example's build and JS1–JS4, and the queue, push-window, service-micro and
   dead-letter examples' builds and JQ1, PW1/PW1-CAP, SM1–SM7 and JDP1–JDP3), and
   the LeanIn package's explicit contract drivers and default selectors; LeanIn's
-  channel and client TLS/`wss://` selectors, service `tls` (TLS7 plus the WS2
-  wss service routes) and channel `wsf` are
+  channel and client TLS/`wss://` selectors (including the mTLS, server-name,
+  insecure-refusal, facts, reload, `tls_required` and TLS/WSS configuration
+  selectors), service `tls` (TLS7 plus the WS2 wss service routes) and channel
+  `wsf` are
   the slow set under `scripts/check-slow.sh`; the three compiled-machine
   capability selectors `handler-publish`, `handler-await` and `handler-http` are
   named commands on the service driver outside both gate loops; `nix flake check` builds the

@@ -29,9 +29,10 @@ runs on a worker checks the calling lane: an unbound context fails with
 `ConnectionError.workerUnbound`, and a connection handle used from another
 worker is refused with `ConnectionError.wrongWorker`. A worker with a live
 connection refuses a second start with `ConnectionError.connectionExists`. The
-lane-free observations `Connection.config`, `Connection.onTerminal` and
-`Connection.nextReconnectEvent?` read only immutable configuration, stored ids
-or the terminal/event slots and require no worker lane.
+lane-free observations `Connection.config`, `Connection.onTerminal`,
+`Connection.nextReconnectEvent?` and `Connection.tlsFacts?` read only immutable
+configuration, stored ids or the terminal/event/facts slots and require no
+worker lane.
 
 **The engine owns the live connection.** The session state, mailboxes, pending
 request/reply and flush waiters, fetch counter, recoverable events, reconnect
@@ -140,6 +141,8 @@ def ConnectionError.message : ConnectionError → String
     | .connect message => s!"the TLS connection was refused: {message}"
     | .timeout => "the TLS stage did not complete within its deadline"
     | .io message => s!"the TLS stream failed: {message}"
+    | .insecureSkipVerify | .clientIdentityPair | .invalidServerName =>
+      Tls.Error.message error
   | .handshake .tlsRequired =>
     "the server requires TLS, but the endpoint did not establish it"
   | .handshake .authRequired =>
@@ -410,6 +413,19 @@ connection has ended and the events already handed over have been taken. -/
 def nextEvent (connection : Connection) :
     LeanIn.Task.EAsync ConnectionError (Option Nats.Event) :=
   liftEngine (WorkerEngine.Client.nextEvent (core connection))
+
+/-- The negotiated TLS facts of the carrier currently attached to this
+connection, read-only and lane-free. `some { serverName, verified := true }`
+after a verified `tls://` or `wss://` carrier is attached — naming the
+endpoint's effective server name — and `none` for `tcp://` and `ws://`, while
+no TLS carrier is attached (including during recovery), and after the
+connection reached its terminal end. A reconnect replaces the value with the
+replacement carrier's facts. `verified = true` is derived from the endpoint's
+effective server name and mandatory-verification `sc_tls` handshake completion,
+not an independently observed flag: `sc_tls` v0.9.0 exposes no verified query
+(sc-tls-lean #27). -/
+def tlsFacts? (connection : Connection) : IO (Option Tls.Facts) :=
+  WorkerEngine.Client.tlsFacts? (core connection)
 
 /-- Pop the latest unread lifecycle event, without waiting. -/
 def nextReconnectEvent? (connection : Connection) :
