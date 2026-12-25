@@ -570,8 +570,10 @@ direct-get exchange, the acknowledgement vocabulary, the consumer's
 acknowledgement bookkeeping, the pure delivery engine, the pure
 publish-acknowledgement and submit model, a pull consumer's request and typed
 outcomes, the receive machine that counts one batch, and the merged message-get,
-key-value and object-store models, the administration client, as values and
-functions.
+key-value and object-store models (with the object store's streaming chunk
+framer, incremental SHA-256 and transfer rules), the administration client, as
+values and functions; the object transfer seam's `Source` and `Sink` are
+caller-supplied `IO` callbacks.
 The value and model modules open no socket, start no task and run no exchange; the
 three clients sequence an operation into caller-supplied callbacks and name no
 transport; the three runtime loops are IO over caller-supplied operations and name
@@ -585,8 +587,8 @@ the ADR-32 discovery surface. All three are outside `Nats.lean`'s import graph.
 `Nats.lean:30-35` imports the group's axiom gate and the top-level `Delivery`,
 `Submit`, `Get`, `Kv` and `Object` modules, so `Get`'s and the administration
 leaves' JSON is in the root's closure along with the stream/consumer configuration
-records, while the three clients, the KV watch, the object metadata and chunk
-modules, the direct-get leaf, and the runtime loops are not. The two
+records, while the three clients, the KV watch, the object metadata, chunk and
+transfer modules, the direct-get leaf, and the runtime loops are not. The two
 umbrellas, `Nats/JetStream/Config.lean` (`:12-14`) and `Nats/JetStream/Api.lean`
 (`:13-16`), import their leaves and add no definitions; the compile-only coverage
 module under `NatsTest/` is what puts them in a default build
@@ -1010,29 +1012,67 @@ decode and encode the document, and `metaSubjectFor` (`:158`) builds
 `$O.<bucket>.M.<base64url name>`. The same leaf models a link's `options.link`
 target (`Link`, `:176`) and a document's user-metadata map (`Document`, `:224`).
 `Object.Chunk` holds the chunk subject `chunkSubjectFor`
-(`Nats/JetStream/Object/Chunk.lean:34`), the chunking rule and the content digest
-(`:165`), a SHA-256 implemented in Lean so the core needs no cryptography
-dependency.
+(`Nats/JetStream/Object/Chunk.lean:43`), the chunk count and chunking rule
+(`chunkCount` `:52`, `chunkify` `:61`), assembly (`assemble` `:67`), the
+streaming framer (`ChunkFramer` `:79-143`, with `init`, `push`, `finish` and
+`frame`, buffering fewer than one chunk), the incremental SHA-256
+(`Sha256.State` `:233`; `init` `:242`, `update` `:250`, `finalize` `:306`;
+one-shot `Sha256.digest` `:325`), and the content digest `digest` (`:332`)
+beside the same-form per-chunk `chunkDigest` (`:337`), a SHA-256 implemented in
+Lean so the core needs no cryptography dependency.
+
+`Object.Transfer` holds the streaming and resumable-upload values and pure
+rules, importing only `Object`, `Object.Meta` and `Object.Chunk`: caller-supplied
+`Source` (`Nats/JetStream/Object/Transfer.lean:41`) and `Sink` (`:49`)
+callbacks, `UploadedChunk` (`:55`), `Upload` (`:66`), `ResumePoint` (`:90`,
+`.index n` or `.digest d`), `ChunkInfo` (`:100`) and `ObjectInfo` (`:114`),
+beside `validateUploadRecords` (`:128`), `recordChunk` (`:159`), `deriveMeta`
+(`:185`), `planResume` (`:204`) and `validateChunkInfo` (`:253`).
 
 `Object.Client` is the transport-neutral client, and its `Broker`
-(`Nats/JetStream/Object/Client.lean:103`) is a request, a publish, an
-acknowledged `publishAck` and a bounded `pullBatch`; `Client` (`:144`) is a
+(`Nats/JetStream/Object/Client.lean:104`) is a request, a publish, an
+acknowledged `publishAck` and a bounded `pullBatch`; `Client` (`:145`) is a
 broker, a bucket, a deadline and the chunk-group sequence it has handed out. The
 `publishAck` path is the one a put, an object link or bucket link, and a
 metadata update use, because a sealed stream drops a no-reply publish without
-reporting it. `create` (`:296`) validates the bucket as one subject token and
-builds the client, `createBucket` (`:393`) creates `OBJ_<bucket>`,
-`bucketStatus` (`:454`) reads the bucket stream, `updateBucket` (`:520`)
+reporting it. `create` (`:332`) validates the bucket as one subject token and
+builds the client, `createBucket` (`:429`) creates `OBJ_<bucket>`,
+`bucketStatus` (`:490`) reads the bucket stream, `updateBucket` (`:556`)
 replaces only the requested max-bytes member of the configuration it read,
-`seal` (`:543`) seals the bucket, and `deleteBucket` (`:559`) removes the
-stream. `put` (`:608`) publishes the chunks and then the rolled-up metadata,
-`metadata` (`:733`) reads one document, `get` (`:869`) reads metadata and
-chunks into a `StoredObject` (`:744`) while following object links, `list`
-(`:980`) reads a subject-filtered `STREAM.INFO`, and `delete` (`:1081`)
-publishes the tombstone and then purges the chunks. `link` (`:1163`) and
-`bucketLink` (`:1184`) publish a link document, `update` (`:1213`) replaces
+`seal` (`:579`) seals the bucket, and `deleteBucket` (`:595`) removes the
+stream. `put` (`:644`) publishes the chunks and then the rolled-up metadata, and
+`putFromSource` (`:747`) reads at most one chunk per `Source` request, frames
+the pieces with `ChunkFramer`, records each acknowledged chunk, hashes
+incrementally and publishes the metadata last; its `PutOutcome` (`:291`) is
+`.complete` with the metadata or `.incomplete` with the recorded upload when a
+source, chunk or metadata publication fails after the upload started.
+`metadata` (`:863`) reads one document, `get` (`:1019`) reads metadata and
+chunks into a `StoredObject` (`:874`) while following object links, and
+`getToSink` (`:1071`) resolves links on the same terms and streams one stored
+chunk at a time to the caller's `Sink`, enforcing the metadata's size and
+whole-object digest incrementally (a mismatch is `sizeMismatch` or
+`digestMismatch`, a sink failure is `sink`, and chunks already written are not
+rolled back). `info` (`:1344`) reads the latest metadata document without
+following links and the metadata's chunk count of stored chunks through
+request/reply `STREAM.MSG.GET`, returning ordered `ChunkInfo` entries validated
+against the document by `validateChunkInfo` (a link or tombstone lists no
+chunks). `resumeUpload` (`:1249`) validates the upload's bucket and records,
+selects the continuation through `planResume` by index or unique per-chunk
+digest, probes the chunk subject with `STREAM.MSG.GET` (`next_by_subj`) for a
+zero continuation and refuses when a stored chunk exists, and for a nonzero
+continuation checks the stored prefix through a filtered `STREAM.INFO` and
+`STREAM.MSG.GET` (`next_by_subj`) one chunk at a time and hashes it; it refuses
+with `Error.resumeRefused` without publishing when the server does not expose or
+retain the prefix, a stored chunk exists where the point selects an empty
+prefix, or the prefix mismatches, and then publishes only the
+remaining chunks from the continuation source and the metadata; the observed
+`nats-server` v2.15.3 has no dedicated object-store resume endpoint, so resume
+is this client-side verification over generic stream primitives. `list`
+(`:1467`) reads a subject-filtered `STREAM.INFO`, and `delete` (`:1568`)
+publishes the tombstone and then purges the chunks. `link` (`:1650`) and
+`bucketLink` (`:1671`) publish a link document, `update` (`:1700`) replaces
 only the description and user-metadata members while keeping the chunks and
-digest, and `watch` (`:1348`), `watchNext` (`:1380`) and `stopWatch` (`:1396`)
+digest, and `watch` (`:1835`), `watchNext` (`:1867`) and `stopWatch` (`:1883`)
 create, advance and stop the metadata watch. That watch is new-only and
 replays no history: metadata publication carries `Nats-Rollup: sub`, so each
 name's latest state replaces its previous message, and one bounded
@@ -1042,14 +1082,16 @@ delete from the document's `deleted` member. A watch entry carries no stream
 sequence, and the acknowledged `publishAck` transport shared by a put, an
 object link or bucket link, and a metadata update is what makes a
 sealed-stream refusal observable; JO3 confirms each mutation in `list` before
-pulling, as a visibility barrier. `Error` (`:165`) is the layer's own outcome:
+pulling, as a visibility barrier. `Error` (`:166`) is the layer's own outcome:
 a broker failure, an invalid input, `api` for a server refusal that keeps the
 whole `ApiError`, `malformed` for an answer this layer cannot decode, a missing
 or already-deleted object, `linkObject` for a bucket link or a link cycle, a
 missing or mismatched chunk, a size or digest mismatch, `purgeFailed` for the
 state in which the tombstone is published while the chunks may remain,
-`bucketNotDeleted` and `consumerNotDeleted` for a `success: false` delete, and
-the watch's consumer deleted/status failures. Both this client and `Kv.Client`
+`bucketNotDeleted` and `consumerNotDeleted` for a `success: false` delete,
+`source` for a failed or oversized source response, `sink` for a failed sink
+write, `resumeRefused` for an unavailable or mismatched stored prefix, and the
+watch's consumer deleted/status failures. Both this client and `Kv.Client`
 stay outside `Nats.lean`'s imports, and each example supplies its adapter.
 
 ### `Nats.JetStream.Admin.Client` — stream and consumer administration
@@ -1777,7 +1819,7 @@ handshake and the service model — and returns 0 only when every check passed.
 | `NatsTest/JetStream/Get.lean` | 6 | `:317` | the get subject, the four selector combinations and their refusals beside same-run acceptances, the exact compressed request bodies, a literal server-shaped success decode with base64 payload and headers, the three terminal status pairs beside a generic error, and base64 refusals paired with valid decodes |
 | `NatsTest/JetStream/Direct.lean` | 7 | `:441` | the direct-get subject, selector/body combinations and their refusals, a literal success response decode with optional metadata headers and retained headers, duplicate-key last-occurrence binding, malformed-message refusals, and the 404/408/204/other status outcomes |
 | `NatsTest/JetStream/Kv.lean` | 20 | `:1335` | the key grammar's refusals beside valid keys and the wildcard filter grammar, the bucket's stream mapping including `allow_msg_ttl`, the exact header block a create, update, delete and purge carries beside the `Nats-TTL` wire encoding and combination, the mutation's subject, the bucket-purge request, response decode and client outcomes, the bucket-status projection, the entry key reduction and key-state fold, and the key-existence and key-revision mappings |
-| `NatsTest/JetStream/Object.lean` | 9 | `:292` | the metadata round trip and its encodings, the zero-time placeholder beside a nonzero in-memory value, omitted optionals, refusals paired with an accepted document, metadata and chunk subjects across the padding boundaries, the chunk boundary, an assembled-content digest over two chunks, and NIST's digest vectors |
+| `NatsTest/JetStream/Object.lean` | 14 | `:798` | the metadata round trip and its encodings, the zero-time placeholder beside a nonzero in-memory value, omitted optionals, refusals paired with an accepted document, metadata and chunk subjects across the padding boundaries, the chunk boundary, an assembled-content digest over two chunks, and NIST's digest vectors; incremental SHA-256 over split shapes beside the one-shot digest with reordered/dropped-byte controls; streaming chunk framing sizes, reconstruction and buffer bound with wrong-size and missing-`finish` controls; upload chunk records, rejected out-of-order/oversized/empty chunks and derived metadata; resume selection by index and per-chunk digest with unknown/mispositioned/mismatched refusals; and chunk-info validation accepting a valid listing and an empty object while refusing wrong count, subject, non-increasing sequences, indices and sizes |
 | `NatsTest/JetStream/Delivery.lean` | 14 | `:320` | literal acknowledgement addresses and times: an acknowledgement, a term and max-deliver exhaustion each settle their delivery and attempt contiguous floor advancement; an earlier active pending delivery blocks the advance; a never-delivered numeric gap is skipped; a negative acknowledgement, a working acknowledgement and an ordinary expiry keep the delivery pending; and `flow_control` settles like `all` |
 | `NatsTest/JetStream/Submit.lean` | 6 | `:304` | publish-acknowledgement classification of stored, duplicate and refused receipts; an attempt settling only on its exact inbox; deadline, no-responders and close outcomes; retry identity and the duplicate-window store count; route correlation keeping the two settlements apart |
 | `NatsTest/JetStream/RuntimePush.lean` | 10 | `:1500` | the push loop's scripted subscribe, flush, delivery, handler dispatch and settlement: settlement only after the handler returns, the time carried by negative and working decisions, term and no-address deliveries, a refused settlement, a raising handler's withdrawal, a redelivery while its handler runs, `.none` dispatch without settlement, the cumulative acknowledgement withheld behind an earlier unfinished delivery, and `flow_control` settling like `all` |
@@ -1790,7 +1832,7 @@ handshake and the service model — and returns 0 only when every check passed.
 check modules (nineteen imports including the compile-only `Umbrellas`) — 20
 stream config, 15 consumer config, 14 acknowledgement, 16
 stream administration, 12 consumer administration, 12 consumer transitions, 13
-pull request and status, 7 fetch receive, 6 message get, 7 direct get, 20 KV, 9
+pull request and status, 7 fetch receive, 6 message get, 7 direct get, 20 KV, 14
 object, 14 delivery, 6 submit, 10 runtime push, 11 runtime flow, 19 runtime pull
 and 3 service binding. The per-group entries in the table above are their measured
 counts and total 510, matching the runner's tally of 510 checks in nine groups,

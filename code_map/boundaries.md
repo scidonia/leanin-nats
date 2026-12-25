@@ -283,7 +283,7 @@ and 24 session — 28 recovery checks (`NatsTest/Recovery.lean:194`) — 214 Jet
 checks (`NatsTest/JetStream.lean:7-51`) — 20 stream config, 15 consumer config, 14
 acknowledgement, 16 stream administration, 12 consumer
 administration, 12 consumer transitions, 13 pull request and status, 7 fetch
-receive, 6 message get, 7 direct get, 20 KV, 9 object, 14 delivery, 6 submit, 10
+receive, 6 message get, 7 direct get, 20 KV, 14 object, 14 delivery, 6 submit, 10
 runtime push, 11 runtime flow, 19 runtime pull and 3 service binding — 2 JWT
 handshake checks (`NatsTest/JwtHandshake.lean:98`) and 9 service checks
 (`NatsTest/Service.lean:369`).
@@ -614,7 +614,10 @@ The core library does not provide these, and no theorem is about them:
   acknowledgement, the consumer's acknowledgement-pending bookkeeping, the pure
   delivery engine, the pure submit model, the pull request with its typed
   statuses, the receive machine that counts one batch, and the message-get,
-  key-value and object-store models. The runtime modules `Runtime/Push.lean`,
+  key-value and object-store models — the object store's `Chunk` leaf adds the
+  streaming chunk framer, incremental SHA-256 and per-chunk digest, and its
+  `Transfer` leaf adds the `Source`/`Sink` seam and the pure upload-record,
+  resume-selection and chunk-info rules. The runtime modules `Runtime/Push.lean`,
   `Flow.lean` and `Pull.lean` are transport-neutral IO loops over caller-supplied
   operations; they name no concrete transport, and `Nats.lean` does not import
   them. The three clients — `Kv.Client`, `Object.Client` and `Admin.Client` —
@@ -622,7 +625,8 @@ The core library does not provide these, and no theorem is about them:
   the KV client covers the bucket lifecycle and status, per-entry TTL writes,
   wildcard pattern watches, bucket purge, key existence and key revisions beside
   enumeration and history; the object client's `Broker` seam is a request, a
-  publish, an acknowledged `publishAck` and a bounded `pullBatch`, and the
+  publish, an acknowledged `publishAck` and a bounded `pullBatch` (with its
+  streaming `Source`/`Sink` callbacks beside it), and the
   administration client's `Host` is one bounded request/reply exchange per
   request, with a listing's pages
   aggregated from the server-reported `offset + limit`. The runtime's checks drive scripted operations and fakes rather
@@ -654,10 +658,15 @@ The core library does not provide these, and no theorem is about them:
   tree are the example contracts: the echo example's three real-broker scenarios
   (the round trip, terminal malformed work, and a failed echo publication
   recovered by redelivery), the KV example's thirteen bucket contracts (KV1–KV13),
-  the object example's eight contracts (JO1 and JO3–JO8 against a broker; JO2
-  over a caller-supplied fake), the administration example's six contracts
-  (AD1–AD6: stream and consumer lifecycle, list and names, stream and consumer
-  configuration breadth, and direct get), the service example's four scenarios
+  the object example's thirteen contracts (JO1, JO3–JO11 and JO13 against a
+  broker; JO2 over a caller-supplied fake; JO12's three broker cases —
+  missing-prefix refusal, stored-prefix-at-index-0 refusal with its index-1
+  control, and the untouched-prefix control — and its two fake-`Broker` cases —
+  unsupported-response refusal and listed-prefix control; object resume over generic
+  filtered `STREAM.INFO` and `STREAM.MSG.GET` since the observed server has no
+  dedicated object-store resume endpoint), the administration example's six
+  contracts (AD1–AD6: stream and consumer lifecycle, list and names, stream and
+  consumer configuration breadth, and direct get), the service example's four scenarios
   (JS1 push completion and
   acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4
   pull failure exit), the queue example's JQ1 (a grouped
@@ -695,8 +704,9 @@ The core library does not provide these, and no theorem is about them:
   administration client operation, and the server's alternate subject-suffix form
   plus its `max_bytes`, `start_time`, `multi_last`, `up_to_seq`, `up_to_time` and
   `no_hdr` request members stay unmodeled (2.15.3 has no `no_wait` member). The
-  request/reply `STREAM.MSG.GET` that `Object.Client.get` uses to read metadata and
-  chunks (`Nats/JetStream/Object/Client.lean:869`) is unchanged. `wss://` and TLS
+  request/reply `STREAM.MSG.GET` that `Object.Client` uses to read metadata and
+  chunks (in `get`, `getToSink`, `info` and `resumeUpload`;
+  `Nats/JetStream/Object/Client.lean:889`, `:1019`) is unchanged. `wss://` and TLS
   work is tracked outside this completion phase. No event rate is measured
   anywhere in this tree.
 - **Leafnode.** The leafnode protocol is a server-to-server link, not a client
@@ -822,7 +832,7 @@ model-to-runtime composition.
   JetStream subtotal of 214 is the number the eighteen run modules under
   `NatsTest/JetStream/` register (nineteen imports including the compile-only
   `Umbrellas`) — the original eleven contribute 20, 15, 14, 16, 12, 12, 13, 7, 6, 20
-  and 9, `Direct`, `Delivery`, `Submit`, `RuntimePush`, `RuntimeFlow` and
+  and 14, `Direct`, `Delivery`, `Submit`, `RuntimePush`, `RuntimeFlow` and
   `RuntimePull` contribute 7, 14, 6, 10, 11 and 19, and `Service` contributes 3 —
   and it matches the contiguous JetStream block of that run's output.
 - Rows in section 3 are re-checked by searching for the identifier's declaration and for

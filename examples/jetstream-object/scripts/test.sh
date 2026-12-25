@@ -12,6 +12,11 @@
 #   JO6            seal refusal:       JetStreamObjectSealContract.lean
 #   JO7            metadata update:    JetStreamObjectMetadataUpdateContract.lean
 #   JO8            link get semantics: JetStreamObjectLinkGetContract.lean
+#   JO9            streamed transfer:  JetStreamObjectStreamedTransferContract.lean
+#   JO10           object info:        JetStreamObjectInfoContract.lean
+#   JO11           resume upload:      JetStreamObjectResumeContract.lean
+#   JO12           resume refusal:     JetStreamObjectResumeRefusalContract.lean
+#   JO13           digest mismatch:    JetStreamObjectDigestMismatchContract.lean
 #
 # JO1 runs against an isolated real broker: `nats-server -js` with a store
 # directory under this run's temporary directory, listening on a kernel-chosen
@@ -53,8 +58,48 @@
 # mutually targeting pair, observing the returned bytes and the typed
 # `Error.linkObject` refusals.
 #
+# JO9 runs against the same isolated real broker as JO1.  Its driver stores a
+# 300 KiB object through public `putFromSource` from a deterministic source
+# yielding non-aligned pieces, reads it back through public `getToSink` into a
+# block-recording sink, and observes the stored chunks and their count through
+# raw `STREAM.INFO` and `STREAM.MSG.GET` on the same transport.
+#
+# JO10 runs against the same isolated real broker as JO1.  Its driver stores a
+# 300 KiB object through public `put`, reads the object's info and metadata
+# documents through the public client, checks the per-chunk listing against
+# the stored chunks and the broker's first chunk read through raw
+# `STREAM.MSG.GET`, and observes the typed missing-object outcome for an
+# absent name.
+#
+# JO11 runs against the same isolated real broker as JO1.  Its driver stores an
+# interrupted upload whose first source yields one chunk and then fails, in two
+# independent buckets, and observes the orphan chunk and absent metadata
+# through raw `STREAM.INFO` and `STREAM.MSG.GET` before resuming each upload
+# once by stored chunk index and once by the stored chunk's per-chunk digest
+# through public `resumeUpload`, then reads each resumed object back through
+# public `get`.
+#
+# JO12 runs against the same isolated real broker as JO1 for its three
+# real-broker cases: its driver purges an interrupted upload's one-chunk prefix
+# with a raw subject-filtered `STREAM.PURGE` and observes public
+# `resumeUpload` refusing with the typed `Error.resumeRefused` without
+# publishing anything; resumes an intact stored prefix with
+# `ResumePoint.index 0` and observes the same typed refusal with no restart or
+# publication, then completes it through the index-1 control; and completes an
+# untouched prefix control.  Its unsupported-response and listed-prefix control
+# cases build a caller-supplied fake broker that captures requests and
+# publications and answers filtered `STREAM.INFO` and `STREAM.MSG.GET`
+# deterministically, with no second socket or external file.
+#
+# JO13 runs against the same isolated real broker as JO1.  Its driver stores a
+# corrupted object through a wrapper around the real broker that flips one byte
+# of the second chunk payload before storage while the metadata digest stays
+# the original payload's digest, stores an uncorrupted control object, and
+# observes `getToSink` and `get` returning the typed digest mismatch on the
+# corrupted object and succeeding on the control.
+#
 # The example's adapter is built first, and every broker-backed driver (JO1 and
-# JO3-JO8) is built as a native target and run as its binary from this
+# JO3–JO13) is built as a native target and run as its binary from this
 # directory. Every broker-backed driver receives the broker's port as its first
 # argument and in `NATS_JETSTREAM_OBJECT_PORT`; JO2 is core-only and keeps
 # `lake env lean --run`, taking no port. The driver is required: a run without
@@ -71,6 +116,11 @@
 #   nix develop -c bash examples/jetstream-object/scripts/test.sh JO6
 #   nix develop -c bash examples/jetstream-object/scripts/test.sh JO7
 #   nix develop -c bash examples/jetstream-object/scripts/test.sh JO8
+#   nix develop -c bash examples/jetstream-object/scripts/test.sh JO9
+#   nix develop -c bash examples/jetstream-object/scripts/test.sh JO10
+#   nix develop -c bash examples/jetstream-object/scripts/test.sh JO11
+#   nix develop -c bash examples/jetstream-object/scripts/test.sh JO12
+#   nix develop -c bash examples/jetstream-object/scripts/test.sh JO13
 set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -118,8 +168,33 @@ case "$selector" in
     target="jetstream-object-link-get-contract"
     with_broker=1
     ;;
+  JO9)
+    driver="JetStreamObjectStreamedTransferContract.lean"
+    target="jetstream-object-streamed-transfer-contract"
+    with_broker=1
+    ;;
+  JO10)
+    driver="JetStreamObjectInfoContract.lean"
+    target="jetstream-object-info-contract"
+    with_broker=1
+    ;;
+  JO11)
+    driver="JetStreamObjectResumeContract.lean"
+    target="jetstream-object-resume-contract"
+    with_broker=1
+    ;;
+  JO12)
+    driver="JetStreamObjectResumeRefusalContract.lean"
+    target="jetstream-object-resume-refusal-contract"
+    with_broker=1
+    ;;
+  JO13)
+    driver="JetStreamObjectDigestMismatchContract.lean"
+    target="jetstream-object-digest-mismatch-contract"
+    with_broker=1
+    ;;
   *)
-    echo "unknown scenario selector '$selector': expected JO1, JO2, JO3, JO4, JO5, JO6, JO7 or JO8" >&2
+    echo "unknown scenario selector '$selector': expected JO1, JO2, JO3, JO4, JO5, JO6, JO7, JO8, JO9, JO10, JO11, JO12 or JO13" >&2
     exit 2
     ;;
 esac

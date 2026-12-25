@@ -21,8 +21,11 @@ five contract drivers and their default selectors, `packages/auth/scripts/test.s
 (pure and live), the auth-nkey pure checks, the auth-nkey flow contract, the
 auth-nkey live script, the echo and JetStream echo builds, the JetStream echo's
 three live scenarios (JE1–JE3), the JetStream KV example's thirteen contracts
-(KV1–KV13), the object example's eight (JO1 and JO3–JO8 against an isolated
-broker, JO2 over a caller-supplied fake), the administration example's build and
+(KV1–KV13), the object example's thirteen (JO1, JO3–JO11 and JO13 against an
+isolated broker; JO2 over a caller-supplied fake; JO12's three broker cases —
+missing-prefix refusal, stored-prefix-at-index-0 refusal with its index-1
+control, and the untouched-prefix control — and its two fake-`Broker` cases —
+unsupported-response refusal and listed-prefix control), the administration example's build and
 six contracts (AD1–AD6), the service example's build and four live scenarios
 (JS1 push completion and acknowledgement, JS2 pull bounded window, JS3
 failed-handler redelivery, JS4 pull failure exit), the queue, push-window,
