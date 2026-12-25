@@ -872,41 +872,61 @@ JSON into the same closure.
 
 `Nats/JetStream/Kv.lean` is the mapping's entry point. A bucket is the stream
 `KV_<bucket>` over `$KV.<bucket>.>`; `Kv.Key` holds the key grammar — `valid`
-(`Nats/JetStream/Kv/Key.lean:52`) and the subject builders `subjectPrefix`,
-`subjectFilter` and `subject?` (`:60`, `:66`, `:79`) — and `Kv.Bucket` maps a
-`BucketConfig` (`Nats/JetStream/Kv/Bucket.lean:40`) onto the stream members a
-bucket decides (`BucketStreamConfig`, `:58`; `streamName`, `:100`;
-`streamConfig`, `:110`). `Kv.Operation` (`:67`) is `DEL` or `PURGE`, `Mutation`
-(`:86`) is a create, update, delete or purge, and `Mutation.subject?` (`:135`)
-and `Mutation.headers` (`:148`) name the publish: a create or update carries
-`Nats-Expected-Last-Subject-Sequence`, a delete carries `KV-Operation: DEL`, and
-a purge carries `KV-Operation: PURGE` with `Nats-Rollup: sub`.
+(`Nats/JetStream/Kv/Key.lean:60`), the filter grammar `validFilter` and
+`filter?` (`:90`, `:128`) accepting key tokens with whole `*` and a final `>`,
+and the subject builders `subjectPrefix`, `subjectFilter` and `subject?`
+(`:94`, `:100`, `:113`) — and `Kv.Bucket` maps a `BucketConfig` (`:53`, with
+`allowMsgTtl` defaulting to `false` at `Nats/JetStream/Kv/Bucket.lean:65`) onto
+the stream members a bucket decides (`BucketStreamConfig`, `:74`; `streamName`,
+`:159`; `streamConfig`, `:170`). `BucketInfo` (`:108`) carries the
+filtered per-subject counts, and `BucketStatus` (`:122`) with
+`BucketInfo.status` (`:147`) projects messages, bytes, the configured history
+depth (preserving `-1`), last sequence and those counts. `Kv.Operation` (`:142`)
+is `DEL` or `PURGE`, `Mutation` (`:162`) is a create, update, delete or purge,
+and `Mutation.subject?` (`:211`) and `Mutation.headers` (`:224`) name the
+publish: a create or update carries `Nats-Expected-Last-Subject-Sequence`, a
+delete carries `KV-Operation: DEL`, and a purge carries `KV-Operation: PURGE`
+with `Nats-Rollup: sub`. The `Nats-TTL` header is encoded by `ttlWire?` (`:95`)
+with a one-second minimum, and `Mutation.headersWith?` (`:243`) adds it beside
+the expected-sequence header while refusing it on a marker. `Kv.Purge`
+(`Nats/JetStream/Kv/Purge.lean`) models the bucket purge: `BucketPurgeRequest`
+(`:57`) with `make?` (`:73`) and the `{"filter":"$KV.<bucket>.>"}` body (`:81`),
+and `BucketPurgeResult` (`:92`) with `ofJsonString?` (`:163`) for the success,
+`success:false`, error and malformed outcomes.
 
 `Kv.Client` is the transport-neutral client. `Exchange`
-(`Nats/JetStream/Kv/Client.lean:103`) is one bounded request/reply, `Host`
-(`:121`) supplies `request` and `pullBatch`, and `Client` (`:141`) holds a host
+(`Nats/JetStream/Kv/Client.lean:120`) is one bounded request/reply, `Host`
+(`:138`) supplies `request` and `pullBatch`, and `Client` (`:158`) holds a host
 and the deadline its requests carry. One typed error type per operation keeps the
-client's own outcome apart from the transport's message — `CreateError` (`:152`),
-`MutationError` (`:166`), `GetError` (`:199`) with `Missing` (`:191`),
-`ConsumerError` (`:223`), `NextError` (`:246`), `HistoryError` (`:271`),
-`KeysError` (`:295`), `BucketInfoError` (`:316`), `UpdateBucketError` (`:357`)
-and `DeleteBucketError` (`:378`), beside `UpdateSettings` (`:335`).
-`createBucket` (`:501`), `put` (`:566`), `createIfAbsent` (`:579`),
-`compareAndUpdate` (`:592`), `delete` (`:604`), `purge` (`:617`) and `get`
-(`:671`) are request/reply exchanges or publishes. `bucketInfo` (`:947`) reads
-the stream with filtered, offset-paged `STREAM.INFO` requests and collects the
-per-subject counts, `updateBucket` (`:978`) reads the current configuration and
-resubmits it with only the requested history, max age and storage replaced, and
-`deleteBucket` (`:1031`) removes the stream and its consumers. `history`
-(`:1316`) reads a key's revisions through a caller-named ephemeral pull consumer,
-one no-wait single-message pull per revision; `keys` (`:1437`) folds a bucket's
-delivered operations by key suffix and returns only keys whose latest operation
-is a put and whose order is unspecified; `watch` (`:1466`), `watchNext` (`:1490`) and `stopWatch` (`:1504`)
-create, advance and stop a watch. `Kv.Watch` is the pure model those deliveries
-are classified into: `Target` is one key or the whole bucket
-(`Nats/JetStream/Kv/Watch.lean:38`), `Kind` is put, delete or purge (`:61`), and
-`Entry` (`:105`) carries the subject, payload bytes, parsed header block, stream
-sequence and kind; `Handle` (`:125`) is the consumer a watch owns. A pull
+client's own outcome apart from the transport's message — `CreateError` (`:169`),
+`MutationError` (`:183`), `GetError` (`:220`) with `Missing` (`:212`),
+`ConsumerError` (`:244`), `NextError` (`:267`), `HistoryError` (`:292`),
+`KeysError` (`:316`), `BucketInfoError` (`:337`), `UpdateBucketError` (`:378`)
+and `DeleteBucketError` (`:399`), with `PurgeBucketError` (`:420`) for a bucket
+purge and `UpdateSettings` (`:356`). `createBucket` (`:552`), `put` (`:635`),
+`createIfAbsent` (`:656`), `compareAndUpdate` (`:674`), `delete` (`:689`),
+`purge` (`:704`), `get` (`:760`), `keyExists` (`:795`) and `purgeBucket`
+(`:1200`) are request/reply exchanges or publishes; the mutations take an
+optional `ttlNs`. `bucketInfo` (`:1053`) reads the stream with filtered,
+offset-paged `STREAM.INFO` requests and collects the per-subject counts,
+`bucketStatus` (`:1075`) projects that result through `BucketInfo.status`,
+`updateBucket` (`:1103`) reads the current configuration and resubmits it with
+only the requested history, max age and storage replaced, and `deleteBucket`
+(`:1156`) removes the stream and its consumers. `history` (`:1484`) reads a
+key's revisions through a caller-named ephemeral pull consumer, one no-wait
+single-message pull per revision; `keys` (`:1608`) and `keyRevisions` (`:1628`)
+share the bounded bucket read, and the latter folds the pure `KeyState` into
+each live key's latest put sequence (a key delete leaves a marker that reads
+`Missing.deleted`, a key purge leaves a rolled-up `PURGE` marker, and a bucket
+purge removes every message and marker so keys read as never written);
+`watch` (`:1648`), `watchNext` (`:1672`) and `stopWatch` (`:1686`) create,
+advance and stop a watch whose `Target` is a key, a pattern or the bucket.
+`Kv.Watch` is the pure model those deliveries are classified into: `Target`
+(`Nats/JetStream/Kv/Watch.lean:45`) with `filter?` (`:65`), `Kind` is put,
+delete or purge (`:75`), `Entry` (`:119`) carries the subject, payload bytes,
+parsed header block, stream sequence and kind with `Entry.key?` (`:140`) for
+the key suffix, `KeyState` (`:162`) is the per-key latest-operation state, and
+`Handle` (`:214`) is the consumer a watch owns. A pull
 delivery carries no stored `time`, and the model invents none.
 
 ### `Nats.JetStream.Object` — metadata, chunks and the object client
@@ -1495,7 +1515,7 @@ The service model has its own group in `NatsTest`: `NatsTest/Service.lean`
 side — literal header blocks and payloads through acceptance and completion,
 the response relation's positive and negative controls, wildcard fulfillment
 and completion, and the service error formatter — inside the nine-group,
-472-check `nats-test` tally. The LeanIn package's `service` checks exercise its
+485-check `nats-test` tally. The LeanIn package's `service` checks exercise its
 own service routes over that model against a broker or a loopback peer (see
 [boundaries](boundaries.md)).
 
@@ -1675,7 +1695,7 @@ handshake and the service model — and returns 0 only when every check passed.
 | `NatsTest/JetStream/Fetch.lean` | 13 | `:325` | the request's encoded member set with absent optionals omitted, a literal server-shaped decode, tolerated unknown members, wrong-typed and malformed refusals with same-input acceptances, the batch floor on both the decoder and the encoder, status classification with an unknown code kept, the heartbeat's nonterminal decision, a statusless delivery, and the batch shape |
 | `NatsTest/JetStream/FetchReceive.lean` | 7 | `:161` | arrival order across a batch, an over-count delivery dropped, the idle heartbeat's inertness, a terminal status recorded with later deliveries not retained, a status header recorded instead of a message, the tight bound at batch one, and the list-valued batch view |
 | `NatsTest/JetStream/Get.lean` | 6 | `:317` | the get subject, the four selector combinations and their refusals beside same-run acceptances, the exact compressed request bodies, a literal server-shaped success decode with base64 payload and headers, the three terminal status pairs beside a generic error, and base64 refusals paired with valid decodes |
-| `NatsTest/JetStream/Kv.lean` | 7 | `:242` | the key grammar's refusals beside valid keys, the bucket's stream mapping, the exact header block a create, update, delete and purge carries, and the mutation's subject |
+| `NatsTest/JetStream/Kv.lean` | 20 | `:1335` | the key grammar's refusals beside valid keys and the wildcard filter grammar, the bucket's stream mapping including `allow_msg_ttl`, the exact header block a create, update, delete and purge carries beside the `Nats-TTL` wire encoding and combination, the mutation's subject, the bucket-purge request, response decode and client outcomes, the bucket-status projection, the entry key reduction and key-state fold, and the key-existence and key-revision mappings |
 | `NatsTest/JetStream/Object.lean` | 9 | `:292` | the metadata round trip and its encodings, the zero-time placeholder beside a nonzero in-memory value, omitted optionals, refusals paired with an accepted document, metadata and chunk subjects across the padding boundaries, the chunk boundary, an assembled-content digest over two chunks, and NIST's digest vectors |
 | `NatsTest/JetStream/Delivery.lean` | 13 | `:287` | literal acknowledgement addresses and times: an acknowledgement, a term and max-deliver exhaustion each settle their delivery and attempt contiguous floor advancement; an earlier active pending delivery blocks the advance; a never-delivered numeric gap is skipped; a negative acknowledgement, a working acknowledgement and an ordinary expiry keep the delivery pending |
 | `NatsTest/JetStream/Submit.lean` | 6 | `:304` | publish-acknowledgement classification of stored, duplicate and refused receipts; an attempt settling only on its exact inbox; deadline, no-responders and close outcomes; retry identity and the duplicate-window store count; route correlation keeping the two settlements apart |
@@ -1685,14 +1705,14 @@ handshake and the service model — and returns 0 only when every check passed.
 | `NatsTest/JetStream/Service.lean` | 3 | `:312` | grouped explicit-ack push binding subscriptions and settlements, the no-group control, and forwarding a `.working` outcome as one working settlement without a terminal ack or term |
 | `NatsTest/Service.lean` | 9 | `:369` | exact and wildcard requests copying inbound headers into their pending entries, the handler callback receiving them, `completeWith` projecting the answer's response, no-answer completion, a response relation's positive and negative controls, wildcard fulfillment and completion preserving every typed response, and the service error formatter binding exactly its two fields with no status line and no other field |
 
-472 checks are registered in total, 176 of them in the JetStream group's seventeen
+485 checks are registered in total, 189 of them in the JetStream group's seventeen
 check modules (eighteen imports including the compile-only `Umbrellas`) — 14
 stream config, 9 consumer config, 14 acknowledgement, 14
 stream administration, 12 consumer administration, 11 consumer transitions, 13
-pull request and status, 7 fetch receive, 6 message get, 7 KV, 9 object, 13
+pull request and status, 7 fetch receive, 6 message get, 20 KV, 9 object, 13
 delivery, 6 submit, 9 runtime push, 10 runtime flow, 19 runtime pull and 3
 service binding. The per-group entries in the table above are their measured
-counts and total 472, matching the runner's tally of 472 checks in nine groups,
+counts and total 485, matching the runner's tally of 485 checks in nine groups,
 including the `NatsTest.Recovery` group's 28 checks.
 `NatsTest/JetStream/Umbrellas.lean` compiles the two
 JetStream entry points and `#check`s one declaration from each; it registers no check.

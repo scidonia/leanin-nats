@@ -1,6 +1,6 @@
 # JetStream KV
 
-A key-value client over a real JetStream broker, and the ten live scenarios
+A key-value client over a real JetStream broker, and the thirteen live scenarios
 that state what its public operations return.
 
 A bucket is a stream `KV_<bucket>` over the subject filter `$KV.<bucket>.>`, with
@@ -8,10 +8,11 @@ each key one subject under that filter and the subject retaining up to the
 bucket's history revisions.
 
 The example is two layers. `Nats/JetStream/Kv/Client.lean`
-is the transport-neutral client: each write, read, bucket create, bucket delete
-and consumer administration request is one JetStream request/reply exchange
-whose reply the client classifies. `bucketInfo` uses filtered, offset-paged
-`STREAM.INFO` requests to collect per-subject counts, and `updateBucket` reads
+is the transport-neutral client: each write, read, bucket create, bucket purge,
+bucket delete and consumer administration request is one JetStream
+request/reply exchange whose reply the client classifies. `bucketInfo` uses
+filtered, offset-paged `STREAM.INFO` requests to collect per-subject counts,
+and `updateBucket` reads
 the current stream configuration then sends it back with only the requested
 history, maximum age and storage members replaced. History and key enumeration
 use an initial `num_pending` count and one no-wait, single-message pull per
@@ -43,13 +44,40 @@ here run the adapter against a local broker that `scripts/test.sh` starts.
   value. A missing stream (`404, 10059`), a bad request (`400, 10003`) and any
   other API failure keep their own cases, and a malformed reply, a transport
   failure or a request timeout, no-responders or closed outcome never becomes
-  a missing key.
+  a missing key. `keyExists` reuses this one exchange: it is `true` for a
+  stored value and `false` for both `Missing.noMessage` and `Missing.deleted`,
+  and every other `GetError` is propagated rather than read as absence.
 - **A purge removes the key's older revisions.** Purge is one publish to the
   key's subject carrying `KV-Operation: PURGE` and `Nats-Rollup: sub` with an
   empty payload, so the rollup leaves only the purge marker under the key. A
   later get reports that marker as missing with `Missing.deleted`, the same
   tombstone absence a delete produces, and a history read lists it as the key's
   sole remaining revision with kind `.purge`.
+- **A bucket purge leaves no tombstone.** `purgeBucket` is one filtered
+  `$JS.API.STREAM.PURGE.KV_<bucket>` request whose body carries
+  `{"filter":"$KV.<bucket>.>"}`; a success returns the server's `purged`
+  count, while `notPurged`, an API error, a malformed reply and a
+  request/transport failure keep their own typed cases. The stream, its
+  configuration and its consumers remain, but every stored message under the
+  bucket — including delete and purge markers — is removed: a later get
+  reports `Missing.noMessage` (`404, 10037`), not `Missing.deleted`, history
+  is empty and keys is empty. The tombstone policy is therefore three-way:
+  key delete leaves a `DEL` marker (`get` reports `Missing.deleted`, `keys`
+  omits it), key purge rolls up older revisions and leaves a `PURGE` marker
+  (`get` reports `Missing.deleted`, history lists the `.purge` marker, `keys`
+  omits it), and bucket purge erases all messages and markers and leaves the
+  key reading as never written.
+- **Per-entry TTL is a bucket permission and a write option.** A bucket
+  created with `BucketConfig.allowMsgTtl := true` sets the stream's
+  `allow_msg_ttl`; it defaults to `false`, and `updateBucket` preserves the
+  server's current setting because it rewrites only history, maximum age and
+  storage. `put`, `createIfAbsent` and `compareAndUpdate` take an optional
+  `ttlNs`; when present, a TTL of at least one second is encoded as a Go-style
+  seconds string in `Nats-TTL` beside any expected-sequence header, and a
+  shorter TTL is refused as `.invalidRequest` before any exchange. On
+  `nats-server v2.15.3` a non-TTL bucket refuses the publish with `(400,
+  10166)` and the message is not stored; an accepted TTL key is readable while
+  live and then reads `Missing.noMessage` after expiry.
 - **History is a bounded pull snapshot.** `history` creates the caller-named
   ephemeral pull consumer filtered to the key with `deliver_policy: all`, reads
   the consumer's `num_pending`, and makes exactly that many no-wait
@@ -57,19 +85,25 @@ here run the adapter against a local broker that `scripts/test.sh` starts.
   delivery order, each typed by its stored `KV-Operation` header, and the
   consumer is deleted after the read.
 - **A watch starts at a caller-chosen stream sequence.** `watch` creates the
-  caller-named ephemeral pull consumer for one key's subject or the bucket's
-  `$KV.<bucket>.>` filter with `deliver_policy: by_start_sequence`, and
-  `watchNext` performs one bounded pull. Each entry's `streamSeq` is the
-  delivered message's acknowledgement-subject stream sequence and its kind is
-  the stored `KV-Operation` header, so put, delete and purge stay
-  distinguishable; a broker 408 wait expiry is `none`, and `stopWatch` deletes
-  the consumer.
+  caller-named ephemeral pull consumer with `deliver_policy:
+  by_start_sequence`, filtered to one key's subject, a `Target.pattern`
+  wildcard filter, or the bucket's `$KV.<bucket>.>` filter, and `watchNext`
+  performs one bounded pull. `Key.validFilter` and `Key.filter?` accept key
+  tokens with whole `*` and a final `>`, mapping e.g. `a.*` to
+  `$KV.<bucket>.a.*`, and refuse malformed patterns. Each entry's `streamSeq`
+  is the delivered message's acknowledgement-subject stream sequence and its
+  kind is the stored `KV-Operation` header, so put, delete and purge stay
+  distinguishable; `Watch.Entry.key?` strips the bucket prefix and validates
+  the key suffix; a broker 408 wait expiry is `none`, and `stopWatch` deletes
+  the consumer. On `nats-server v2.15.3`, `a.*` matches one token after `a`
+  and `a.>` matches deeper tokens but excludes siblings.
 - **A bucket create sends the bucket's settings.** One
   `$JS.API.STREAM.CREATE.KV_<bucket>` request carries the stream name, the
   `$KV.<bucket>.>` filter, limits retention, the requested storage,
   `max_msgs_per_subject` from the bucket's history, the maximum age, `new`
-  discard, and the server's `allow_rollup_hdrs` from the bucket's rollup
-  setting. History must be at least one; a zero-history request is rejected
+  discard, the server's `allow_rollup_hdrs` from the bucket's rollup setting,
+  and the bucket's `allow_msg_ttl` flag. History must be at least one; a
+  zero-history request is rejected
   before an exchange.
 - **Keys enumerates live names from a bounded message read.** `keys` creates a
   caller-named ephemeral consumer filtered to `$KV.<bucket>.>`, reads its
@@ -77,12 +111,20 @@ here run the adapter against a local broker that `scripts/test.sh` starts.
   delivered operations by key suffix and returns a name only when the latest
   delivered operation is a put: delete and purge markers leave a key out, and
   a later put makes it live again. Dotted suffixes are preserved and result
-  order is unspecified. This is not an atomic snapshot; concurrent writes and
-  per-subject retention eviction can change what is delivered.
+  order is unspecified. `keyRevisions` uses the same bounded consumer sequence
+  and the pure `KeyState` fold to return each live key with the stream sequence
+  of its latest put; `Watch.KeyState` replaces a key's state on each later
+  delivery and restores it after a later put. This is not an atomic snapshot;
+  concurrent writes and per-subject retention eviction can change what is
+  delivered.
 - **Bucket info includes actual per-subject counts.** `bucketInfo` returns the
   first typed stream-info response and counts from `state.subjects` across
   filtered, offset-paged `$KV.<bucket>.>` info requests. The configured subject
-  filter is not a substitute for the stored per-key counts. Since pages are
+  filter is not a substitute for the stored per-key counts. `BucketInfo.status`
+  projects that result into a typed `BucketStatus` with `messages`, `bytes`,
+  `history` (the configured `max_msgs_per_subject`, preserving `-1`),
+  `lastSeq` and the per-key `subjects` array; `bucketStatus` returns that view
+  through the same bounded `bucketInfo` reads and errors. Since pages are
   separate exchanges, the result is not an atomic snapshot under concurrent
   writes, deletes or retention.
 - **Bucket updates preserve settings the caller did not request.**
@@ -123,7 +165,7 @@ a get returns the stored message.
 package, starts `nats-server -a 127.0.0.1 -p -1 -js -sd <temporary store>` on a
 kernel-chosen loopback port, runs the selected driver with that port, and
 removes the broker, its log and the store on exit. No argument runs KV1;
-`KV2` through `KV10` select the other nine, and a selector that names no
+`KV2` through `KV13` select the other twelve, and a selector that names no
 scenario exits `2`. From the repository root:
 
 ```bash
@@ -137,6 +179,9 @@ nix develop -c bash examples/jetstream-kv/scripts/test.sh KV7    # KV7
 nix develop -c bash examples/jetstream-kv/scripts/test.sh KV8    # KV8
 nix develop -c bash examples/jetstream-kv/scripts/test.sh KV9    # KV9
 nix develop -c bash examples/jetstream-kv/scripts/test.sh KV10   # KV10
+nix develop -c bash examples/jetstream-kv/scripts/test.sh KV11   # KV11
+nix develop -c bash examples/jetstream-kv/scripts/test.sh KV12   # KV12
+nix develop -c bash examples/jetstream-kv/scripts/test.sh KV13   # KV13
 ```
 
 A passing run prints the broker's version and one `PASS` line and exits
@@ -147,7 +192,7 @@ the selected driver is absent, so an advertised route cannot pass as a
 build-only success. The scenarios' broker claims are scoped to
 `nats-server v2.15.3` as provided by the flake's shell.
 
-## The ten scenarios
+## The thirteen scenarios
 
 | scenario | driver | what a passing run shows |
 | --- | --- | --- |
@@ -161,16 +206,20 @@ build-only success. The scenarios' broker claims are scoped to
 | KV8, bucket and key watches | `JetStreamKvKV8Contract.lean` | a bucket watch and a watch for `selected` start at stream sequence `1` before a second LeanIn connection writes; the six bucket entries (alpha put, delete, purge, selected put, other put, sentinel put) are printed and checked in writer order, each bound to its own acknowledgement sequence, subject, payload and kind; the bucket loop ends on the sentinel, the key watch delivers its selected put then returns `none` after another key's publish, and both watches and connections close |
 | KV9, live bucket keys | `JetStreamKvKV9Contract.lean` | the same keys `gone` and `purged` are returned before their delete and purge markers and omitted after them; a later put restores a key, dotted suffixes are preserved, and the ephemeral consumer can be reused after cleanup |
 | KV10, bucket lifecycle | `JetStreamKvKV10Contract.lean` | filtered paged bucket info reports settings, aggregate state and exact per-key counts; history and maximum age update while other raw config is preserved; storage changes are refused by `nats-server v2.15.3` and leave the config and stored state (message count, last sequence, per-key counts and values) unchanged; purge, consumer deletion, bucket recreation and same-name consumer reuse succeed |
+| KV11, per-entry TTL | `JetStreamKvKV11Contract.lean` | a bucket created with `allowMsgTtl := true` reports `allow_msg_ttl: true` in the raw stream config and one with the default reports `false`; a non-TTL bucket accepts a headerless put and refuses a TTL publish with `(400, 10166)` storing nothing; a no-TTL control key survives while a 1s TTL key is readable immediately and then reads `Missing.noMessage` (`404, 10037`); `createIfAbsent` and `compareAndUpdate` carry `Nats-TTL` beside the expected-sequence header, keep the `(400, 10071)` conflict on an existing or stale key, and a TTL update over a retained non-TTL seed revision expires to that seed; a sub-second TTL is refused before any exchange and `(400, 10165)` stays a typed API error |
+| KV12, wildcard pattern watches | `JetStreamKvKV12Contract.lean` | a `Target.pattern "a.*"` watch delivers `a.1` then `a.2` in stream order and excludes deeper `a.x.y` and sibling `b.1` keys, with each entry bound to its put's sequence, subject, payload and kind; a later non-matching publish is not delivered; a `Target.pattern "a.>"` watch delivers `a.1`, `a.2` and `a.x.y` while excluding siblings; `stopWatch` succeeds |
+| KV13, bucket purge and tombstone policy | `JetStreamKvKV13Contract.lean` | a bucket holding puts plus a `DEL` marker for `gone` and a `PURGE` marker for `purgedKey` reports the six stored messages and exact per-key counts; both markers read as `Missing.deleted` before the purge; `purgeBucket` returns the observed stored count; afterward the stream, its configuration and its existing consumer remain while messages are zero, keys and history are empty, every key reads `Missing.noMessage` (`404, 10037`) rather than `Missing.deleted`, and a later put succeeds with a new sequence; the fake-host branches keep `notPurged`, `apiError`, `malformed`, `request`, `transport` and pre-exchange `invalidRequest` distinct |
 
 ## See also
 
 - `Nats/JetStream/Kv/Client.lean` for the host record, public operations and
   their typed outcomes.
-- `Nats/JetStream/Kv.lean`, `Nats/JetStream/Kv/Bucket.lean` and
-  `Nats/JetStream/Kv/Key.lean` for the bucket settings, the subject mapping and
-  the headers a mutation carries.
+- `Nats/JetStream/Kv.lean`, `Nats/JetStream/Kv/Bucket.lean`,
+  `Nats/JetStream/Kv/Key.lean` and `Nats/JetStream/Kv/Purge.lean` for the
+  bucket settings, the subject and wildcard-filter mapping, the headers a
+  mutation carries and the bucket-purge request/response model.
 - `Nats/JetStream/Get.lean` and `Nats/JetStream/Ack.lean` for the stored-message
   and publish-acknowledgement models the client decodes.
-- `tests/` for the contract documents behind the ten scenarios, and
+- `tests/` for the contract documents behind the thirteen scenarios, and
   `JetStreamKvSupport.lean` for the LeanIn host and its `withClient` connection
   helper.
