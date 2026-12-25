@@ -6,6 +6,7 @@ import Nats.Info
 import Nats.Wire
 import Std.Async.Timer
 import NatsTransport.LeanIn.Channel
+import NatsTransport.LeanIn.Connection
 import NatsTransportLeanInTest.ChannelPeers
 
 /-!
@@ -53,10 +54,13 @@ private def renderNetError : LeanIn.Net.Error → String
   | .io message => s!"io: {message}"
 
 /-- Render a TLS-layer failure. -/
-private def renderTlsError : Nats.Transport.LeanIn.Tls.Error → String
+private def renderTlsError (error : Nats.Transport.LeanIn.Tls.Error) : String :=
+  match error with
   | .connect message => s!"tls connect: {message}"
   | .timeout => "tls timeout"
   | .io message => s!"tls io: {message}"
+  | .insecureSkipVerify | .clientIdentityPair | .invalidServerName =>
+      Nats.Transport.LeanIn.Tls.Error.message error
 
 /-- Render the channel's establishment failure. -/
 private def renderChannelError : Nats.Transport.LeanIn.Error → String
@@ -1082,7 +1086,8 @@ private partial def awaitFrame (channel : Nats.Transport.LeanIn.Channel) (state 
         match decodeFrames (state.buffer ++ bytes) [] with
         | .error message => return .error s!"the broker's bytes did not decode: {message}"
         | .ok (frames, rest) =>
-          awaitFrame channel { pending := frames, buffer := rest } accept (fuel - 1)
+          awaitFrame channel { pending := state.pending ++ frames, buffer := rest }
+            accept (fuel - 1)
 
 /-- Read the broker's greeting and the connection id it names. -/
 private def awaitInfo (channel : Nats.Transport.LeanIn.Channel) :
@@ -6023,6 +6028,1841 @@ WebSocket listener. -/
 private def runWsf : IO UInt32 :=
   runBrokerScenario "WSF" "ws" "" "" wsfScenario
 
+/-! ## Client TLS configuration contracts (`TLS10`–`TLS15`)
+
+These contracts drive public `Channel.connect` and `Connection.startOn` over
+direct TLS with the client TLS configuration fields: a client certificate and
+key for mTLS, a server-name override, the refused insecure-skip-verify switch,
+and the per-session certificate and trust-anchor reload path. Every authority,
+leaf and client identity is generated into the run's temporary directory by the
+pinned OpenSSL; brokers listen on loopback only and are stopped before the
+selector returns. -/
+
+/-- Run one `IO` action on the scenario's computation channel. -/
+private def tlsTaskIO {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO act)
+
+/-- Sleep on the installed clock. -/
+private def tlsSleep (clock : Runtime.Clock) (milliseconds : Nat) :
+    Task.EAsync IO.Error Unit :=
+  Task.EAsync.ofAsync (Runtime.Time.sleep clock
+    (Std.Time.Millisecond.Offset.ofNat milliseconds))
+
+/-- Poll an observation at 10 ms spacing until it produces a value or the fuel
+runs out. Fuel exhaustion returns `none`, never a value. -/
+private partial def tlsPoll {α : Type} (clock : Runtime.Clock) (fuel : Nat)
+    (probe : IO (Option α)) : Task.EAsync IO.Error (Option α) := do
+  match ← tlsTaskIO probe with
+  | some value => pure (some value)
+  | none =>
+    if fuel == 0 then pure none
+    else do
+      tlsSleep clock 10
+      tlsPoll clock (fuel - 1) probe
+
+/-- Reveal a `Connection.startOn` failure as its typed `Except` value. -/
+private def captureConnectionResult {α : Type}
+    (a : Task.EAsync Nats.Transport.LeanIn.ConnectionError α) :
+    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ConnectionError α) :=
+  ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+
+/-- Close a channel for cleanup without asserting on the close result. -/
+private def closeBestEffort (channel : Nats.Transport.LeanIn.Channel) :
+    Task.EAsync IO.Error Unit := do
+  let _ ← captureOperation (Nats.Transport.LeanIn.Channel.close channel)
+  pure ()
+
+/-- Connect one direct-TLS endpoint with a configured `Tls.Config`, preserving
+the typed establishment failure. -/
+private def connectTlsConfig (port : UInt16)
+    (config : Nats.Transport.LeanIn.Tls.Config) :
+    Task.EAsync IO.Error
+      (Except Nats.Transport.LeanIn.Error Nats.Transport.LeanIn.Channel) :=
+  captureChannel
+    (Nats.Transport.LeanIn.Channel.connect (.tls "127.0.0.1" port config 65536))
+
+/-- A subscriber and publisher on one channel: `CONNECT`, `SUB`, `PUB`, `PING`
+and the returned `MSG` frame, with the greeting's parsed connection id. -/
+private def selfExchange (channel : Nats.Transport.LeanIn.Channel) (subject : String)
+    (tlsRequired : Bool) : Task.EAsync IO.Error (Nats.Info.Info × Nats.Wire.Msg) := do
+  let (info, state) ← awaitInfo channel
+  sendCommand channel (.connect (connectOptions tlsRequired))
+  sendCommand channel (.sub subject none "1")
+  sendCommand channel (.pub subject none contractPayload)
+  sendCommand channel .ping
+  let state ← awaitPong channel state
+  match ← awaitFrame channel state (fun frame => match frame with
+      | .msg _ => true
+      | _ => false) 64 with
+  | .error message => throw (IO.userError message)
+  | .ok (.msg message, _) => return (info, message)
+  | .ok (_, _) => throw (IO.userError "the awaited delivery was not a MSG frame")
+
+/-- Capture the self-subscription exchange's first failure as a value. -/
+private def captureSelfExchange (channel : Nats.Transport.LeanIn.Channel)
+    (subject : String) (tlsRequired : Bool) :
+    Task.EAsync IO.Error
+      (Except String (Nats.Info.Info × Nats.Wire.Msg)) := do
+  try
+    let result ← selfExchange channel subject tlsRequired
+    pure (.ok result)
+  catch error =>
+    pure (.error (toString error))
+
+/-- Create one fixed-validity test certificate authority. -/
+private def newTlsTestAuthority (dir : System.FilePath) (stem : String) (cn : String) :
+    IO (System.FilePath × System.FilePath) := do
+  let key := dir / s!"{stem}-key.pem"
+  let cert := dir / s!"{stem}-cert.pem"
+  match ← runOpenSsl dir #["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
+      "-not_before", "20200101000000Z", "-not_after", "20400101000000Z",
+      "-keyout", key.toString, "-out", cert.toString,
+      "-subj", s!"/CN={cn}",
+      "-addext", "basicConstraints=critical,CA:TRUE",
+      "-addext", "keyUsage=critical,keyCertSign,cRLSign"] with
+  | some message =>
+      throw (IO.userError s!"openssl could not create the {stem} test CA: {message}")
+  | none => pure (cert, key)
+
+/-- Issue one CA-signed leaf carrying the supplied extension block. -/
+private def issueTlsTestLeaf (dir : System.FilePath) (stem : String)
+    (caCert caKey : System.FilePath) (cn ext : String) :
+    IO (System.FilePath × System.FilePath) := do
+  let cert := dir / s!"{stem}-cert.pem"
+  let key := dir / s!"{stem}-key.pem"
+  let csr := dir / s!"{stem}.csr"
+  let extPath := dir / s!"{stem}.ext"
+  IO.FS.writeFile extPath ext
+  match ← runOpenSsl dir #["req", "-new", "-newkey", "rsa:2048", "-nodes", "-sha256",
+      "-keyout", key.toString, "-out", csr.toString, "-subj", s!"/CN={cn}"] with
+  | some message =>
+      throw (IO.userError s!"openssl could not create the {stem} leaf key and request: {message}")
+  | none =>
+      match ← runOpenSsl dir #["x509", "-req", "-in", csr.toString,
+          "-CA", caCert.toString, "-CAkey", caKey.toString,
+          "-CAserial", (dir / s!"{stem}.srl").toString, "-CAcreateserial",
+          "-sha256", "-not_before", "20200101000000Z", "-not_after", "20400101000000Z",
+          "-extfile", extPath.toString, "-out", cert.toString] with
+      | some message =>
+          throw (IO.userError s!"openssl could not sign the {stem} leaf: {message}")
+      | none =>
+          match ← runOpenSsl dir #["verify", "-CAfile", caCert.toString, cert.toString] with
+          | some message =>
+              throw (IO.userError
+                s!"the {stem} leaf did not verify against its test CA: {message}")
+          | none => pure (cert, key)
+
+/-- The server-authentication extension block for a leaf carrying `san`. -/
+private def serverLeafExt (san : String) : String :=
+  "basicConstraints=critical,CA:FALSE\n" ++
+  "keyUsage=critical,digitalSignature,keyEncipherment\n" ++
+  "extendedKeyUsage=serverAuth\n" ++
+  s!"subjectAltName={san}\n"
+
+/-- The client-authentication extension block for a client leaf. -/
+private def clientLeafExt : String :=
+  "basicConstraints=critical,CA:FALSE\n" ++
+  "keyUsage=critical,digitalSignature,keyEncipherment\n" ++
+  "extendedKeyUsage=clientAuth\n"
+
+/-- Read the RFC 2253 subject of a generated certificate as OpenSSL prints it. -/
+private def certSubjectRfc2253 (cert : System.FilePath) : IO String := do
+  let outcome ← IO.Process.output {
+    cmd := "openssl"
+    args := #["x509", "-in", cert.toString, "-noout", "-subject", "-nameopt", "RFC2253"]
+    stdin := .null }
+  if outcome.exitCode != 0 then
+    throw (IO.userError
+      s!"openssl could not read the certificate subject: {outcome.stderr.trimAscii.toString}")
+  let line := outcome.stdout.trimAscii.toString
+  pure (match line.splitOn "subject=" with
+    | _ :: after :: _ => after.trimAscii.toString
+    | _ => line)
+
+/-- A `tls` configuration block carrying extra listener fields. -/
+private def tlsBlockWithFields (certFile keyFile : System.FilePath) (fields : String) :
+    String :=
+  "tls {\n  cert_file: \"" ++ certFile.toString ++ "\"\n  key_file: \"" ++
+    keyFile.toString ++ "\"\n" ++ fields ++ "}\n"
+
+/-- Run `action` against a freshly started loopback broker with the given TLS
+configuration block, stopping the server on every exit. -/
+private def withConfiguredTlsBroker {α : Type} (tlsConfig : String)
+    (action : Broker → IO α) : IO α :=
+  IO.FS.withTempDir fun directory => do
+    let logFile := directory / "nats.log"
+    let configPath := directory / "nats.conf"
+    IO.FS.writeFile configPath
+      ("host: \"127.0.0.1\"\nport: -1\ndebug: true\ntrace: true\n" ++
+        "log_file: \"" ++ logFile.toString ++ "\"\n" ++ tlsConfig)
+    let child ← IO.Process.spawn
+      { cmd := "nats-server"
+        args := #["-c", toString configPath, "--ports_file_dir", toString directory]
+        stdout := .null
+        stderr := .null }
+    let stopped ← IO.mkRef false
+    let stop : IO Unit := do
+      if ← stopped.get then return ()
+      stopped.set true
+      match ← child.tryWait with
+      | some _ => pure ()
+      | none => do
+        child.kill
+        brokerSleep 100
+        match ← child.tryWait with
+        | some _ => pure ()
+        | none => do
+          let _ ← IO.Process.output { cmd := "kill", args := #["-9", toString child.pid] }
+          let _ ← child.wait
+          pure ()
+    let log : IO String := do
+      try
+        IO.FS.readFile logFile
+      catch error =>
+        match error with
+        | .noFileOrDirectory .. => pure ""
+        | _ => throw <| IO.userError s!"cannot read the broker log {logFile}: {error}"
+    try
+      let port ← waitForPort directory child (schemeUrlPrefix "tls") 500
+      action { port, log, stop }
+    finally
+      stop
+
+/-- The exact wording the TLS layer reports when the peer required a client
+certificate the session did not present. -/
+private def clientCertRequiredText : String :=
+  "the TLS peer required a client certificate the session did not present"
+
+/-- The exact wording the TLS layer reports for a chain that did not verify. -/
+private def chainRefusalTextC : String :=
+  "the server's certificate chain did not verify"
+
+/-- The exact wording the TLS layer reports for a refused insecure-skip-verify
+switch. -/
+private def insecureRefusalText : String :=
+  "the insecure-skip-verify switch is not supported: the pinned TLS session always verifies the server certificate and name"
+
+/-- The exact wording the TLS layer reports for a client certificate/key pair
+with only one side supplied. -/
+private def clientPairText : String :=
+  "the TLS client certificate and private key must be supplied together"
+
+/-- The exact wording the TLS layer reports for a certificate naming another
+endpoint name. -/
+private def hostMismatchText (host : String) : String :=
+  s!"the server's certificate does not match {host}"
+
+/-- How the absent-client-certificate attempt ended. -/
+private inductive TlsClientCertAbsence where
+  | establishmentRefused (message : String)
+  | otherEstablishment (rendered : String)
+  | operationRefused (message : String)
+  | otherOperation (rendered : String)
+  | exchangeCompleted
+
+private def renderClientCertAbsence : TlsClientCertAbsence → String
+  | .establishmentRefused message => s!"Error.tls (.connect {repr message})"
+  | .otherEstablishment rendered => s!"another establishment failure: {rendered}"
+  | .operationRefused message => s!"OperationError.transport (.io {repr message})"
+  | .otherOperation rendered => s!"another operation failure: {rendered}"
+  | .exchangeCompleted => "an exchange completed (a PONG arrived)"
+
+private partial def readAbsencePong (channel : Nats.Transport.LeanIn.Channel)
+    (buffer : ByteArray) (pending : List Nats.Wire.ServerMessage) (fuel : Nat) :
+    Task.EAsync IO.Error TlsClientCertAbsence := do
+  match pending.find? (fun frame => match frame with | .pong => true | _ => false) with
+  | some _ => pure .exchangeCompleted
+  | none =>
+    if fuel == 0 then
+      pure (.otherOperation
+        "the client observed no PONG and no refusal within the read budget")
+    else
+      match ← captureOperation (Nats.Transport.LeanIn.Channel.read? channel) with
+      | .error (.transport (.io message)) => pure (.operationRefused message)
+      | .error error => pure (.otherOperation (renderOperationError error))
+      | .ok none =>
+          pure (.otherOperation "the channel ended before a PONG or a refusal")
+      | .ok (some bytes) =>
+          match decodeFrames (buffer ++ bytes) [] with
+          | .error message =>
+              pure (.otherOperation s!"the channel bytes did not decode: {message}")
+          | .ok (frames, rest) =>
+              readAbsencePong channel rest (pending ++ frames) (fuel - 1)
+
+/-- Try a direct-TLS endpoint without a client identity and classify the first
+public failure (or unexpected completion) it produces. -/
+private def attemptAbsentCertExchange (port : UInt16)
+    (config : Nats.Transport.LeanIn.Tls.Config) :
+    Task.EAsync IO.Error TlsClientCertAbsence := do
+  match ← connectTlsConfig port config with
+  | .error (.tls (.connect message)) => pure (.establishmentRefused message)
+  | .error error => pure (.otherEstablishment (renderChannelError error))
+  | .ok channel => do
+      match ← captureOperation (Nats.Transport.LeanIn.Channel.read? channel) with
+      | .error (.transport (.io message)) => do
+          closeBestEffort channel
+          pure (.operationRefused message)
+      | .error error => do
+          closeBestEffort channel
+          pure (.otherOperation (renderOperationError error))
+      | .ok none => do
+          closeBestEffort channel
+          pure (.otherOperation "the channel ended before its preface or a refusal")
+      | .ok (some _preface) =>
+          match ← captureOperation
+              (Nats.Transport.LeanIn.Channel.write channel (Nats.Wire.encode .ping)) with
+          | .error (.transport (.io message)) => do
+              closeBestEffort channel
+              pure (.operationRefused message)
+          | .error error => do
+              closeBestEffort channel
+              pure (.otherOperation (renderOperationError error))
+          | .ok () => do
+              let result ← readAbsencePong channel ByteArray.empty [] 8
+              closeBestEffort channel
+              pure result
+
+private def tls10AbsentRelations (absent : TlsClientCertAbsence) : List C2Relation :=
+  let exact := match absent with
+    | .establishmentRefused message => message == clientCertRequiredText
+    | .operationRefused message => message == clientCertRequiredText
+    | _ => false
+  let completed := match absent with
+    | .exchangeCompleted => true
+    | _ => false
+  [ { name := "absent-cert-refused", holds := exact,
+      detail := s!"the endpoint without a client certificate produced \
+{renderClientCertAbsence absent}; expected the exact wording {repr clientCertRequiredText}" },
+    { name := "absent-cert-no-exchange", holds := !completed,
+      detail := s!"the endpoint without a client identity produced \
+{renderClientCertAbsence absent}; no NATS exchange completed = {!completed}" } ]
+
+private def tls10Scenario (broker : Broker) (serverCa clientCert clientKey : System.FilePath) :
+    Task.EAsync IO.Error (List C2Relation) := do
+  let subject := "l1a.tls10.mtls"
+  let mtlsConfig : Nats.Transport.LeanIn.Tls.Config :=
+    { caFile := some serverCa, clientCertFile := some clientCert,
+      clientKeyFile := some clientKey }
+  let absent ← attemptAbsentCertExchange broker.port { caFile := some serverCa }
+  match ← connectTlsConfig broker.port mtlsConfig with
+  | .error error => do
+      tlsTaskIO (brokerSleep 150)
+      let rows ← tlsTaskIO (do return traceRows (← broker.log))
+      let noTraceConnect := !rows.any TraceRow.connect
+      pure ([
+        { name := "mtls-accepted-connect", holds := false,
+          detail := s!"the public Channel.connect returned {renderChannelError error}" },
+        { name := "mtls-accepted-exchange", holds := false,
+          detail := "no accepted mTLS channel existed for the exchange" },
+        { name := "mtls-handshake-before-connect", holds := false,
+          detail := "no accepted mTLS connection reached the broker" },
+        { name := "mtls-broker-only-accepted", holds := noTraceConnect,
+          detail := s!"after the refused accepted call the broker trace carried a CONNECT row: \
+{!noTraceConnect}" }] ++ tls10AbsentRelations absent)
+  | .ok channel => do
+      let exchange ← captureSelfExchange channel subject true
+      match exchange with
+      | .error message => do
+          closeBestEffort channel
+          tlsTaskIO (brokerSleep 150)
+          let rows ← tlsTaskIO (do return traceRows (← broker.log))
+          pure ([
+            { name := "mtls-accepted-connect", holds := true,
+              detail := "the public Channel.connect returned the mTLS channel" },
+            { name := "mtls-accepted-exchange", holds := false,
+              detail := s!"the mTLS exchange failed: {message}" },
+            { name := "mtls-handshake-before-connect", holds := false,
+              detail := "the mTLS exchange did not complete" },
+            { name := "mtls-broker-only-accepted", holds := !rows.any TraceRow.connect,
+              detail := s!"the broker trace carried no parsed CONNECT for the completed call: \
+{rows.any TraceRow.connect}" }] ++ tls10AbsentRelations absent)
+      | .ok (info, message) => do
+          closeQuietly "TLS10 client" channel
+          tlsTaskIO (brokerSleep 150)
+          let cid := info.clientId.getD 0
+          let ready := fun (rows : List TraceRow) =>
+            let bound := rowsOf rows cid
+            bound.any TraceRow.tlsComplete && bound.any TraceRow.connect &&
+              bound.any TraceRow.msg && rows.any (fun row => (row.pub).isSome)
+          let rows ← tlsTaskIO (pollTrace broker ready 3000)
+          let bound := rowsOf rows cid
+          let handshakeIdx := firstIndexOf bound TraceRow.tlsComplete
+          let connectIdx := firstIndexOf bound TraceRow.connect
+          let handshakeFirst := match handshakeIdx, connectIdx with
+            | some handshake, some connect => decide (handshake < connect)
+            | _, _ => false
+          let connectRows := rows.filter TraceRow.connect
+          let otherRows := rows.filter (fun row => !(row.cid == cid))
+          let otherCommand := otherRows.any (fun row =>
+            row.connect || row.sub || row.msg || (row.pub).isSome ||
+              row.text == "->> [PONG]")
+          let onlyAccepted := connectRows.length == 1 &&
+            connectRows.all (fun row => row.cid == cid) && !otherCommand
+          let bodyOk := message.payload.toByteArray == contractPayload
+          let subjectOk := String.fromUTF8? message.subject.toByteArray == some subject
+          let exchangeRelation : C2Relation :=
+            { name := "mtls-accepted-exchange", holds := bodyOk && subjectOk,
+              detail := s!"the mTLS channel's MSG carried \
+{renderBytes message.payload.toByteArray} on \
+{repr (String.fromUTF8? message.subject.toByteArray)}; published \
+{renderBytes contractPayload} on {repr (some subject)}" }
+          pure ([
+            { name := "mtls-accepted-connect", holds := true,
+              detail := "the public Channel.connect returned the mTLS channel" },
+            exchangeRelation,
+            { name := "mtls-handshake-before-connect", holds := handshakeFirst,
+              detail := s!"on accepted connection {cid} the broker completed TLS at index \
+{handshakeIdx} and parsed CONNECT at index {connectIdx}" },
+            { name := "mtls-broker-only-accepted", holds := onlyAccepted,
+              detail := s!"the broker trace has {connectRows.length} CONNECT row(s), all on \
+connection {cid} = {connectRows.all (fun row => row.cid == cid)}; other connections carry \
+commands = {otherCommand}" }] ++ tls10AbsentRelations absent)
+
+private def runTls10 : IO UInt32 := do
+  if !(← checkC2OpenSsl "TLS10") then return 2
+  try
+    IO.FS.withTempDir fun dir => do
+      let (serverCa, serverCaKey) ← newTlsTestAuthority dir "tls10-server" "tls10-server-ca"
+      let (clientCa, clientCaKey) ← newTlsTestAuthority dir "tls10-client" "tls10-client-ca"
+      let (serverCert, serverKey) ← issueTlsTestLeaf dir "tls10-server-leaf"
+        serverCa serverCaKey "127.0.0.1" (serverLeafExt "DNS:localhost,IP:127.0.0.1")
+      let (clientCert, clientKey) ← issueTlsTestLeaf dir "tls10-client-leaf"
+        clientCa clientCaKey "tls10-client" clientLeafExt
+      let tlsConfig := tlsBlockWithFields serverCert serverKey
+        ("  ca_file: \"" ++ clientCa.toString ++ "\"\n  verify: true\n")
+      withConfiguredTlsBroker tlsConfig fun broker => do
+        let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+        let outcome ← Runtime.run executor
+          (tls10Scenario broker serverCa clientCert clientKey)
+        stopRuntime "TLS10"
+        match outcome with
+        | .error error =>
+            IO.eprintln s!"TLS10|setup|{error}"
+            (← IO.getStdout).flush
+            return 2
+        | .ok relations => reportC2 "TLS10" relations
+  catch error =>
+    IO.eprintln s!"TLS10|setup|{error}"
+    (← IO.getStdout).flush
+    return 2
+
+/-- The TLS11 material: the two pair-only configurations, the three malformed or
+mismatched configurations, the trusted control and the peer's expected subject. -/
+private structure Tls11Material where
+  certOnly : Nats.Transport.LeanIn.Tls.Config
+  keyOnly : Nats.Transport.LeanIn.Tls.Config
+  malformedCert : Nats.Transport.LeanIn.Tls.Config
+  malformedKey : Nats.Transport.LeanIn.Tls.Config
+  mismatch : Nats.Transport.LeanIn.Tls.Config
+  trusted : Nats.Transport.LeanIn.Tls.Config
+  expectedSubject : String
+  reply : ByteArray
+
+private def tlsPairRefusalRelation (name : String)
+    (result : Except Nats.Transport.LeanIn.Error Nats.Transport.LeanIn.Channel) :
+    C2Relation :=
+  match result with
+  | .error (.tls .clientIdentityPair) =>
+      let message := Nats.Transport.LeanIn.Tls.Error.message .clientIdentityPair
+      { name := name, holds := message == clientPairText,
+        detail := s!"the public Channel.connect returned Error.tls (.clientIdentityPair); \
+message {repr message}, expected {repr clientPairText}" }
+  | .error error =>
+      { name := name, holds := false,
+        detail := s!"the public Channel.connect returned {renderChannelError error}, expected \
+Error.tls (.clientIdentityPair)" }
+  | .ok _ =>
+      { name := name, holds := false,
+        detail := "the public Channel.connect returned a channel, expected \
+Error.tls (.clientIdentityPair)" }
+
+private partial def awaitPeerNewConnections (clock : Runtime.Clock) (fuel : Nat)
+    (peer : ChannelPeers.TlsServerPeer)
+    (before : Array ChannelPeers.TlsServerConnection) :
+    Task.EAsync IO.Error (Array ChannelPeers.TlsServerConnection) := do
+  let conns ← tlsTaskIO peer.trace
+  let fresh := conns.filter (fun conn =>
+    !(before.toList.any (fun prev => prev.id == conn.id)))
+  if fresh.size > 0 && fresh.toList.all (fun conn => conn.finished) then pure fresh
+  else if fuel == 0 then pure fresh
+  else do
+    tlsSleep clock 10
+    awaitPeerNewConnections clock (fuel - 1) peer before
+
+private def tls11MalformedRelation (name : String) (clock : Runtime.Clock)
+    (peer : ChannelPeers.TlsServerPeer) (port : UInt16)
+    (config : Nats.Transport.LeanIn.Tls.Config) (expected : String) :
+    Task.EAsync IO.Error C2Relation := do
+  let before ← tlsTaskIO peer.trace
+  let result ← connectTlsConfig port config
+  match result with
+  | .ok channel => do
+      closeBestEffort channel
+      pure { name := name, holds := false,
+             detail := "the public Channel.connect unexpectedly established a TLS channel" }
+  | .error error => do
+      let typedOk := match error with
+        | .tls (.connect message) => message == expected
+        | _ => false
+      let fresh ← awaitPeerNewConnections clock 100 peer before
+      let noHello := fresh.toList.all (fun conn =>
+        conn.bytesReceived == 0 && !conn.handshakeCompleted)
+      let observed := fresh.toList.map (fun conn =>
+        s!"connection {conn.id}: {conn.bytesReceived} TLS bytes, handshake \
+{conn.handshakeCompleted}")
+      pure { name := name, holds := typedOk && noHello,
+             detail := s!"the public Channel.connect returned {renderChannelError error}, \
+expected Error.tls (.connect {repr expected}); after the greeting the peer recorded \
+{String.intercalate ", " observed}" }
+
+private def tlsPeerExchange (tag : String) (channel : Nats.Transport.LeanIn.Channel)
+    (request reply : ByteArray) :
+    Task.EAsync IO.Error (Except String ByteArray) := do
+  match ← captureOperation (Nats.Transport.LeanIn.Channel.write channel request) with
+  | .error error =>
+      pure (.error s!"{tag}: the public Channel.write failed \
+({renderOperationError error})")
+  | .ok () =>
+      match ← readChunksUntil channel reply.size (#[]) 0 64 with
+      | .error message => pure (.error s!"{tag}: {message}")
+      | .ok chunks =>
+          pure (.ok (chunks.foldl (fun acc chunk => acc.append chunk) ByteArray.empty))
+
+private def awaitTlsPeerConnection (clock : Runtime.Clock) (fuel : Nat)
+    (peer : ChannelPeers.TlsServerPeer) (id : Nat)
+    (predicate : ChannelPeers.TlsServerConnection → Bool) :
+    Task.EAsync IO.Error (Option ChannelPeers.TlsServerConnection) := do
+  let probe : IO (Option ChannelPeers.TlsServerConnection) := do
+    let conns ← peer.trace
+    match conns.find? (fun conn => conn.id == id) with
+    | some conn => if predicate conn then pure (some conn) else pure none
+    | none => pure none
+  tlsPoll clock fuel probe
+
+private def tls11TrustedRelations (clock : Runtime.Clock)
+    (peer : ChannelPeers.TlsServerPeer) (port : UInt16)
+    (material : Tls11Material) :
+    Task.EAsync IO.Error (List C2Relation) := do
+  let before ← tlsTaskIO peer.trace
+  match ← connectTlsConfig port material.trusted with
+  | .error error =>
+      pure [ { name := "trusted-control", holds := false,
+               detail := s!"the trusted matching control returned \
+{renderChannelError error}" } ]
+  | .ok channel => do
+      drainPreface channel ChannelPeers.tlsServerPeerInfoLine
+      let request := "TLS11/trusted-request".toUTF8
+      let exchanged ← tlsPeerExchange "TLS11 trusted" channel request material.reply
+      closeQuietly "TLS11 trusted control" channel
+      let id := before.size + 1
+      let connOpt ← awaitTlsPeerConnection clock 500 peer id (fun conn =>
+        conn.handshakeCompleted && conn.peerSubject.isSome &&
+          conn.appRequests.size >= 1 && conn.finished)
+      match exchanged, connOpt with
+      | .ok replyBytes, some conn =>
+          let subjectOk := conn.peerSubject == some material.expectedSubject
+          let replyOk := replyBytes == material.reply
+          let requestOk := conn.appRequests.toList.any (fun chunk => chunk == request)
+          pure [
+            { name := "trusted-control-handshake", holds := subjectOk && requestOk,
+              detail := s!"connection {conn.id} completed the mTLS handshake; \
+peerSubject = {repr conn.peerSubject}, expected {repr (some material.expectedSubject)}; \
+parsed requests = {conn.appRequests.size}" },
+            { name := "trusted-control-exchange", holds := replyOk,
+              detail := s!"the caller read {renderBytes replyBytes}, the peer sent \
+{renderBytes material.reply}" } ]
+      | .error message, _ =>
+          pure [ { name := "trusted-control-handshake", holds := false,
+                   detail := s!"the trusted exchange failed: {message}" },
+                 { name := "trusted-control-exchange", holds := false,
+                   detail := s!"the trusted exchange failed: {message}" } ]
+      | _, none =>
+          pure [ { name := "trusted-control-handshake", holds := false,
+                   detail := s!"the peer recorded no completed mTLS connection {id}" },
+                 { name := "trusted-control-exchange", holds := false,
+                   detail := s!"the peer recorded no completed mTLS connection {id}" } ]
+
+private def tls11PairBody (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (countPeer : ChannelPeers.TcpControlPeer) (material : Tls11Material) :
+    Task.EAsync IO.Error (List C2Relation) := do
+  let _ ← Task.MonadAsync.spawn (countPeer.serve hooks)
+  let certOnlyResult ← connectTlsConfig countPeer.port material.certOnly
+  match certOnlyResult with | .ok ch => closeBestEffort ch | _ => pure ()
+  let keyOnlyResult ← connectTlsConfig countPeer.port material.keyOnly
+  match keyOnlyResult with | .ok ch => closeBestEffort ch | _ => pure ()
+  tlsSleep clock 100
+  let countTrace ← tlsTaskIO countPeer.trace
+  let pairRelations : List C2Relation := [
+    tlsPairRefusalRelation "identity-pair-certificate" certOnlyResult,
+    tlsPairRefusalRelation "identity-pair-key" keyOnlyResult,
+    { name := "identity-pair-zero-accepts", holds := countTrace.acceptedId == 0,
+      detail := s!"the counting listener accepted {countTrace.acceptedId} connection(s) \
+before the pair-only calls returned" } ]
+  let controlResult ← captureChannel
+    (Nats.Transport.LeanIn.Channel.connect (.tcp "127.0.0.1" countPeer.port 3))
+  match controlResult with | .ok ch => closeBestEffort ch | _ => pure ()
+  let controlAccepted ← tlsPoll clock 200 (do
+    let trace ← countPeer.trace
+    if trace.acceptedId >= 1 then pure (some trace.acceptedId) else pure none)
+  let controlRelation : C2Relation :=
+    { name := "counting-listener-control",
+      holds := controlAccepted.isSome,
+      detail := s!"after one public TCP connection the counting listener recorded \
+{repr controlAccepted}" }
+  pure (pairRelations ++ [controlRelation])
+
+private def tls11PeerBody (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (peer : ChannelPeers.TlsServerPeer) (material : Tls11Material) :
+    Task.EAsync IO.Error (List C2Relation) := do
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  let malformedCertRel ← tls11MalformedRelation "malformed-certificate-refused" clock peer
+    peer.port material.malformedCert
+    "the TLS session could not load the configured client certificate"
+  let malformedKeyRel ← tls11MalformedRelation "malformed-key-refused" clock peer
+    peer.port material.malformedKey
+    "the TLS session could not load the configured client private key"
+  let mismatchRel ← tls11MalformedRelation "mismatched-key-refused" clock peer
+    peer.port material.mismatch
+    "the TLS client private key does not match the client certificate"
+  let trustedRels ← tls11TrustedRelations clock peer peer.port material
+  pure ([malformedCertRel, malformedKeyRel, mismatchRel] ++ trustedRels)
+
+private def runTls11 : IO UInt32 := do
+  if !(← checkC2OpenSsl "TLS11") then return 2
+  try
+    IO.FS.withTempDir fun dir => do
+      let (serverCa, serverCaKey) ← newTlsTestAuthority dir "tls11-server" "tls11-server-ca"
+      let (clientCa, clientCaKey) ← newTlsTestAuthority dir "tls11-client" "tls11-client-ca"
+      let (serverCert, serverKey) ← issueTlsTestLeaf dir "tls11-server-leaf"
+        serverCa serverCaKey "127.0.0.1" (serverLeafExt "DNS:localhost,IP:127.0.0.1")
+      let (clientCert, clientKey) ← issueTlsTestLeaf dir "tls11-client-leaf"
+        clientCa clientCaKey "tls11-client" clientLeafExt
+      let (_, otherKey) ← issueTlsTestLeaf dir "tls11-other-leaf"
+        clientCa clientCaKey "tls11-other-client" clientLeafExt
+      let malformedCert := dir / "tls11-malformed-cert.pem"
+      let malformedKey := dir / "tls11-malformed-key.pem"
+      IO.FS.writeFile malformedCert "not a PEM certificate\n"
+      IO.FS.writeFile malformedKey "not a PEM private key\n"
+      let expectedSubject ← certSubjectRfc2253 clientCert
+      let reply := "TLS11/reply".toUTF8
+      let caConfig := some serverCa
+      let material : Tls11Material := {
+        certOnly := { caFile := caConfig, clientCertFile := some clientCert }
+        keyOnly := { caFile := caConfig, clientKeyFile := some clientKey }
+        malformedCert := { caFile := caConfig, clientCertFile := some malformedCert, clientKeyFile := some clientKey }
+        malformedKey := { caFile := caConfig, clientCertFile := some clientCert, clientKeyFile := some malformedKey }
+        mismatch := { caFile := caConfig, clientCertFile := some clientCert, clientKeyFile := some otherKey }
+        trusted := { caFile := caConfig, clientCertFile := some clientCert, clientKeyFile := some clientKey }
+        expectedSubject := expectedSubject
+        reply := reply }
+      -- The runtime shim serves one loopback listener at a time, so the counting
+      -- listener phase and the Tls.Server peer phase run sequentially.
+      let pairRels ← do
+        let hooks ← Runtime.Hooks.new
+        let clock := Runtime.Clock.live hooks
+        let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+        let (_, outcome) ← runOrCleanUp [stopRuntime "TLS11 pair"]
+          (runOnOwnerLoop executor
+            (ChannelPeers.TcpControlPeer.start 1 ByteArray.empty) fun countPeer =>
+              tls11PairBody hooks clock countPeer material)
+        cleanUpSteps [stopRuntime "TLS11 pair"]
+        match outcome with
+        | .error error => throw (IO.userError s!"TLS11 pair phase: {error}")
+        | .ok relations => pure relations
+      let peerRels ← do
+        let hooks ← Runtime.Hooks.new
+        let clock := Runtime.Clock.live hooks
+        let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+        let (peer, outcome) ← runOrCleanUp [stopRuntime "TLS11 peer"]
+          (runOnOwnerLoop executor
+            (ChannelPeers.TlsServerPeer.start serverCert serverKey clientCa reply) fun peer =>
+              tls11PeerBody hooks clock peer material)
+        cleanUpSteps [stopRuntime "TLS11 peer", peer.shutdown]
+        match outcome with
+        | .error error => throw (IO.userError s!"TLS11 peer phase: {error}")
+        | .ok relations => pure relations
+      reportC2 "TLS11" (pairRels ++ peerRels)
+  catch error =>
+    IO.eprintln s!"TLS11|setup|{error}"
+    (← IO.getStdout).flush
+    return 2
+
+private def tlsHostnameRefusalRelation (name : String) (host : String)
+    (result : Except Nats.Transport.LeanIn.Error Nats.Transport.LeanIn.Channel) :
+    C2Relation :=
+  let expected := hostMismatchText host
+  match result with
+  | .error (.tls (.connect message)) =>
+      { name := name, holds := message == expected,
+        detail := s!"the public Channel.connect returned Error.tls (.connect {repr message}); \
+expected {repr expected}" }
+  | .error error =>
+      { name := name, holds := false,
+        detail := s!"the public Channel.connect returned {renderChannelError error}; expected \
+Error.tls (.connect {repr expected})" }
+  | .ok _ =>
+      { name := name, holds := false,
+        detail := "the public Channel.connect returned a channel; expected \
+Error.tls (.connect hostname mismatch)" }
+
+private def tls12Scenario (broker : Broker) (caCert : System.FilePath) :
+    Task.EAsync IO.Error (List C2Relation) := do
+  let overrideConfig : Nats.Transport.LeanIn.Tls.Config :=
+    { caFile := some caCert, serverName := some "nats.test.invalid" }
+  let wrongConfig : Nats.Transport.LeanIn.Tls.Config :=
+    { caFile := some caCert, serverName := some "other.test.invalid" }
+  let defaultConfig : Nats.Transport.LeanIn.Tls.Config := { caFile := some caCert }
+  let defaultResult ← connectTlsConfig broker.port defaultConfig
+  match defaultResult with | .ok ch => closeBestEffort ch | _ => pure ()
+  let wrongResult ← connectTlsConfig broker.port wrongConfig
+  match wrongResult with | .ok ch => closeBestEffort ch | _ => pure ()
+  let refusalRelations : List C2Relation := [
+    tlsHostnameRefusalRelation "default-name-refused" "127.0.0.1" defaultResult,
+    tlsHostnameRefusalRelation "wrong-override-refused" "other.test.invalid" wrongResult ]
+  match ← connectTlsConfig broker.port overrideConfig with
+  | .error error =>
+      tlsTaskIO (brokerSleep 150)
+      let rows ← tlsTaskIO (do return traceRows (← broker.log))
+      pure (refusalRelations ++ [
+        { name := "override-accepted", holds := false,
+          detail := s!"the public Channel.connect returned {renderChannelError error}" },
+        { name := "override-exchange", holds := false,
+          detail := "no accepted override channel existed for the exchange" },
+        { name := "override-handshake-before-connect", holds := false,
+          detail := "no accepted override connection reached the broker" },
+        { name := "only-override-connect", holds := !rows.any TraceRow.connect,
+          detail := s!"the broker trace carried a CONNECT row for a refused override: \
+{rows.any TraceRow.connect}" } ])
+  | .ok channel =>
+      let subject := "l1a.tls12.name"
+      let exchange ← captureSelfExchange channel subject true
+      match exchange with
+      | .error message => do
+          closeBestEffort channel
+          pure (refusalRelations ++ [
+            { name := "override-accepted", holds := true,
+              detail := "the public Channel.connect returned the override channel" },
+            { name := "override-exchange", holds := false,
+              detail := s!"the override exchange failed: {message}" },
+            { name := "override-handshake-before-connect", holds := false,
+              detail := "the override exchange did not complete" },
+            { name := "only-override-connect", holds := false,
+              detail := "the trace could not be bound to a completed override exchange" } ])
+      | .ok (info, message) => do
+          closeQuietly "TLS12 override" channel
+          let cid := info.clientId.getD 0
+          let ready := fun (rows : List TraceRow) =>
+            let bound := rowsOf rows cid
+            bound.any TraceRow.tlsComplete && bound.any TraceRow.connect
+          let rows ← tlsTaskIO (pollTrace broker ready 3000)
+          let bound := rowsOf rows cid
+          let handshakeIdx := firstIndexOf bound TraceRow.tlsComplete
+          let connectIdx := firstIndexOf bound TraceRow.connect
+          let handshakeFirst := match handshakeIdx, connectIdx with
+            | some handshake, some connect => decide (handshake < connect)
+            | _, _ => false
+          let connectRows := rows.filter TraceRow.connect
+          let bodyOk := message.payload.toByteArray == contractPayload
+          let subjectOk := String.fromUTF8? message.subject.toByteArray == some subject
+          pure (refusalRelations ++ [
+            { name := "override-accepted", holds := true,
+              detail := "the public Channel.connect returned the override channel at \
+127.0.0.1 verified as nats.test.invalid" },
+            { name := "override-exchange", holds := bodyOk && subjectOk,
+              detail := s!"the override channel's MSG carried \
+{renderBytes message.payload.toByteArray} on \
+{repr (String.fromUTF8? message.subject.toByteArray)}" },
+            { name := "override-handshake-before-connect", holds := handshakeFirst,
+              detail := s!"on accepted connection {cid} the broker completed TLS at index \
+{handshakeIdx} and parsed CONNECT at index {connectIdx}" },
+            { name := "only-override-connect", holds := connectRows.length == 1 &&
+                connectRows.all (fun row => row.cid == cid),
+              detail := s!"the broker trace has {connectRows.length} CONNECT row(s), all on \
+connection {cid} = {connectRows.all (fun row => row.cid == cid)}" } ])
+
+private def runTls12 : IO UInt32 := do
+  if !(← checkC2OpenSsl "TLS12") then return 2
+  try
+    IO.FS.withTempDir fun dir => do
+      let (caCert, caKey) ← newTlsTestAuthority dir "tls12" "tls12-server-ca"
+      let (serverCert, serverKey) ← issueTlsTestLeaf dir "tls12-server-leaf"
+        caCert caKey "nats.test.invalid" (serverLeafExt "DNS:nats.test.invalid")
+      let tlsConfig := tlsBlockWithFields serverCert serverKey ""
+      withConfiguredTlsBroker tlsConfig fun broker => do
+        let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+        let outcome ← Runtime.run executor (tls12Scenario broker caCert)
+        stopRuntime "TLS12"
+        match outcome with
+        | .error error =>
+            IO.eprintln s!"TLS12|setup|{error}"
+            (← IO.getStdout).flush
+            return 2
+        | .ok relations => reportC2 "TLS12" relations
+  catch error =>
+    IO.eprintln s!"TLS12|setup|{error}"
+    (← IO.getStdout).flush
+    return 2
+
+private def tls13Scenario (executor : Runtime.Executor 1024)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (countPeer : ChannelPeers.TcpControlPeer)
+    (trustedBroker untrustedBroker : Broker)
+    (trustedCa : System.FilePath) : Task.EAsync IO.Error (List C2Relation) := do
+  let _ ← Task.MonadAsync.spawn (countPeer.serve hooks)
+  let insecureConfig : Nats.Transport.LeanIn.Tls.Config := { insecureSkipVerify := true }
+  let channelResult ← connectTlsConfig countPeer.port insecureConfig
+  match channelResult with | .ok ch => closeBestEffort ch | _ => pure ()
+  let connectionResult ← captureConnectionResult
+    (Nats.Transport.LeanIn.Connection.startOn executor
+      { endpoint := .tls "127.0.0.1" countPeer.port insecureConfig 65536,
+        connectTimeoutMs := 5000 })
+  match connectionResult with
+  | .ok connection =>
+      let _ ← captureConnectionResult
+        (Nats.Transport.LeanIn.Connection.close connection)
+      pure ()
+  | .error _ => pure ()
+  tlsSleep clock 100
+  let countTrace ← tlsTaskIO countPeer.trace
+  let channelTyped := match channelResult with
+    | .error (.tls .insecureSkipVerify) => true
+    | _ => false
+  let connectionTyped := match connectionResult with
+    | .error (.tls .insecureSkipVerify) => true
+    | _ => false
+  let messageOk := Nats.Transport.LeanIn.Tls.Error.message .insecureSkipVerify ==
+      insecureRefusalText &&
+    Nats.Transport.LeanIn.ConnectionError.message (.tls .insecureSkipVerify) ==
+      insecureRefusalText
+  let channelDetail := match channelResult with
+    | .error error => renderChannelError error
+    | .ok _ => "the call returned a channel"
+  let connectionDetail := match connectionResult with
+    | .error error => error.message
+    | .ok _ => "the call returned a connection"
+  let controlResult ← captureChannel
+    (Nats.Transport.LeanIn.Channel.connect (.tcp "127.0.0.1" countPeer.port 3))
+  match controlResult with | .ok ch => closeBestEffort ch | _ => pure ()
+  let controlAccepted ← tlsPoll clock 200 (do
+    let trace ← countPeer.trace
+    if trace.acceptedId >= 1 then pure (some trace.acceptedId) else pure none)
+  let trustedConfig : Nats.Transport.LeanIn.Tls.Config :=
+    { caFile := some trustedCa, insecureSkipVerify := false }
+  let trustedResult ← connectTlsConfig trustedBroker.port trustedConfig
+  let trustedRelations ← match trustedResult with
+    | .error error =>
+        pure [
+          { name := "default-false-accepted", holds := false,
+            detail := s!"the trusted endpoint with insecureSkipVerify := false returned \
+{renderChannelError error}" },
+          { name := "default-false-exchange", holds := false,
+            detail := "no accepted trusted channel existed for the exchange" },
+          { name := "default-false-handshake-before-connect", holds := false,
+            detail := "no accepted trusted connection reached the broker" } ]
+    | .ok channel =>
+        let exchange ← captureSelfExchange channel "l1a.tls13.trusted" true
+        match exchange with
+        | .error message => do
+            closeBestEffort channel
+            pure [
+              { name := "default-false-accepted", holds := true,
+                detail := "the trusted endpoint with insecureSkipVerify := false returned a \
+channel" },
+              { name := "default-false-exchange", holds := false,
+                detail := s!"the trusted exchange failed: {message}" },
+              { name := "default-false-handshake-before-connect", holds := false,
+                detail := "the trusted exchange did not complete" } ]
+        | .ok (info, message) => do
+            closeQuietly "TLS13 trusted" channel
+            let cid := info.clientId.getD 0
+            let rows ← tlsTaskIO (pollTrace trustedBroker (fun rows =>
+              let bound := rowsOf rows cid
+              bound.any TraceRow.tlsComplete && bound.any TraceRow.connect) 3000)
+            let bound := rowsOf rows cid
+            let handshakeIdx := firstIndexOf bound TraceRow.tlsComplete
+            let connectIdx := firstIndexOf bound TraceRow.connect
+            let handshakeFirst := match handshakeIdx, connectIdx with
+              | some handshake, some connect => decide (handshake < connect)
+              | _, _ => false
+            let bodyOk := message.payload.toByteArray == contractPayload
+            let subjectOk :=
+              String.fromUTF8? message.subject.toByteArray == some "l1a.tls13.trusted"
+            pure [
+              { name := "default-false-accepted", holds := true,
+                detail := "the trusted endpoint with insecureSkipVerify := false returned a \
+channel" },
+              { name := "default-false-exchange", holds := bodyOk && subjectOk,
+                detail := s!"the trusted channel's MSG carried \
+{renderBytes message.payload.toByteArray} on \
+{repr (String.fromUTF8? message.subject.toByteArray)}" },
+              { name := "default-false-handshake-before-connect", holds := handshakeFirst,
+                detail := s!"on accepted connection {cid} the broker completed TLS at index \
+{handshakeIdx} and parsed CONNECT at index {connectIdx}" } ]
+  let untrustedConfig : Nats.Transport.LeanIn.Tls.Config :=
+    { caFile := some trustedCa, insecureSkipVerify := false }
+  let untrustedResult ← connectTlsConfig untrustedBroker.port untrustedConfig
+  match untrustedResult with | .ok ch => closeBestEffort ch | _ => pure ()
+  let untrustedRelation : C2Relation := match untrustedResult with
+    | .error (.tls (.connect message)) =>
+        { name := "default-untrusted-refused", holds := message == chainRefusalTextC,
+          detail := s!"the untrusted listener with default settings returned Error.tls \
+(.connect {repr message}); expected {repr chainRefusalTextC}" }
+    | .error error =>
+        { name := "default-untrusted-refused", holds := false,
+          detail := s!"the untrusted listener returned {renderChannelError error}, expected \
+Error.tls (.connect {repr chainRefusalTextC})" }
+    | .ok _ =>
+        { name := "default-untrusted-refused", holds := false,
+          detail := "the untrusted listener returned a channel; default verification accepted \
+an unrelated certificate" }
+  pure ([
+    { name := "channel-insecure-refused", holds := channelTyped,
+      detail := s!"the public Channel.connect returned {channelDetail}; expected \
+Error.tls .insecureSkipVerify" },
+    { name := "connection-insecure-refused", holds := connectionTyped,
+      detail := s!"the public Connection.startOn returned {connectionDetail}; expected \
+ConnectionError.tls .insecureSkipVerify" },
+    { name := "insecure-message-exact", holds := messageOk,
+      detail := s!"Tls.Error.message and ConnectionError.message are the expected \
+{repr insecureRefusalText}: {messageOk}" },
+    { name := "insecure-predial-zero-accepts",
+      holds := countTrace.acceptedId == 0 && channelTyped && connectionTyped,
+      detail := s!"the counting listener recorded {countTrace.acceptedId} accepted \
+connection(s) after both refused calls returned" },
+    { name := "counting-listener-control", holds := controlAccepted.isSome,
+      detail := s!"after one public TCP connection the counting listener recorded \
+{repr controlAccepted}" }] ++ trustedRelations ++ [untrustedRelation])
+
+private def runTls13 : IO UInt32 := do
+  if !(← checkC2OpenSsl "TLS13") then return 2
+  try
+    IO.FS.withTempDir fun dir => do
+      let (caCert, caKey) ← newTlsTestAuthority dir "tls13" "tls13-server-ca"
+      let (serverCert, serverKey) ← issueTlsTestLeaf dir "tls13-server-leaf"
+        caCert caKey "127.0.0.1" (serverLeafExt "DNS:localhost,IP:127.0.0.1")
+      match ← generateC2Certificate "TLS13" dir "untrusted" with
+      | none => return 2
+      | some (untrustedCert, untrustedKey) =>
+        withConfiguredTlsBroker (tlsBlockWithFields serverCert serverKey "") fun trustedBroker =>
+          withConfiguredTlsBroker (tlsBlockWithFields untrustedCert untrustedKey "") fun untrustedBroker => do
+            let hooks ← Runtime.Hooks.new
+            let clock := Runtime.Clock.live hooks
+            let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+            let (peer, outcome) ← runOrCleanUp [stopRuntime "TLS13"]
+              (runOnOwnerLoop executor
+                (ChannelPeers.TcpControlPeer.start 1 ByteArray.empty) fun peer =>
+                tls13Scenario executor hooks clock peer trustedBroker untrustedBroker caCert)
+            cleanUpSteps [stopRuntime "TLS13"]
+            match outcome with
+            | .error error =>
+                IO.eprintln s!"TLS13|setup|the scenario computation failed: {error}"
+                (← IO.getStdout).flush
+                return 2
+            | .ok relations => reportC2 "TLS13" relations
+  catch error =>
+    IO.eprintln s!"TLS13|setup|{error}"
+    (← IO.getStdout).flush
+    return 2
+
+private def tlsReloadFailure (name detail : String) : List C2Relation :=
+  [ { name := name, holds := false, detail := detail } ]
+
+private def tls15Body (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (peer : ChannelPeers.TlsServerPeer)
+    (caPath certPath keyPath : System.FilePath)
+    (ca2Text certBText keyBText : String)
+    (subjectA subjectB : String) (reply : ByteArray)
+    : Task.EAsync IO.Error (List C2Relation) := do
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  let config : Nats.Transport.LeanIn.Tls.Config :=
+    { caFile := some caPath, clientCertFile := some certPath, clientKeyFile := some keyPath }
+  match ← connectTlsConfig peer.port config with
+  | .error error =>
+      pure (tlsReloadFailure "reload-first-connect"
+        s!"the first connection with client identity A returned {renderChannelError error}")
+  | .ok channel1 => do
+      drainPreface channel1 ChannelPeers.tlsServerPeerInfoLine
+      let request1 := "TLS15/request-a-1".toUTF8
+      let exchange1 ← tlsPeerExchange "TLS15 first" channel1 request1 reply
+      let firstConn ← awaitTlsPeerConnection clock 500 peer 1 (fun conn =>
+        conn.handshakeCompleted && conn.peerSubject.isSome &&
+          conn.appRequests.size >= 1)
+      match exchange1, firstConn with
+      | .ok reply1, some conn1 =>
+          let subjectOk := conn1.peerSubject == some subjectA
+          let replyOk := reply1 == reply
+          if !subjectOk || !replyOk then
+            closeQuietly "TLS15 first" channel1
+            pure [
+              { name := "reload-first-identity-a", holds := subjectOk,
+                detail := s!"connection 1 peerSubject = {repr conn1.peerSubject}, expected \
+{repr (some subjectA)}" },
+              { name := "reload-first-exchange", holds := replyOk,
+                detail := s!"the first caller read {renderBytes reply1}, peer sent \
+{renderBytes reply}" } ]
+          else do
+            -- Rotate the configured client identity files to B.
+            tlsTaskIO do
+              IO.FS.writeFile certPath certBText
+              IO.FS.writeFile keyPath keyBText
+            match ← connectTlsConfig peer.port config with
+            | .error error =>
+                closeQuietly "TLS15 first" channel1
+                pure [
+                  { name := "reload-first-identity-a", holds := true,
+                    detail := s!"connection 1 verified peerSubject = {repr conn1.peerSubject}" },
+                  { name := "reload-first-exchange", holds := true,
+                    detail := "the first exchange matched the peer's fixed reply" },
+                  { name := "reload-new-session-identity-b", holds := false,
+                    detail := s!"the new session after rotating the client files returned \
+{renderChannelError error}" } ]
+            | .ok channel2 => do
+                drainPreface channel2 ChannelPeers.tlsServerPeerInfoLine
+                let request2 := "TLS15/request-b-1".toUTF8
+                let exchange2 ← tlsPeerExchange "TLS15 rotated client" channel2 request2 reply
+                let secondConn ← awaitTlsPeerConnection clock 500 peer 2 (fun conn =>
+                  conn.handshakeCompleted && conn.peerSubject.isSome &&
+                    conn.appRequests.size >= 1)
+                let secondOk := match exchange2, secondConn with
+                  | .ok bytes, some conn =>
+                      bytes == reply && conn.peerSubject == some subjectB
+                  | _, _ => false
+                let secondDetail := match exchange2, secondConn with
+                  | .ok bytes, some conn =>
+                      s!"connection 2 peerSubject = {repr conn.peerSubject}, expected \
+{repr (some subjectB)}; reply {renderBytes bytes}"
+                  | .error message, _ => s!"the second exchange failed: {message}"
+                  | _, none => "the peer recorded no second completed connection"
+                -- Keep the first connection alive and exchange on it under A.
+                let request3 := "TLS15/request-a-2".toUTF8
+                let exchange3 ← tlsPeerExchange "TLS15 existing" channel1 request3 reply
+                let conn1Later ← awaitTlsPeerConnection clock 500 peer 1 (fun conn =>
+                  conn.appRequests.size >= 2)
+                let existingOk := match exchange3, conn1Later with
+                  | .ok bytes, some conn =>
+                      bytes == reply && conn.peerSubject == some subjectA
+                  | _, _ => false
+                let existingDetail := match exchange3, conn1Later with
+                  | .ok bytes, some conn =>
+                      s!"connection 1 still reports peerSubject = {repr conn.peerSubject} and \
+answered a second exchange with {renderBytes bytes}"
+                  | .error message, _ => s!"the existing connection exchange failed: {message}"
+                  | _, none => "the peer recorded no second application chunk on connection 1"
+                -- Rotate the trust anchor from CA1 to CA2.
+                tlsTaskIO (IO.FS.writeFile caPath ca2Text)
+                tlsTaskIO (peer.selectSecondContext true)
+                let thirdPhase ← match ← connectTlsConfig peer.port config with
+                  | .error error => do
+                      closeQuietly "TLS15 first" channel1
+                      pure (tlsReloadFailure "reload-ca-new-session-ca2"
+                        s!"the CA2-signed peer returned {renderChannelError error}")
+                  | .ok channel3 => do
+                      drainPreface channel3 ChannelPeers.tlsServerPeerInfoLine
+                      let request4 := "TLS15/request-ca2".toUTF8
+                      let exchange4 ← tlsPeerExchange "TLS15 ca2" channel3 request4 reply
+                      let conn3 ← awaitTlsPeerConnection clock 500 peer 3 (fun conn =>
+                        conn.handshakeCompleted && conn.peerSubject.isSome &&
+                          conn.appRequests.size >= 1)
+                      closeQuietly "TLS15 ca2" channel3
+                      let ca2Ok := match exchange4, conn3 with
+                        | .ok bytes, some conn =>
+                            bytes == reply && conn.peerSubject == some subjectB
+                        | _, _ => false
+                      let ca2Detail := match exchange4, conn3 with
+                        | .ok bytes, some conn =>
+                            s!"the CA2-signed peer verified client subject \
+{repr conn.peerSubject} and answered {renderBytes bytes}"
+                        | .error message, _ => s!"the CA2 exchange failed: {message}"
+                        | _, none => "the CA2 peer recorded no completed connection"
+                      -- The CA1-only peer must now be refused by the rotated anchor.
+                      tlsTaskIO (peer.selectSecondContext false)
+                      let ca1Result ← connectTlsConfig peer.port config
+                      match ca1Result with | .ok ch => closeBestEffort ch | _ => pure ()
+                      let ca1Relation : C2Relation := match ca1Result with
+                        | .error (.tls (.connect message)) =>
+                            { name := "reload-ca-ca1-peer-refused",
+                              holds := message == chainRefusalTextC,
+                              detail := s!"the CA1-only peer returned Error.tls \
+(.connect {repr message}); expected {repr chainRefusalTextC}" }
+                        | .error error =>
+                            { name := "reload-ca-ca1-peer-refused", holds := false,
+                              detail := s!"the CA1-only peer returned \
+{renderChannelError error}" }
+                        | .ok _ =>
+                            { name := "reload-ca-ca1-peer-refused", holds := false,
+                              detail := "the CA1-only peer returned a channel after the trust \
+anchor rotated to CA2" }
+                      -- The existing connection remains usable after the CA rotation.
+                      let request5 := "TLS15/request-a-3".toUTF8
+                      let exchange5 ← tlsPeerExchange "TLS15 existing after CA" channel1
+                        request5 reply
+                      let conn1After ← awaitTlsPeerConnection clock 500 peer 1 (fun conn =>
+                        conn.appRequests.size >= 3)
+                      let afterOk := match exchange5, conn1After with
+                        | .ok bytes, some conn =>
+                            bytes == reply && conn.peerSubject == some subjectA
+                        | _, _ => false
+                      closeQuietly "TLS15 first" channel1
+                      let afterDetail := match exchange5, conn1After with
+                        | .ok bytes, some conn =>
+                            s!"connection 1 answered a third exchange with {renderBytes bytes} \
+and still reports {repr conn.peerSubject}"
+                        | .error message, _ =>
+                            s!"the existing connection exchange failed: {message}"
+                        | _, none => "connection 1 recorded no third application chunk"
+                      pure [
+                        { name := "reload-ca-new-session-ca2", holds := ca2Ok,
+                          detail := ca2Detail },
+                        ca1Relation,
+                        { name := "reload-existing-after-ca-rotation", holds := afterOk,
+                          detail := afterDetail } ]
+                closeQuietly "TLS15 second" channel2
+                -- Wait until connection 1's handler finished after closing it so the
+                -- peer contexts can be freed safely.
+                let _ ← awaitTlsPeerConnection clock 200 peer 1 (fun conn => conn.finished)
+                pure ([
+                  { name := "reload-first-identity-a", holds := true,
+                    detail := s!"connection 1 verified peerSubject = {repr conn1.peerSubject}" },
+                  { name := "reload-first-exchange", holds := true,
+                    detail := "the first exchange matched the peer's fixed reply" },
+                  { name := "reload-new-session-identity-b", holds := secondOk,
+                    detail := secondDetail },
+                  { name := "reload-existing-keeps-identity-a", holds := existingOk,
+                    detail := existingDetail }] ++ thirdPhase)
+      | .error message, _ =>
+          closeQuietly "TLS15 first" channel1
+          pure (tlsReloadFailure "reload-first-exchange"
+            s!"the first exchange failed: {message}")
+      | _, none =>
+          closeQuietly "TLS15 first" channel1
+          pure (tlsReloadFailure "reload-first-identity-a"
+            "the peer recorded no completed first connection")
+
+private def runTls15 : IO UInt32 := do
+  if !(← checkC2OpenSsl "TLS15") then return 2
+  try
+    IO.FS.withTempDir fun dir => do
+      let (ca1, ca1Key) ← newTlsTestAuthority dir "tls15-ca1" "tls15-server-ca-1"
+      let (ca2, ca2Key) ← newTlsTestAuthority dir "tls15-ca2" "tls15-server-ca-2"
+      let (clientCa, clientCaKey) ← newTlsTestAuthority dir "tls15-client" "tls15-client-ca"
+      let (serverCert1, serverKey1) ← issueTlsTestLeaf dir "tls15-server1"
+        ca1 ca1Key "127.0.0.1" (serverLeafExt "DNS:localhost,IP:127.0.0.1")
+      let (serverCert2, serverKey2) ← issueTlsTestLeaf dir "tls15-server2"
+        ca2 ca2Key "127.0.0.1" (serverLeafExt "DNS:localhost,IP:127.0.0.1")
+      let (clientCertA, clientKeyA) ← issueTlsTestLeaf dir "tls15-client-a"
+        clientCa clientCaKey "tls15-client-a" clientLeafExt
+      let (clientCertB, clientKeyB) ← issueTlsTestLeaf dir "tls15-client-b"
+        clientCa clientCaKey "tls15-client-b" clientLeafExt
+      let subjectA ← certSubjectRfc2253 clientCertA
+      let subjectB ← certSubjectRfc2253 clientCertB
+      let caPath := dir / "tls15-config-ca.pem"
+      let certPath := dir / "tls15-config-client-cert.pem"
+      let keyPath := dir / "tls15-config-client-key.pem"
+      IO.FS.writeFile caPath (← IO.FS.readFile ca1)
+      IO.FS.writeFile certPath (← IO.FS.readFile clientCertA)
+      IO.FS.writeFile keyPath (← IO.FS.readFile clientKeyA)
+      let ca2Text ← IO.FS.readFile ca2
+      let certBText ← IO.FS.readFile clientCertB
+      let keyBText ← IO.FS.readFile clientKeyB
+      let reply := "TLS15/reply".toUTF8
+      let hooks ← Runtime.Hooks.new
+      let clock := Runtime.Clock.live hooks
+      let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+      let startPeer : IO ChannelPeers.TlsServerPeer :=
+        ChannelPeers.TlsServerPeer.startWithSecond serverCert1 serverKey1
+          serverCert2 serverKey2 clientCa reply
+      let (peer, outcome) ← runOrCleanUp [stopRuntime "TLS15"]
+        (runOnOwnerLoop executor startPeer fun peer =>
+          tls15Body hooks clock peer caPath certPath keyPath
+            ca2Text certBText keyBText subjectA subjectB reply)
+      cleanUpSteps [stopRuntime "TLS15", peer.shutdown]
+      match outcome with
+      | .error error =>
+          IO.eprintln s!"TLS15|setup|the scenario computation failed: {error}"
+          (← IO.getStdout).flush
+          return 2
+      | .ok relations => reportC2 "TLS15" relations
+  catch error =>
+    IO.eprintln s!"TLS15|setup|{error}"
+    (← IO.getStdout).flush
+    return 2
+
+/-! ## Secure WebSocket TLS configuration contracts (`WSS8`–`WSS9`)
+
+These contracts drive public `Channel.connect` over `wss://` with the client TLS
+configuration fields: a server-name override verified while the endpoint host
+is reached (WSS8), and a client certificate/key pair for mTLS plus the refused
+pair/insecure/server-name configurations before any dial (WSS9). Every
+authority, leaf and client identity is generated into the run's temporary
+directory by the pinned OpenSSL; brokers listen on loopback only and are
+stopped before the selector returns. -/
+
+/-- A loopback WebSocket TLS listener block carrying extra listener fields. -/
+private def websocketTlsBlockWithFields (certFile keyFile : System.FilePath)
+    (fields : String) : String :=
+  "websocket {\n  host: \"127.0.0.1\"\n  port: -1\n  tls {\n    cert_file: \"" ++
+    certFile.toString ++ "\"\n    key_file: \"" ++ keyFile.toString ++ "\"\n" ++
+    fields ++ "  }\n}\n"
+
+/-- Run `action` against a freshly started loopback WSS broker with the given
+TLS listener fields, stopping the server on every exit. -/
+private def withConfiguredWssBroker {α : Type} (certFile keyFile : System.FilePath)
+    (fields : String) (action : Broker → IO α) : IO α :=
+  IO.FS.withTempDir fun directory => do
+    let logFile := directory / "nats.log"
+    let configPath := directory / "nats.conf"
+    IO.FS.writeFile configPath
+      ("host: \"127.0.0.1\"\nport: -1\ndebug: true\ntrace: true\n" ++
+        "log_file: \"" ++ logFile.toString ++ "\"\n" ++
+        websocketTlsBlockWithFields certFile keyFile fields)
+    let child ← IO.Process.spawn
+      { cmd := "nats-server"
+        args := #["-c", toString configPath, "--ports_file_dir", toString directory]
+        stdout := .null
+        stderr := .null }
+    let stopped ← IO.mkRef false
+    let stop : IO Unit := do
+      if ← stopped.get then return ()
+      stopped.set true
+      match ← child.tryWait with
+      | some _ => pure ()
+      | none => do
+        child.kill
+        brokerSleep 100
+        match ← child.tryWait with
+        | some _ => pure ()
+        | none => do
+          let _ ← IO.Process.output { cmd := "kill", args := #["-9", toString child.pid] }
+          let _ ← child.wait
+          pure ()
+    let log : IO String := do
+      try
+        IO.FS.readFile logFile
+      catch error =>
+        match error with
+        | .noFileOrDirectory .. => pure ""
+        | _ => throw <| IO.userError s!"cannot read the broker log {logFile}: {error}"
+    try
+      let port ← waitForPort directory child (schemeUrlPrefix "wss") 500
+      action { port, log, stop }
+    finally
+      stop
+
+/-- Connect one secure-WebSocket endpoint through the public boundary,
+preserving the typed establishment failure. -/
+private def connectWssConfig (port : UInt16)
+    (config : Nats.Transport.LeanIn.Tls.Config) (target : String := "/") :
+    Task.EAsync IO.Error
+      (Except Nats.Transport.LeanIn.Error Nats.Transport.LeanIn.Channel) :=
+  captureChannel
+    (Nats.Transport.LeanIn.Channel.connect (.wss "127.0.0.1" port config target))
+
+/-- Whether a broker trace row records the accepted WebSocket connection. -/
+private def TraceRow.connectionCreated (row : TraceRow) : Bool :=
+  row.text.startsWith "Client connection created"
+
+/-- Whether the broker log records its secure WebSocket listener line for the
+endpoint port the caller used. -/
+private def wssListenerLogged (broker : Broker) : IO Bool := do
+  let raw ← broker.log
+  let line := s!"Listening for websocket clients on wss://127.0.0.1:{broker.port}"
+  pure ((raw.splitOn "\n").any (fun entry => (entry.splitOn line).length > 1))
+
+/-- Report whether a public `Channel.connect` failed with the supplied TLS
+configuration refusal. -/
+private def channelConfigRefusalRelation (name : String)
+    (accepts : Nats.Transport.LeanIn.Tls.Error → Bool) (expected : String)
+    (result : Except Nats.Transport.LeanIn.Error Nats.Transport.LeanIn.Channel) :
+    C2Relation :=
+  match result with
+  | .error (.tls error) =>
+      { name := name, holds := accepts error,
+        detail := s!"the public Channel.connect returned Error.tls \
+({renderTlsError error}); expected {expected}" }
+  | .error error =>
+      { name := name, holds := false,
+        detail := s!"the public Channel.connect returned {renderChannelError error}; expected \
+{expected}" }
+  | .ok _ =>
+      { name := name, holds := false,
+        detail := s!"the public Channel.connect returned a channel; expected {expected}" }
+
+private def wss8BrokerScenario (broker : Broker) (caCert : System.FilePath) :
+    Task.EAsync IO.Error (List C2Relation) := do
+  let overrideConfig : Nats.Transport.LeanIn.Tls.Config :=
+    { caFile := some caCert, serverName := some "nats.test.invalid" }
+  let wrongConfig : Nats.Transport.LeanIn.Tls.Config :=
+    { caFile := some caCert, serverName := some "other.test.invalid" }
+  let defaultConfig : Nats.Transport.LeanIn.Tls.Config := { caFile := some caCert }
+  let defaultResult ← connectWssConfig broker.port defaultConfig
+  match defaultResult with | .ok ch => closeBestEffort ch | _ => pure ()
+  let wrongResult ← connectWssConfig broker.port wrongConfig
+  match wrongResult with | .ok ch => closeBestEffort ch | _ => pure ()
+  let refusalRelations : List C2Relation := [
+    tlsHostnameRefusalRelation "wss-default-name-refused" "127.0.0.1" defaultResult,
+    tlsHostnameRefusalRelation "wss-wrong-override-refused" "other.test.invalid"
+      wrongResult ]
+  match ← connectWssConfig broker.port overrideConfig "/" with
+  | .error error =>
+      tlsTaskIO (brokerSleep 150)
+      pure (refusalRelations ++ [
+        { name := "override-accepted", holds := false,
+          detail := s!"the public Channel.connect returned {renderChannelError error}" },
+        { name := "override-exchange", holds := false,
+          detail := "no accepted override channel existed for the exchange" },
+        { name := "override-wss-listener", holds := false,
+          detail := "the override connection did not establish" },
+        { name := "override-wss-connection-before-connect", holds := false,
+          detail := "no accepted override connection reached the broker" },
+        { name := "only-override-connect", holds := false,
+          detail := "no accepted override connection reached the broker" } ])
+  | .ok channel =>
+      let subject := "l1a.wss8.name"
+      let exchange ← captureSelfExchange channel subject true
+      match exchange with
+      | .error message => do
+          closeBestEffort channel
+          pure (refusalRelations ++ [
+            { name := "override-accepted", holds := true,
+              detail := "the public Channel.connect returned the override channel at \
+127.0.0.1 verified as nats.test.invalid" },
+            { name := "override-exchange", holds := false,
+              detail := s!"the override exchange failed: {message}" },
+            { name := "override-wss-listener", holds := false,
+              detail := "the override exchange did not complete" },
+            { name := "override-wss-connection-before-connect", holds := false,
+              detail := "the override exchange did not complete" },
+            { name := "only-override-connect", holds := false,
+              detail := "the override exchange did not complete" } ])
+      | .ok (info, message) => do
+          closeQuietly "WSS8 override" channel
+          let cid := info.clientId.getD 0
+          let ready := fun (rows : List TraceRow) =>
+            let bound := rowsOf rows cid
+            bound.any TraceRow.connectionCreated && bound.any TraceRow.connect
+          let rows ← tlsTaskIO (pollTrace broker ready 3000)
+          let bound := rowsOf rows cid
+          let createdIdx := firstIndexOf bound TraceRow.connectionCreated
+          let connectIdx := firstIndexOf bound TraceRow.connect
+          let createdFirst := match createdIdx, connectIdx with
+            | some created, some connect => decide (created < connect)
+            | _, _ => false
+          let connectRows := rows.filter TraceRow.connect
+          let otherRows := rows.filter (fun row => !(row.cid == cid))
+          let otherCommand := otherRows.any (fun row =>
+            row.connect || row.sub || row.msg || (row.pub).isSome ||
+              row.text == "->> [PONG]")
+          let onlyAccepted := connectRows.length == 1 &&
+            connectRows.all (fun row => row.cid == cid) && !otherCommand
+          let listenerOk ← tlsTaskIO (wssListenerLogged broker)
+          let bodyOk := message.payload.toByteArray == contractPayload
+          let subjectOk := String.fromUTF8? message.subject.toByteArray == some subject
+          pure (refusalRelations ++ [
+            { name := "override-accepted", holds := true,
+              detail := "the public Channel.connect returned the override channel at \
+127.0.0.1 verified as nats.test.invalid" },
+            { name := "override-exchange", holds := bodyOk && subjectOk,
+              detail := s!"the override channel's MSG carried \
+{renderBytes message.payload.toByteArray} on \
+{repr (String.fromUTF8? message.subject.toByteArray)}; published \
+{renderBytes contractPayload} on {repr (some subject)}" },
+            { name := "override-wss-listener", holds := listenerOk,
+              detail := s!"the broker logged «Listening for websocket clients on \
+wss://127.0.0.1:{broker.port}» = {listenerOk}" },
+            { name := "override-wss-connection-before-connect", holds := createdFirst,
+              detail := s!"on accepted connection {cid} the broker created the WebSocket \
+connection at index {createdIdx} and parsed CONNECT at index {connectIdx}" },
+            { name := "only-override-connect", holds := onlyAccepted,
+              detail := s!"the broker trace has {connectRows.length} CONNECT row(s), all on \
+connection {cid} = {connectRows.all (fun row => row.cid == cid)}; other connections carry \
+commands = {otherCommand}" } ])
+
+private def wss8PeerScenario (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (peer : ChannelPeers.WssUpgradeHostPeer) (caCert : System.FilePath) :
+    Task.EAsync IO.Error (List C2Relation) := do
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  let config : Nats.Transport.LeanIn.Tls.Config :=
+    { caFile := some caCert, serverName := some "nats.test.invalid" }
+  match ← connectWssConfig peer.port config "/" with
+  | .error error =>
+      pure [
+        { name := "controlled-peer-accepted", holds := false,
+          detail := s!"the public Channel.connect to the controlled peer returned \
+{renderChannelError error}" },
+        { name := "controlled-upgrade-host-authority", holds := false,
+          detail := "no Upgrade request reached the controlled peer" } ]
+  | .ok _channel => do
+      let expectedHost := s!"nats.test.invalid:{peer.port}"
+      let trace? ← tlsPoll clock 500 (do
+        let trace ← peer.trace
+        if trace.upgradeResponseSent || trace.failure.isSome then pure (some trace)
+        else pure none)
+      match trace? with
+      | none =>
+          let failure ← tlsTaskIO peer.failure
+          pure [
+            { name := "controlled-peer-accepted", holds := false,
+              detail := s!"the controlled peer did not finish the Upgrade; failure = \
+{repr failure}" },
+            { name := "controlled-upgrade-host-authority", holds := false,
+              detail := "no Upgrade response was sent" } ]
+      | some trace =>
+          let hostOk := trace.hostAuthority == some expectedHost
+          let upgradeOk := trace.handshakeCompleted && trace.upgradeRequested &&
+            trace.upgradeResponseSent && trace.acceptedId >= 1
+          pure [
+            { name := "controlled-peer-accepted", holds := upgradeOk,
+              detail := s!"the peer recorded acceptedId={trace.acceptedId}, TLS handshake \
+complete={trace.handshakeCompleted}, Upgrade parsed={trace.upgradeRequested}, 101 sent=\
+{trace.upgradeResponseSent}; failure={repr trace.failure}" },
+            { name := "controlled-upgrade-host-authority", holds := hostOk,
+              detail := s!"the peer parsed the Upgrade Host authority as \
+{repr trace.hostAuthority} and target {repr trace.target}; expected \
+{repr (some expectedHost)}" } ]
+
+private def runWss8 : IO UInt32 := do
+  if !(← checkC2OpenSsl "WSS8") then return 2
+  try
+    IO.FS.withTempDir fun dir => do
+      let (caCert, caKey) ← newTlsTestAuthority dir "wss8" "wss8-server-ca"
+      let (serverCert, serverKey) ← issueTlsTestLeaf dir "wss8-server-leaf"
+        caCert caKey "nats.test.invalid" (serverLeafExt "DNS:nats.test.invalid")
+      let brokerRels ← withConfiguredWssBroker serverCert serverKey "" fun broker => do
+        let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+        let outcome ← Runtime.run executor (wss8BrokerScenario broker caCert)
+        stopRuntime "WSS8 broker"
+        match outcome with
+        | .error error => throw (IO.userError s!"the broker phase failed: {error}")
+        | .ok relations => pure relations
+      let peerRels ← do
+        let hooks ← Runtime.Hooks.new
+        let clock := Runtime.Clock.live hooks
+        let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+        let (peer, outcome) ← runOrCleanUp [stopRuntime "WSS8 peer"]
+          (runOnOwnerLoop executor
+            (ChannelPeers.WssUpgradeHostPeer.start serverCert serverKey
+              Http.WebSocket.Handshake.acceptKey)
+            (fun peer => wss8PeerScenario hooks clock peer caCert))
+        cleanUpSteps [stopRuntime "WSS8 peer", peer.shutdown]
+        match outcome with
+        | .error error => throw (IO.userError s!"the controlled peer phase failed: {error}")
+        | .ok relations => pure relations
+      reportC2 "WSS8" (brokerRels ++ peerRels)
+  catch error =>
+    IO.eprintln s!"WSS8|setup|{error}"
+    (← IO.getStdout).flush
+    return 2
+
+/-- How an absent-client-certificate WSS attempt ended. -/
+private inductive WssAbsentObservation where
+  | establishmentRefused (rendered : String)
+  | operationRefused (message : String)
+  | exchangeCompleted
+
+private def renderWssAbsent : WssAbsentObservation → String
+  | .establishmentRefused rendered => s!"Error {rendered}"
+  | .operationRefused message => s!"the channel failed before a completed exchange ({message})"
+  | .exchangeCompleted => "a NATS exchange completed (a PONG arrived)"
+
+private def attemptWssAbsent (port : UInt16)
+    (config : Nats.Transport.LeanIn.Tls.Config) :
+    Task.EAsync IO.Error WssAbsentObservation := do
+  match ← connectWssConfig port config "/" with
+  | .error error => pure (.establishmentRefused (renderChannelError error))
+  | .ok channel =>
+      match ← captureSelfExchange channel "l1a.wss9.absent" true with
+      | .ok _ => do
+          closeBestEffort channel
+          pure .exchangeCompleted
+      | .error message => do
+          closeBestEffort channel
+          pure (.operationRefused message)
+
+private def wssAbsentRefused : WssAbsentObservation → Bool
+  | .exchangeCompleted => false
+  | _ => true
+
+private def wssAbsentCompleted : WssAbsentObservation → Bool
+  | .exchangeCompleted => true
+  | _ => false
+
+private def wss9CountingBody (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (countPeer : ChannelPeers.TcpControlPeer)
+    (serverCa clientCert clientKey : System.FilePath) :
+    Task.EAsync IO.Error (List C2Relation) := do
+  let _ ← Task.MonadAsync.spawn (countPeer.serve hooks)
+  let certOnly : Nats.Transport.LeanIn.Tls.Config :=
+    { caFile := some serverCa, clientCertFile := some clientCert }
+  let keyOnly : Nats.Transport.LeanIn.Tls.Config :=
+    { caFile := some serverCa, clientKeyFile := some clientKey }
+  let insecureConfig : Nats.Transport.LeanIn.Tls.Config :=
+    { caFile := some serverCa, insecureSkipVerify := true }
+  let invalidName : Nats.Transport.LeanIn.Tls.Config :=
+    { caFile := some serverCa, serverName := some "" }
+  let certOnlyResult ← connectWssConfig countPeer.port certOnly
+  match certOnlyResult with | .ok ch => closeBestEffort ch | _ => pure ()
+  let keyOnlyResult ← connectWssConfig countPeer.port keyOnly
+  match keyOnlyResult with | .ok ch => closeBestEffort ch | _ => pure ()
+  let insecureResult ← connectWssConfig countPeer.port insecureConfig
+  match insecureResult with | .ok ch => closeBestEffort ch | _ => pure ()
+  let invalidNameResult ← connectWssConfig countPeer.port invalidName
+  match invalidNameResult with | .ok ch => closeBestEffort ch | _ => pure ()
+  tlsSleep clock 100
+  let countTrace ← tlsTaskIO countPeer.trace
+  let pairCertOk := match certOnlyResult with
+    | .error (.tls .clientIdentityPair) => true
+    | _ => false
+  let pairKeyOk := match keyOnlyResult with
+    | .error (.tls .clientIdentityPair) => true
+    | _ => false
+  let insecureOk := match insecureResult with
+    | .error (.tls .insecureSkipVerify) => true
+    | _ => false
+  let invalidNameOk := match invalidNameResult with
+    | .error (.tls .invalidServerName) => true
+    | _ => false
+  let controlResult ← captureChannel
+    (Nats.Transport.LeanIn.Channel.connect (.tcp "127.0.0.1" countPeer.port 3))
+  match controlResult with | .ok ch => closeBestEffort ch | _ => pure ()
+  let controlAccepted ← tlsPoll clock 200 (do
+    let trace ← countPeer.trace
+    if trace.acceptedId >= 1 then pure (some trace.acceptedId) else pure none)
+  pure [
+    channelConfigRefusalRelation "pair-certificate-refused"
+      (fun error => error == .clientIdentityPair) "Error.tls .clientIdentityPair"
+      certOnlyResult,
+    channelConfigRefusalRelation "pair-key-refused"
+      (fun error => error == .clientIdentityPair) "Error.tls .clientIdentityPair"
+      keyOnlyResult,
+    channelConfigRefusalRelation "insecure-refused"
+      (fun error => error == .insecureSkipVerify) "Error.tls .insecureSkipVerify"
+      insecureResult,
+    channelConfigRefusalRelation "invalid-server-name-refused"
+      (fun error => error == .invalidServerName) "Error.tls .invalidServerName"
+      invalidNameResult,
+    { name := "preflight-zero-accepts",
+      holds := countTrace.acceptedId == 0 && pairCertOk && pairKeyOk &&
+        insecureOk && invalidNameOk,
+      detail := s!"the counting listener recorded {countTrace.acceptedId} accepted \
+connection(s) after the pair, insecure and invalid-server-name calls returned; typed results = \
+{pairCertOk && pairKeyOk && insecureOk && invalidNameOk}" },
+    { name := "counting-listener-control", holds := controlAccepted.isSome,
+      detail := s!"after one public TCP connection the counting listener recorded \
+{repr controlAccepted}" } ]
+
+private def wss9MtlsBrokerScenario (broker : Broker)
+    (serverCa clientCert clientKey : System.FilePath) :
+    Task.EAsync IO.Error (List C2Relation) := do
+  let missingConfig : Nats.Transport.LeanIn.Tls.Config := { caFile := some serverCa }
+  let mtlsConfig : Nats.Transport.LeanIn.Tls.Config :=
+    { caFile := some serverCa, clientCertFile := some clientCert,
+      clientKeyFile := some clientKey }
+  let absent ← attemptWssAbsent broker.port missingConfig
+  tlsTaskIO (brokerSleep 150)
+  let rowsBefore ← tlsTaskIO broker.log
+  let rowsBeforeTrace := traceRows rowsBefore
+  let noConnectBefore := !rowsBeforeTrace.any TraceRow.connect
+  let noPongBefore := !rowsBeforeTrace.any (fun row => row.text == "->> [PONG]")
+  let absentRelations : List C2Relation := [
+    { name := "absent-cert-refused", holds := wssAbsentRefused absent,
+      detail := s!"the endpoint without a client identity produced {renderWssAbsent absent}" },
+    { name := "absent-cert-no-exchange", holds := !wssAbsentCompleted absent,
+      detail := s!"the endpoint without a client identity produced {renderWssAbsent absent}; \
+no NATS exchange completed = {!wssAbsentCompleted absent}" },
+    { name := "absent-cert-no-broker-connect",
+      holds := noConnectBefore && noPongBefore,
+      detail := s!"before the accepted call the broker trace carried no CONNECT = \
+{noConnectBefore} and no sent PONG = {noPongBefore}" } ]
+  match ← connectWssConfig broker.port mtlsConfig "/" with
+  | .error error =>
+      pure (absentRelations ++ [
+        { name := "mtls-accepted-connect", holds := false,
+          detail := s!"the public Channel.connect returned {renderChannelError error}" },
+        { name := "mtls-accepted-exchange", holds := false,
+          detail := "no accepted mTLS channel existed for the exchange" },
+        { name := "mtls-wss-listener", holds := false,
+          detail := "no accepted mTLS connection reached the broker" },
+        { name := "mtls-connection-before-connect", holds := false,
+          detail := "no accepted mTLS connection reached the broker" },
+        { name := "mtls-broker-only-accepted", holds := false,
+          detail := "no accepted mTLS connection reached the broker" } ])
+  | .ok channel =>
+      let subject := "l1a.wss9.mtls"
+      let exchange ← captureSelfExchange channel subject true
+      match exchange with
+      | .error message => do
+          closeBestEffort channel
+          pure (absentRelations ++ [
+            { name := "mtls-accepted-connect", holds := true,
+              detail := "the public Channel.connect returned the mTLS channel" },
+            { name := "mtls-accepted-exchange", holds := false,
+              detail := s!"the mTLS exchange failed: {message}" },
+            { name := "mtls-wss-listener", holds := false,
+              detail := "the mTLS exchange did not complete" },
+            { name := "mtls-connection-before-connect", holds := false,
+              detail := "the mTLS exchange did not complete" },
+            { name := "mtls-broker-only-accepted", holds := false,
+              detail := "the mTLS exchange did not complete" } ])
+      | .ok (info, message) => do
+          closeQuietly "WSS9 mTLS" channel
+          let cid := info.clientId.getD 0
+          let ready := fun (rows : List TraceRow) =>
+            let bound := rowsOf rows cid
+            bound.any TraceRow.connectionCreated && bound.any TraceRow.connect &&
+              bound.any TraceRow.msg && rows.any (fun row => (row.pub).isSome)
+          let rows ← tlsTaskIO (pollTrace broker ready 3000)
+          let bound := rowsOf rows cid
+          let createdIdx := firstIndexOf bound TraceRow.connectionCreated
+          let connectIdx := firstIndexOf bound TraceRow.connect
+          let createdFirst := match createdIdx, connectIdx with
+            | some created, some connect => decide (created < connect)
+            | _, _ => false
+          let connectRows := rows.filter TraceRow.connect
+          let otherRows := rows.filter (fun row => !(row.cid == cid))
+          let otherCommand := otherRows.any (fun row =>
+            row.connect || row.sub || row.msg || (row.pub).isSome ||
+              row.text == "->> [PONG]")
+          let onlyAccepted := connectRows.length == 1 &&
+            connectRows.all (fun row => row.cid == cid) && !otherCommand
+          let listenerOk ← tlsTaskIO (wssListenerLogged broker)
+          let bodyOk := message.payload.toByteArray == contractPayload
+          let subjectOk := String.fromUTF8? message.subject.toByteArray == some subject
+          pure (absentRelations ++ [
+            { name := "mtls-accepted-connect", holds := true,
+              detail := "the public Channel.connect returned the mTLS channel" },
+            { name := "mtls-accepted-exchange", holds := bodyOk && subjectOk,
+              detail := s!"the mTLS channel's MSG carried \
+{renderBytes message.payload.toByteArray} on \
+{repr (String.fromUTF8? message.subject.toByteArray)}; published \
+{renderBytes contractPayload} on {repr (some subject)}" },
+            { name := "mtls-wss-listener", holds := listenerOk,
+              detail := s!"the broker logged «Listening for websocket clients on \
+wss://127.0.0.1:{broker.port}» = {listenerOk}" },
+            { name := "mtls-connection-before-connect", holds := createdFirst,
+              detail := s!"on accepted connection {cid} the broker created the WebSocket \
+connection at index {createdIdx} and parsed CONNECT at index {connectIdx}" },
+            { name := "mtls-broker-only-accepted", holds := onlyAccepted,
+              detail := s!"the broker trace has {connectRows.length} CONNECT row(s), all on \
+connection {cid} = {connectRows.all (fun row => row.cid == cid)}; other connections carry \
+commands = {otherCommand}" } ])
+
+private def wss9TrustedBrokerScenario (broker : Broker) (serverCa : System.FilePath) :
+    Task.EAsync IO.Error (List C2Relation) := do
+  let config : Nats.Transport.LeanIn.Tls.Config :=
+    { caFile := some serverCa, insecureSkipVerify := false }
+  match ← connectWssConfig broker.port config "/" with
+  | .error error =>
+      pure [
+        { name := "trusted-default-false-accepted", holds := false,
+          detail := s!"the trusted WSS endpoint with insecureSkipVerify := false returned \
+{renderChannelError error}" },
+        { name := "trusted-default-false-exchange", holds := false,
+          detail := "no accepted trusted channel existed for the exchange" },
+        { name := "trusted-wss-trace", holds := false,
+          detail := "no accepted trusted connection reached the broker" } ]
+  | .ok channel =>
+      let subject := "l1a.wss9.trusted"
+      let exchange ← captureSelfExchange channel subject true
+      match exchange with
+      | .error message => do
+          closeBestEffort channel
+          pure [
+            { name := "trusted-default-false-accepted", holds := true,
+              detail := "the trusted WSS endpoint with insecureSkipVerify := false returned a \
+channel" },
+            { name := "trusted-default-false-exchange", holds := false,
+              detail := s!"the trusted exchange failed: {message}" },
+            { name := "trusted-wss-trace", holds := false,
+              detail := "the trusted exchange did not complete" } ]
+      | .ok (info, message) => do
+          closeQuietly "WSS9 trusted" channel
+          let cid := info.clientId.getD 0
+          let ready := fun (rows : List TraceRow) =>
+            let bound := rowsOf rows cid
+            bound.any TraceRow.connectionCreated && bound.any TraceRow.connect
+          let rows ← tlsTaskIO (pollTrace broker ready 3000)
+          let bound := rowsOf rows cid
+          let createdIdx := firstIndexOf bound TraceRow.connectionCreated
+          let connectIdx := firstIndexOf bound TraceRow.connect
+          let createdFirst := match createdIdx, connectIdx with
+            | some created, some connect => decide (created < connect)
+            | _, _ => false
+          let listenerOk ← tlsTaskIO (wssListenerLogged broker)
+          let bodyOk := message.payload.toByteArray == contractPayload
+          let subjectOk := String.fromUTF8? message.subject.toByteArray == some subject
+          pure [
+            { name := "trusted-default-false-accepted", holds := true,
+              detail := "the trusted WSS endpoint with insecureSkipVerify := false returned a \
+channel" },
+            { name := "trusted-default-false-exchange", holds := bodyOk && subjectOk,
+              detail := s!"the trusted channel's MSG carried \
+{renderBytes message.payload.toByteArray} on \
+{repr (String.fromUTF8? message.subject.toByteArray)}; published \
+{renderBytes contractPayload} on {repr (some subject)}" },
+            { name := "trusted-wss-trace", holds := listenerOk && createdFirst,
+              detail := s!"the broker logged its wss listener = {listenerOk} and created the \
+WebSocket connection at index {createdIdx} before CONNECT at index {connectIdx}" } ]
+
+private def runWss9 : IO UInt32 := do
+  if !(← checkC2OpenSsl "WSS9") then return 2
+  try
+    IO.FS.withTempDir fun dir => do
+      let (serverCa, serverCaKey) ← newTlsTestAuthority dir "wss9-server" "wss9-server-ca"
+      let (clientCa, clientCaKey) ← newTlsTestAuthority dir "wss9-client" "wss9-client-ca"
+      let (serverCert, serverKey) ← issueTlsTestLeaf dir "wss9-server-leaf"
+        serverCa serverCaKey "127.0.0.1" (serverLeafExt "DNS:localhost,IP:127.0.0.1")
+      let (clientCert, clientKey) ← issueTlsTestLeaf dir "wss9-client-leaf"
+        clientCa clientCaKey "wss9-client" clientLeafExt
+      let countingRels ← do
+        let hooks ← Runtime.Hooks.new
+        let clock := Runtime.Clock.live hooks
+        let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+        let (_, outcome) ← runOrCleanUp [stopRuntime "WSS9 counting"]
+          (runOnOwnerLoop executor
+            (ChannelPeers.TcpControlPeer.start 1 ByteArray.empty)
+            (fun countPeer => wss9CountingBody hooks clock countPeer
+              serverCa clientCert clientKey))
+        cleanUpSteps [stopRuntime "WSS9 counting"]
+        match outcome with
+        | .error error => throw (IO.userError s!"the counting-listener phase failed: {error}")
+        | .ok relations => pure relations
+      let mtlsFields :=
+        "    ca_file: \"" ++ clientCa.toString ++ "\"\n    verify: true\n"
+      let brokerRels ← withConfiguredWssBroker serverCert serverKey mtlsFields fun mtlsBroker =>
+        withConfiguredWssBroker serverCert serverKey "" fun trustedBroker => do
+          let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+          let phase : Task.EAsync IO.Error (List C2Relation) := do
+            let mtlsRels ← wss9MtlsBrokerScenario mtlsBroker serverCa clientCert clientKey
+            let trustedRels ← wss9TrustedBrokerScenario trustedBroker serverCa
+            pure (mtlsRels ++ trustedRels)
+          let outcome ← Runtime.run executor phase
+          stopRuntime "WSS9 broker"
+          match outcome with
+          | .error error => throw (IO.userError s!"the broker phase failed: {error}")
+          | .ok relations => pure relations
+      reportC2 "WSS9" (countingRels ++ brokerRels)
+  catch error =>
+    IO.eprintln s!"WSS9|setup|{error}"
+    (← IO.getStdout).flush
+    return 2
+
+/-! ## Negotiated TLS facts on the channel (`TLS14`)
+
+`TLS14` drives public `Channel.connect` across all four routes and reads
+`Channel.tlsFacts?` while the channel is open: `some { serverName, verified }`
+naming the effective verified server name after a `tls://` or `wss://`
+establishment (including a `serverName` override) and `none` for `tcp://` and
+`ws://`; a failed establishment returns no channel value. Every authority and
+leaf is generated into the run's temporary directory by the pinned OpenSSL;
+brokers listen on loopback only and are stopped before the selector returns. -/
+
+/-- Connect once through the public channel boundary, read `Channel.tlsFacts?`
+while the channel is open, close the channel, and report the expected facts. -/
+private def tls14ConnectFacts (name : String) (endpoint : Nats.Transport.LeanIn.Endpoint)
+    (expected : Option Nats.Transport.LeanIn.Tls.Facts) :
+    Task.EAsync IO.Error (List C2Relation) := do
+  match ← captureChannel (Nats.Transport.LeanIn.Channel.connect endpoint) with
+  | .error error =>
+      pure [ { name := name, holds := false,
+               detail := s!"the public Channel.connect returned {renderChannelError error}; \
+expected Channel.tlsFacts? = {repr expected}" } ]
+  | .ok channel => do
+      let observed := Nats.Transport.LeanIn.Channel.tlsFacts? channel
+      closeQuietly "TLS14" channel
+      pure [ { name := name, holds := observed == expected,
+               detail := s!"the public Channel.tlsFacts? returned {repr observed}; expected \
+{repr expected}" } ]
+
+/-- A failed establishment returns no channel value, so no facts are observable. -/
+private def tls14FailedFacts (name : String) (endpoint : Nats.Transport.LeanIn.Endpoint) :
+    Task.EAsync IO.Error (List C2Relation) := do
+  match ← captureChannel (Nats.Transport.LeanIn.Channel.connect endpoint) with
+  | .error (.tls (.connect message)) =>
+      pure [ { name := name, holds := message == chainRefusalTextC,
+               detail := s!"the public Channel.connect returned Error.tls (.connect \
+{repr message}) and no channel value; expected Error.tls (.connect \
+{repr chainRefusalTextC})" } ]
+  | .error error =>
+      pure [ { name := name, holds := false,
+               detail := s!"the public Channel.connect returned {renderChannelError error}; \
+expected Error.tls (.connect {repr chainRefusalTextC}) and no channel value" } ]
+  | .ok _ =>
+      pure [ { name := name, holds := false,
+               detail := "the public Channel.connect returned a channel for an unrelated trust \
+anchor" } ]
+
+/-- Run one TLS14 connection case against a freshly started loopback broker. -/
+private def runTls14Case (tag scheme : String) (certFile keyFile : System.FilePath)
+    (body : Broker → Task.EAsync IO.Error (List C2Relation)) :
+    IO (List C2Relation) := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← withBroker scheme certFile keyFile fun broker =>
+    Runtime.run executor (body broker)
+  stopRuntime tag
+  match outcome with
+  | .error error => throw (IO.userError s!"{tag}: {error}")
+  | .ok relations => pure relations
+
+/-- The `tls-facts` selector: TLS14 negotiated TLS facts on `Channel.tlsFacts?`. -/
+private def runTls14 : IO UInt32 := do
+  if !(← checkC2OpenSsl "TLS14") then return 2
+  try
+    IO.FS.withTempDir fun dir => do
+      let (caCert, caKey) ← newTlsTestAuthority dir "tls14" "tls14-server-ca"
+      let (otherCaCert, _) ← newTlsTestAuthority dir "tls14-other" "tls14-other-ca"
+      let (defaultCert, defaultKey) ← issueTlsTestLeaf dir "tls14-default-leaf"
+        caCert caKey "localhost" (serverLeafExt "DNS:localhost,IP:127.0.0.1")
+      let (overrideCert, overrideKey) ← issueTlsTestLeaf dir "tls14-override-leaf"
+        caCert caKey "nats.test.invalid" (serverLeafExt "DNS:nats.test.invalid")
+      let defaultConfig : Nats.Transport.LeanIn.Tls.Config := { caFile := some caCert }
+      let overrideConfig : Nats.Transport.LeanIn.Tls.Config :=
+        { caFile := some caCert, serverName := some "nats.test.invalid" }
+      let defaultFacts : Option Nats.Transport.LeanIn.Tls.Facts :=
+        some { serverName := "127.0.0.1", verified := true }
+      let overrideFacts : Option Nats.Transport.LeanIn.Tls.Facts :=
+        some { serverName := "nats.test.invalid", verified := true }
+      let tlsRels ← runTls14Case "TLS14 tls" "tls" defaultCert defaultKey fun broker =>
+        tls14ConnectFacts "facts-tls"
+          (.tls "127.0.0.1" broker.port defaultConfig 65536) defaultFacts
+      let wssRels ← runTls14Case "TLS14 wss" "wss" defaultCert defaultKey fun broker =>
+        tls14ConnectFacts "facts-wss"
+          (.wss "127.0.0.1" broker.port defaultConfig "/" 65536) defaultFacts
+      let tlsOverrideRels ← runTls14Case "TLS14 tls override" "tls"
+          overrideCert overrideKey fun broker =>
+        tls14ConnectFacts "facts-tls-override"
+          (.tls "127.0.0.1" broker.port overrideConfig 65536) overrideFacts
+      let wssOverrideRels ← runTls14Case "TLS14 wss override" "wss"
+          overrideCert overrideKey fun broker =>
+        tls14ConnectFacts "facts-wss-override"
+          (.wss "127.0.0.1" broker.port overrideConfig "/" 65536) overrideFacts
+      let tcpRels ← runTls14Case "TLS14 tcp" "tcp" "" "" fun broker =>
+        tls14ConnectFacts "facts-tcp-none" (.tcp "127.0.0.1" broker.port 65536) none
+      let wsRels ← runTls14Case "TLS14 ws" "ws" "" "" fun broker =>
+        tls14ConnectFacts "facts-ws-none"
+          (.ws "127.0.0.1" broker.port "/" 65536) none
+      let failedRels ← runTls14Case "TLS14 failed" "tls" defaultCert defaultKey fun broker =>
+        tls14FailedFacts "facts-failed-no-channel"
+          (.tls "127.0.0.1" broker.port { caFile := some otherCaCert } 65536)
+      reportC2 "TLS14"
+        (tlsRels ++ wssRels ++ tlsOverrideRels ++ wssOverrideRels ++ tcpRels ++
+          wsRels ++ failedRels)
+  catch error =>
+    IO.eprintln s!"TLS14|setup|{error}"
+    (← IO.getStdout).flush
+    return 2
+
+private def worstExitCode (a b : UInt32) : UInt32 :=
+  if a == 2 || b == 2 then 2
+  else if a == 1 || b == 1 then 1
+  else 0
+
+/-- The `tls-mtls` selector: TLS10 accepted/absent-certificate mTLS and TLS11
+client-identity configuration refusals. -/
+private def runTlsMtls : IO UInt32 := do
+  let first ← runTls10
+  let second ← runTls11
+  pure (worstExitCode first second)
+
 end NatsTransportLeanInTest.ContractChannel
 
 open NatsTransportLeanInTest.ContractChannel
@@ -6056,6 +7896,11 @@ def main (args : List String) : IO UInt32 :=
   | ["tls6"] => runTls6
   | ["tls7"] => runTls7
   | ["tls8"] => runTls8
+  | ["tls-mtls"] => runTlsMtls
+  | ["tls-server-name"] => runTls12
+  | ["tls-insecure-refused"] => runTls13
+  | ["tls-facts"] => runTls14
+  | ["tls-reload"] => runTls15
   | ["ws1"] => runWs1
   | ["ws2"] => runWs2
   | ["ws3"] => runWs3
@@ -6071,6 +7916,8 @@ def main (args : List String) : IO UInt32 :=
   | ["wss1"] => runWss1
   | ["wss2"] => runWss2
   | ["wss3"] => runWss3
+  | ["wss-server-name"] => runWss8
+  | ["wss-mtls"] => runWss9
   | ["can5"] => runCan5
   | ["lbc1tcp"] => runLbc1Tcp
   | ["lbc1tls"] => runLbc1Tls

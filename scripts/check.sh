@@ -8,8 +8,11 @@
 # service scenarios (JS1–JS4); the queue scenario (JQ1); the push-window
 # scenarios (PW1 and PW1-CAP); the service-micro scenarios (SM1–SM7); and the
 # dead-letter scenarios (JDP1–JDP3). In the slow set it runs the
-# transport-leanin channel and client TLS and `wss://` selectors, the service
-# `tls` selector and the channel `wsf` framing probe.
+# transport-leanin channel and client TLS and `wss://` selectors — including the
+# client certificate/key and server-name configuration, insecure-skip-verify
+# refusal, negotiated TLS facts, certificate reload and the `tls_required`
+# plaintext refusal — the service `tls` selector and the channel `wsf` framing
+# probe.
 #
 # The auth-nkey live script generates its own operator and account credentials
 # with `nats auth` and starts its own brokers, so the gate needs `natscli` but
@@ -26,9 +29,11 @@
 # rather than derived. The plain TCP and WebSocket channel and client
 # selectors, the service and dispatch selectors and the broker-backed JetStream
 # selectors are in the default set; the channel and client TLS and `wss://`
-# selectors, the service `tls` selector and the channel `wsf` framing probe are
-# in the slow set. The LeanIn source is the flake's pinned input, and the
-# package's own `.lake` fetches the same revision.
+# selectors — including client certificate/key and server-name configuration,
+# insecure-skip-verify refusal, negotiated TLS facts, certificate reload and the
+# `tls_required` plaintext refusal — the service `tls` selector and the channel
+# `wsf` framing probe are in the slow set. The LeanIn source is the flake's
+# pinned input, and the package's own `.lake` fetches the same revision.
 #
 # The slow set generates temporary certificates and starts real brokers or
 # test-controlled loopback peers, so it is not part of the default gate. Set
@@ -289,14 +294,14 @@ live "examples/jetstream-dlq: the dedupe store evicts at its bound without distu
 
 if [[ "${NATS_LEAN_SLOW:-0}" == "1" ]]; then
   step "packages/transport-leanin: channel TLS and WebSocket checks"
-  for selector in tls1 lbc1tls lbc2tls lbc1wss lbc2wss lbc4wss wss1 wss2 wss3 wsf; do
+  for selector in tls1 lbc1tls lbc2tls lbc1wss lbc2wss lbc4wss wss1 wss2 wss3 wsf tls-mtls tls-server-name tls-insecure-refused tls-facts tls-reload wss-server-name wss-mtls; do
     step "packages/transport-leanin: channel $selector"
     (cd packages/transport-leanin \
       && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-channel "$selector")
   done
 
   step "packages/transport-leanin: client TLS and WebSocket checks"
-  for selector in tls wss; do
+  for selector in tls wss tls-required connection-tls-facts client-tls-config client-wss-config; do
     step "packages/transport-leanin: client $selector"
     (cd packages/transport-leanin \
       && unset NATS_LEANIN_C4_TEST_MODE \
@@ -308,6 +313,6 @@ if [[ "${NATS_LEAN_SLOW:-0}" == "1" ]]; then
     && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-service tls)
 
 else
-  printf '== slow contracts (NATS_LEAN_SLOW=1 to run): LeanIn channel TLS/WSS and wsf, client tls/wss, and service tls selectors\n'
+  printf '== slow contracts (NATS_LEAN_SLOW=1 to run): LeanIn channel TLS/WSS (including mTLS, server-name override, insecure-skip-verify refusal, TLS facts, certificate reload) and wsf, client tls/wss (including tls-required, connection TLS facts, TLS/WSS configuration), and service tls selectors\n'
   printf '   run NATS_LEAN_SLOW=1 %s (or scripts/check-slow.sh) to include it\n' "$0"
 fi

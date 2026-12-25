@@ -222,9 +222,17 @@ view; its pinned RFC 6455 contracts are sc-http-lean's `Http/WebSocket/*`,
 `packages/websocket-leanin/check/*` and `tests/websocket/*`. The direct-TLS
 route reads the server's plaintext `INFO` and upgrades that same socket, and
 `wss://` verifies TLS before sending its Upgrade. `NatsTransport/LeanIn/WebSocket.lean`
-is a thin adapter: it maps the endpoint/TLS configuration onto
-`WebSocketLeanin.Config` (`clientKind := .pinned`, `caFile` from the endpoint,
-8 MiB message bound, 65,536 fragments, and the W3 knobs `writeQueue`,
+is a thin adapter: it validates a `.wss` endpoint's `Tls.Config` before any dial
+(a refusal is `ConnectError.tls` with the typed `Tls.Error`), maps the
+endpoint/TLS configuration onto `WebSocketLeanin.Config` and its
+`TransportLeanin.Config` (`clientKind := .pinned`; `caFile`, `clientCertFile`
+and `clientKeyFile` from the endpoint mapped to `caFile`,
+`tlsClientCertFile` and `tlsClientKeyFile`; for a `serverName` override the URL
+authority is the effective server name and the wrapped resolver reaches the
+endpoint host, which makes the interim Upgrade `Host` authority the effective
+name — sc-http-lean #248 tracks a first-class override distinct from URL
+authority and supersedes the workaround; 8 MiB message bound, 65,536 fragments,
+and the W3 knobs `writeQueue`,
 `outboundFragmentBytes`, `maxOutboundMessageBytes`, `socketWriteChunkBytes`
 defaulting to `writeFrameBytes` 1 MiB with `0` falling back, and `closeTimeout`
 defaulting to `none`), validates the target before any dial, opens one
@@ -250,9 +258,10 @@ loop and `closeLock` then `writeLock` for close/abort, reads through
 orders close stop-read → await settlement → `Socket.close`, and refuses text
 frames on the binary route as non-fatal `.protocol`. The
 direct-TLS route's decisions are the package's `Tls.lean` over the directly
-required `sc_tls` v0.9.0 session's OpenSSL bridge, and `wss://` passes its
-`caFile` into `WebSocketLeanin`/`TransportLeanin`, which drives the same shared
-`sc_tls` v0.9.0 session; no carrier keeps a second OpenSSL bridge.
+required `sc_tls` v0.9.0 session's OpenSSL bridge, and `wss://` maps its
+`caFile`, client certificate/key pair and server-name resolver into
+`WebSocketLeanin`/`TransportLeanin`, which drives the same shared `sc_tls`
+v0.9.0 session; no carrier keeps a second OpenSSL bridge.
 Each NATS-using worker owns one connection: `Connection.startOn` starts it on
 that worker's executor (`tcp`/`tls` through `Runtime.connectPinned`, `ws`/`wss`
 through the worker-lane compiled owner/reader machines with a pinned
@@ -299,8 +308,28 @@ is unsupported because the view's retained suffix is not drained by
 the verified TLS stream and `Tls.readPrefaceOn` reads the direct-TLS plaintext
 preface over the same handle and transport, while `Tls.start`,
 `Tls.readPreface` and `Tls.readPrefaceUntil` stay `PinnedClient` wrappers.
-`Config.caFile` adds a PEM trust anchor to the system roots, the caller's host is
-the name the certificate must carry, and no configuration skips verification.
+`Tls.Config` carries `caFile` (an additional PEM trust anchor beside the system
+roots), `clientCertFile` and `clientKeyFile` (an optional certificate/key pair
+presented for mTLS when the peer asks), `serverName` (the identity verified and
+sent as SNI, defaulting to the endpoint host) and `insecureSkipVerify := false`.
+`Config.validate` refuses `insecureSkipVerify := true`, an unpaired client
+certificate/key, or an empty/whitespace/control `serverName` with typed
+`Tls.Error` constructors before any connection or TLS byte. Verification is
+mandatory: pinned `sc_tls` v0.9.0 is fail-closed and exposes no verification-off
+hook (sc-tls-lean #26 tracks the client verification-policy hook), and no
+configuration path disables verification. The certificate, key and CA files are
+read when a new `sc_tls` session is created, so a new connection or reconnect
+(and each `wss://` dial through `TransportLeanin`) observes rotated files while
+an established session keeps its loaded identity. `Channel.tlsFacts?` and
+`Connection.tlsFacts?` report `Tls.Facts { serverName, verified := true }` for
+an attached verified `tls://`/`wss://` carrier and `none` for `tcp://`/`ws://`,
+while no TLS carrier is attached (including during recovery) and after the
+connection's terminal end; `verified` is derived from mandatory-verification
+`sc_tls` handshake completion rather than an independently observed flag
+(sc-tls-lean #27). A plain `tcp://` connection whose server's `INFO` sets
+`tls_required` is refused as `ConnectionError.handshake .tlsRequired` on the
+core's existing path, with no `CONNECT` written (pinned by the `tls-required`
+selector, C23).
 The core itself speaks no TLS. It records the carrier's verified-TLS fact and
 refuses a server `INFO` that demands TLS only when the carrier did not
 establish it (`Nats/Connection.lean:361`), so a direct TLS listener and a
@@ -321,10 +350,14 @@ transport's bounded writer holds them — and nothing there opens a socket or
 reads a clock. The package's observed broker evidence is the channel, client,
 service, dispatch and JetStream drivers over a loopback `nats-server` 2.15.3
 and controlled loopback peers. Its slow set adds the channel direct-TLS and
-`wss://` selectors, the client `tls`/`wss` selectors including the ported
-TLS2/3/5/8/9 relations, the service `tls` selector and the channel `wsf`
-framing probe; these are observations of that build, those peers and those
-fixtures, not a promise about other versions, proxies or trust stores. In the
+`wss://` selectors (including `tls-mtls`, `tls-server-name`,
+`tls-insecure-refused`, `tls-facts`, `tls-reload`, `wss-server-name` and
+`wss-mtls`), the client `tls`/`wss` selectors including the ported
+TLS2/3/5/8/9 relations and the new `tls-required`, `connection-tls-facts`,
+`client-tls-config` and `client-wss-config` selectors, the service `tls`
+selector and the channel `wsf` framing probe; these are observations of that
+build, those peers and those fixtures, not a promise about other versions,
+proxies or trust stores. In the
 core package, the responder's serving `IO` lives in a transport-neutral runtime
 `Nats/Service/Runtime.lean:1-459` and in a handler's `respond` field; that
 runtime is outside `Nats.lean`'s import graph (`Nats.lean:10-35`). No package
@@ -607,14 +640,22 @@ accounting and the focused `ws3`/`ws18`–`ws25` selectors (`ws23`, `ws24` and
 write/send scenarios) do not enter the default gate counts.
 The slow set under
 `scripts/check-slow.sh` (`NATS_LEAN_SLOW=1`) is LeanIn's channel and client TLS
-and `wss://` selectors, the service `tls` selector and the channel `wsf` framing
-probe. The service `failure` selector also carries C13, the five service routes
-over a loopback `ws://` websocket listener, and the slow `tls` selector carries
-WS2, the same five routes over a loopback `wss://` TLS websocket listener, beside
-the unchanged TLS7 rows. The LeanIn boundary's observed coverage is the channel `tls1`–`tls8`,
-`wss1`–`wss3` and `wsf` selectors, the client `tls`/`wss` selectors including
-the ported TLS2/3/5/8/9 relations, and the service `tls` selector; channel WSS2
-passes with the exact TLS refusal `the server's certificate chain did not
+and `wss://` selectors, including the channel `tls-mtls`, `tls-server-name`,
+`tls-insecure-refused`, `tls-facts`, `tls-reload`, `wss-server-name` and
+`wss-mtls` selectors and the client `tls-required`, `connection-tls-facts`,
+`client-tls-config` and `client-wss-config` selectors, the service `tls` selector
+and the channel `wsf` framing probe. The service `failure` selector also carries
+C13, the five service routes over a loopback `ws://` websocket listener, and the
+slow `tls` selector carries WS2, the same five routes over a loopback `wss://`
+TLS websocket listener, beside the unchanged TLS7 rows. The LeanIn boundary's
+observed coverage is the channel `tls1`–`tls8`, `wss1`–`wss3` and `wsf`
+selectors, the channel `tls-mtls` (TLS10–TLS11), `tls-server-name` (TLS12),
+`tls-insecure-refused` (TLS13), `tls-facts` (TLS14), `tls-reload` (TLS15),
+`wss-server-name` (WSS8) and `wss-mtls` (WSS9) selectors, the client
+`tls`/`wss` selectors including the ported TLS2/3/5/8/9 relations and the new
+`client-tls-config` (C25), `client-wss-config` (C26), `tls-required` (C23) and
+`connection-tls-facts` (C24) selectors, and the service `tls` selector; channel
+WSS2 passes with the exact TLS refusal `the server's certificate chain did not
 verify`, and the untrusted connection receives no Upgrade. TLS2/3/5 are kept-as
 and ported, TLS7 is ported to the service driver, and TLS8/9 are ported with the
 `.transport` nested-cause category rename. The default gate and `nix flake
@@ -916,8 +957,9 @@ the later ones build on the earlier ones.
    `packages/transport-leanin`. It builds over LeanIn's TCP carrier, pinned to
    the `v0.34.0` release (`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`), with its
    own `Tls.lean` over the directly required `sc_tls` v0.9.0 session for direct
-   `tls://`, and `wss://` passes its `caFile` to sc-http-lean's
-   `TransportLeanin`, which drives the same shared `sc_tls` v0.9.0 session
+   `tls://`, and `wss://` maps its `caFile`, client certificate/key pair and
+   server-name resolver to sc-http-lean's `TransportLeanin`, which drives the
+   same shared `sc_tls` v0.9.0 session
    (`flake.lock` reads back `narHash`
    `sha256-oKPMT2TZASCy22XdjVZKJT50BmMJaFegE943k+SwqGA=`, `lastModified`
    `1798128037`); its
@@ -975,7 +1017,7 @@ the later ones build on the earlier ones.
    ordinary end of stream for NATS reconnect while malformed frames stay
    protocol failures. Both pin moves are compile-cone source-compatible with no
    source migration and no compatibility shim: `WebSocketLeanin` and
-   `TransportLeanin.Config`/`Error` are unchanged, as is the client
+   `TransportLeanin.Config`/`Error` are unchanged, as is sc_tls's client
    `Tls.Session`/`Tls.Config`/`Tls.Error`/`Tls.Handshake` API. Available and
    not adopted, deferred migrations: sc-http-lean v0.29.0's H2 non-retaining
    client streaming (#240, `TransportLeanin` client streaming with
@@ -987,16 +1029,27 @@ the later ones build on the earlier ones.
    (`Http/WebSocket/*`, `packages/websocket-leanin/check/*`,
    `tests/websocket/*`); the NATS-visible adapter contracts are `ws1`, `ws2`,
    `ws4`, `ws18`–`ws25` (`ws23`/`ws24`/`ws25` focused non-default), `wsf`,
-   `lbc*ws/wss`, `l1c1`–`l1c4`, `can5`, `wss1`–`wss3`
-   and the client/service ws/wss selectors.
-   `Config.caFile` adds a PEM trust anchor to the system roots and no
-   configuration skips verification. A listener that requires TLS announces
+   `lbc*ws/wss`, `l1c1`–`l1c4`, `can5`, `wss1`–`wss3`, `wss-server-name`,
+   `wss-mtls` and the client/service ws/wss selectors.
+   `Tls.Config` adds the client identity pair and the `serverName` override to
+   `caFile`; verification is mandatory, and `insecureSkipVerify := true` is
+   refused typed before any connection or TLS byte (pinned `sc_tls` v0.9.0
+   exposes no verification-off hook; sc-tls-lean #26). `Tls.Facts` reports the
+   effective server name and `verified := true` for attached `tls://`/`wss://`
+   carriers (`verified` derived from mandatory-verification handshake completion,
+   sc-tls-lean #27); the certificate, key and CA files are read per new session.
+   A listener that requires TLS announces
    `tls_required:true` in its `INFO`; the client accepts that greeting because
-   its carrier is verified, and its `CONNECT` declares `tls_required:true`. The
-   slow evidence covers the channel `tls1`–`tls8` and `wss1`–`wss3` selectors,
-   the `wsf` framing probe, the client `tls`/`wss` selectors with the ported
-   TLS2/3/5/8/9 relations, and the service `tls` selector (TLS7 plus the WS2
-   wss service routes). TLS2/3/5 are kept-as
+   its carrier is verified, and its `CONNECT` declares `tls_required:true`. A
+   plaintext carrier that meets that greeting is refused as
+   `ConnectionError.handshake .tlsRequired` (the `tls-required` selector, C23).
+   The slow evidence covers the channel `tls1`–`tls8` and `wss1`–`wss3`
+   selectors, `wsf`, the new channel `tls-mtls`, `tls-server-name`,
+   `tls-insecure-refused`, `tls-facts`, `tls-reload`, `wss-server-name` and
+   `wss-mtls` selectors, the client `tls`/`wss` selectors with the ported
+   TLS2/3/5/8/9 relations and the new `tls-required`, `connection-tls-facts`,
+   `client-tls-config` and `client-wss-config` selectors, and the service `tls`
+   selector (TLS7 plus the WS2 wss service routes). TLS2/3/5 are kept-as
    and ported, TLS7 is ported to the service driver, and TLS8/9 are ported with
    the `.transport` nested-cause category rename. The repository's
    `scripts/check.sh` builds its five contract drivers and runs a partial
@@ -1010,9 +1063,10 @@ the later ones build on the earlier ones.
    pruned with the hand-written RFC 6455 pump. The LeanIn client retries an
    established loss and replays retained state on every carrier it builds, and
    its `reconnect-replay` selector covers all four of its carriers. The phase is
-   not closed: no dev machine has reached a cluster through `wss`, client
-   certificates (mTLS) are not in the tree, and no direct-TLS or `wss://`
-   observation covers a general server, proxy or trust store.
+   not closed: no dev machine has reached a cluster through `wss`, and no
+   direct-TLS or `wss://` observation covers a general server, proxy or trust
+   store; client certificates (mTLS) are covered by loopback contracts against
+   `nats-server` 2.15.3 and controlled peers, not beyond them.
 
 The JetStream runtime is built on plain NATS, after these four phases rather than
 as a replacement for them: a client has to carry ordinary messages first.

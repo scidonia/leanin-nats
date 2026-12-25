@@ -36,9 +36,20 @@ observable contracts record what the stream reports — a chain refusal, a name 
 truncation — and they do not prove that OpenSSL verified a chain or matched a name; that is the trusted base's
 job, and the module records it here rather than implying the tests establish it.
 
-**Verification has no off switch.** The session requires a peer certificate and TLS 1.2 or later, verifies the
-configured name (an IP literal as an address, a host name as a host name and also as SNI), and refuses the
-handshake when any of those fails. `Config` has no field that disables any of it.
+**Verification is mandatory and the switch to disable it is refused.** The session requires a peer certificate
+and TLS 1.2 or later, verifies the configured name (an IP literal as an address, a host name as a host name and
+also as SNI), and refuses the handshake when any of those fails. `Config.insecureSkipVerify` defaults to
+`false`; setting it to `true` is refused by `Config.validate` with the typed `Error.insecureSkipVerify` before
+any session is opened or any TLS byte is produced. Pinned `sc_tls` v0.9.0 is fail-closed and exposes no
+verification-off hook (sc-tls-lean #26 tracks a client verification policy hook), so the adapter refuses the
+request instead of silently ignoring it, and no configuration path disables verification.
+
+**Client identity and the effective server name.** `clientCertFile` and `clientKeyFile` are supplied as a pair;
+the session loads them when it is created and presents the certificate when the peer asks for one. When
+`serverName` is set it is the identity the certificate is verified against and sent as SNI, while the
+endpoint host remains what the caller dials. The certificate and key files, and `caFile`, are read when a new
+session is created — a new connection or a reconnect observes rotated files, while an established session
+keeps the identity it loaded until it is closed.
 
 **The trust set, exactly.** The store is loaded in two steps, and this is OpenSSL's own default-path semantics
 rather than a second policy layered on it: `SSL_CTX_set_default_verify_paths` loads the platform's default
@@ -88,14 +99,32 @@ namespace Nats.Transport.LeanIn.Tls
 abbrev NetError := LeanIn.Net.Error
 
 /-- **The trust decision.** `caFile` is an additional PEM trust anchor beside the platform store, or `none`
-for the platform store alone. There is no field that skips verification. -/
+for the platform store alone. Verification is mandatory: `insecureSkipVerify := true` is refused by
+`Config.validate` with `Error.insecureSkipVerify` before any connection or TLS byte, because pinned
+`sc_tls` v0.9.0 exposes no verification-off hook (sc-tls-lean #26). The client certificate/key pair and the
+server-name override are validated by `Config.validate`; the certificate files and `caFile` are read whenever
+a new session is created. -/
 structure Config where
   /-- The CA bundle to add to the platform trust store, or `none` for the platform store alone. -/
   caFile : Option System.FilePath := none
+  /-- The PEM client certificate presented for mTLS, supplied together with `clientKeyFile`. -/
+  clientCertFile : Option System.FilePath := none
+  /-- The PEM private key matching `clientCertFile`, supplied together with it. -/
+  clientKeyFile : Option System.FilePath := none
+  /-- The identity the peer certificate is verified against and sent as SNI, or `none` to verify the
+  endpoint host. -/
+  serverName : Option String := none
+  /-- Whether to skip server certificate verification. Defaults to `false`, which keeps mandatory
+  verification. Setting it to `true` is refused by `Config.validate` with `Error.insecureSkipVerify`
+  before any connection or TLS byte: pinned `sc_tls` v0.9.0 offers no verification-off hook
+  (sc-tls-lean #26 tracks a client verification policy hook), so the switch is refused rather than
+  silently ignored. -/
+  insecureSkipVerify : Bool := false
   deriving Inhabited
 
 /-- **Why a TLS connection failed.** `connect` is an establishment failure, `timeout` an expired handshake or
-preface deadline, and `io` the carrier below. -/
+preface deadline, `io` the carrier below, and the three config-refusal constructors report a `Config` that
+`Config.validate` refuses before any session or TLS byte is produced. -/
 inductive Error where
   /-- Establishment failed; the message is the session's description. -/
   | connect (message : String)
@@ -103,6 +132,72 @@ inductive Error where
   | timeout
   /-- The carrier below failed; the message is that carrier's description. -/
   | io (message : String)
+  /-- `insecureSkipVerify := true` was requested; pinned `sc_tls` v0.9.0 always verifies the server
+  (sc-tls-lean #26 tracks a verification policy hook). -/
+  | insecureSkipVerify
+  /-- Exactly one of `clientCertFile` and `clientKeyFile` was supplied; the pair is required. -/
+  | clientIdentityPair
+  /-- `serverName` is empty or contains whitespace or a control character. -/
+  | invalidServerName
+  deriving Repr, BEq, DecidableEq
+
+/-- A package `Tls.Error` in words. The three configuration refusals carry the exact contract wording;
+the stage constructors keep the wording of the stage that produced them. -/
+def Error.message : Error → String
+  | .connect message => message
+  | .timeout => "the TLS stage did not complete within its deadline"
+  | .io message => message
+  | .insecureSkipVerify =>
+      "the insecure-skip-verify switch is not supported: the pinned TLS session always verifies the server certificate and name"
+  | .clientIdentityPair =>
+      "the TLS client certificate and private key must be supplied together"
+  | .invalidServerName =>
+      "the TLS server-name override must not be empty or contain whitespace or control characters"
+
+/-- The effective identity the peer certificate is verified against: `serverName` when set, otherwise the
+endpoint host. The endpoint host remains the TCP dial host; this name applies to TLS verification and SNI. -/
+def Config.effectiveServerName (config : Config) (endpointHost : String) : String :=
+  config.serverName.getD endpointHost
+
+private def serverNameCharOk (c : Char) : Bool :=
+  let n := c.toNat
+  !c.isWhitespace && !(n < 0x20) && !(0x7f ≤ n && n ≤ 0x9f)
+
+/-- Refuse a configuration shape the adapter cannot honour, in a fixed order before any session is opened
+or TLS byte produced: `insecureSkipVerify = true` first, then a client certificate/key pair with only one
+side supplied, then a `serverName` that is empty or contains whitespace or a control (including NUL)
+character. Malformed, unreadable or mismatched client files are left to `sc_tls`'s own typed setup
+refusals. -/
+def Config.validate (config : Config) : Except Error Unit :=
+  if config.insecureSkipVerify then
+    .error .insecureSkipVerify
+  else if config.clientCertFile.isSome != config.clientKeyFile.isSome then
+    .error .clientIdentityPair
+  else
+    match config.serverName with
+    | some name =>
+        if name.isEmpty || !name.toList.all serverNameCharOk then
+          .error .invalidServerName
+        else
+          .ok ()
+    | none => .ok ()
+
+/-- The negotiated TLS facts the client observed on an established carrier.
+
+`serverName` is the effective identity the certificate was verified against — `Config.serverName` when set,
+otherwise the endpoint host. `verified = true` means verification was enforced and the pinned `sc_tls`
+handshake completed; `insecureSkipVerify` is refused, so no path disables verification. It is derived from
+the pinned `sc_tls` v0.9.0 mandatory-verification handshake-completion contract, not an independently
+observed flag: `sc_tls` v0.9.0 exposes no verified-flag query (sc-tls-lean #27 tracks client negotiated TLS
+facts), and it does not claim the peer accepted our client identity or that a test proved OpenSSL's
+verification. -/
+structure Facts where
+  /-- The effective server name the peer certificate was verified against. -/
+  serverName : String
+  /-- Whether verification was enforced and the `sc_tls` handshake completed. Derived from the pinned
+  mandatory-verification handshake completion (sc_tls v0.9.0 exposes no verified-flag query;
+  sc-tls-lean #27), not an independently observed flag. -/
+  verified : Bool
   deriving Repr, BEq, DecidableEq
 
 /-! ## Plumbing -/
@@ -182,10 +277,16 @@ private def carrierClose (i : Impl) : LeanIn.Task.EAsync NetError Unit :=
   i.carrier.close
 
 /-- **A verified TLS stream.** The shared session and the pump's locks stay private; a caller reads plaintext,
-writes buffers, selects on input, and closes the stream. -/
+writes buffers, selects on input, reads the negotiated facts, and closes the stream. -/
 structure Stream where
   private mk ::
   private impl : Impl
+  /-- The negotiated facts recorded once the handshake completed. -/
+  private facts : Facts
+
+/-- The negotiated TLS facts observed on this established stream: the effective server name and
+`verified = true`, derived from the mandatory-verification `sc_tls` handshake completion. -/
+def Stream.tlsFacts (t : Stream) : Facts := t.facts
 
 /-- One pump step, after any ciphertext it produced has been sent. -/
 private inductive PumpStep where
@@ -980,6 +1081,8 @@ private def failEstablishment {α : Type} {β : Type}
       | .connect message => throw (.connect (message ++ suffix))
       | .io message => throw (.io (message ++ suffix))
       | .timeout => throw (.io ("the handshake deadline expired" ++ suffix))
+      | .insecureSkipVerify | .clientIdentityPair | .invalidServerName =>
+          throw (.connect (Error.message original ++ suffix))
 
 /-- The establishment sequence, on a clock the caller selects. Production `start` passes `Clock.live`, so the
 production entry keeps building its live clock exactly as before; the test-only entry in `Tls.Testing` passes a
@@ -989,33 +1092,43 @@ private def establish {α : Type} (transport : LeanIn.Net.Transport α) (handle 
     (host : String) (config : Config)
     (clockOf : LeanIn.Runtime.Hooks → LeanIn.Runtime.Clock)
     (timeout : Std.Time.Millisecond.Offset) : LeanIn.Task.EAsync Error Stream := do
-  let caFile := config.caFile.map toString
-  let sessionConfig : _root_.Tls.Config := { host := host, caFile := caFile, alpn := #[] }
-  match ← liftIO (_root_.Tls.Session.new sessionConfig) with
-  | Except.error e =>
-      failEstablishment transport handle (.connect (failureText host e))
-  | Except.ok session =>
-      let hooks ← liftIO LeanIn.Runtime.Hooks.new
-      let clock := clockOf hooks
-      let stop ← liftIO neverStop
-      let i ← liftIO (newImpl transport handle session host hooks clock stop)
-      let budget := if timeout.toInt <= 0 then 0 else timeout.toInt.toNat
-      let deadline ← liftIO do return (← IO.monoMsNow) + budget
-      match (← capture (handshakeLoop i deadline) : Except Error Unit) with
-      | Except.ok () =>
-          let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (runPump i))
-          return ⟨i⟩
-      | Except.error e =>
-          liftIO (takeDown i)
-          failEstablishment transport handle e
+  match config.validate with
+  | .error error => failEstablishment transport handle error
+  | .ok () =>
+    let serverName := config.effectiveServerName host
+    let sessionConfig : _root_.Tls.Config :=
+      { host := serverName
+        caFile := config.caFile.map toString
+        clientCertFile := config.clientCertFile.map toString
+        clientKeyFile := config.clientKeyFile.map toString
+        alpn := #[] }
+    match ← liftIO (_root_.Tls.Session.new sessionConfig) with
+    | Except.error e =>
+        failEstablishment transport handle (.connect (failureText serverName e))
+    | Except.ok session =>
+        let hooks ← liftIO LeanIn.Runtime.Hooks.new
+        let clock := clockOf hooks
+        let stop ← liftIO neverStop
+        let i ← liftIO (newImpl transport handle session serverName hooks clock stop)
+        let budget := if timeout.toInt <= 0 then 0 else timeout.toInt.toNat
+        let deadline ← liftIO do return (← IO.monoMsNow) + budget
+        match (← capture (handshakeLoop i deadline) : Except Error Unit) with
+        | Except.ok () =>
+            let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (runPump i))
+            return ⟨i, { serverName := serverName, verified := true }⟩
+        | Except.error e =>
+            liftIO (takeDown i)
+            failEstablishment transport handle e
 
 /-- **Upgrade an already-connected carrier handle to a verified TLS stream.**
 
-`host` is the identity the peer's certificate must carry — an IP literal is matched as an address, a host name as
-a host name and sent as SNI. `timeout` bounds the whole handshake, including the reads it waits on. The adapter
-drives the session over the supplied `LeanIn.Net.Transport` dictionary for `handle` and owns the handle from
-establishment on; the caller must not use it again. A failed establishment closes the handle and leaves no session
-behind. -/
+`host` is the endpoint host; the effective identity the peer's certificate must carry is
+`config.effectiveServerName host` — an IP literal is matched as an address, a host name as a host name and sent
+as SNI. The configuration is validated before any session is opened: a refused configuration closes the handle
+and returns the typed refusal with no TLS byte. `timeout` bounds the whole handshake, including the reads it
+waits on. The adapter drives the session over the supplied `LeanIn.Net.Transport` dictionary for `handle` and
+owns the handle from establishment on; the caller must not use it again. A failed establishment closes the
+handle and leaves no session behind. -/
 def startOn {α : Type} (transport : LeanIn.Net.Transport α) (handle : α) (host : String)
     (config : Config := {})
     (timeout : Std.Time.Millisecond.Offset := 10000) : LeanIn.Task.EAsync Error Stream :=
@@ -1023,11 +1136,13 @@ def startOn {α : Type} (transport : LeanIn.Net.Transport α) (handle : α) (hos
 
 /-- **Upgrade an already-connected `LeanIn.Net.Tcp.PinnedClient` to a verified TLS stream.**
 
-`host` is the identity the peer's certificate must carry — an IP literal is matched as an address, a host name as
-a host name and sent as SNI. `timeout` bounds the whole handshake, including the reads it waits on. The handle is
-owner-bound and gives no raw socket, so this adapter drives the session over the handle's `Transport` dictionary
-and owns the handle from establishment on; the caller must not use it again. A failed establishment closes the
-handle and leaves no session behind. -/
+`host` is the endpoint host; the effective identity the peer's certificate must carry is
+`config.effectiveServerName host` — an IP literal is matched as an address, a host name as a host name and sent
+as SNI. The configuration is validated before any session is opened: a refused configuration closes the handle
+and returns the typed refusal with no TLS byte. `timeout` bounds the whole handshake, including the reads it
+waits on. The handle is owner-bound and gives no raw socket, so this adapter drives the session over the handle's
+`Transport` dictionary and owns the handle from establishment on; the caller must not use it again. A failed
+establishment closes the handle and leaves no session behind. -/
 def start (pc : LeanIn.Net.Tcp.PinnedClient) (host : String) (config : Config := {})
     (timeout : Std.Time.Millisecond.Offset := 10000) : LeanIn.Task.EAsync Error Stream :=
   startOn LeanIn.Net.Tcp.PinnedClient.transport pc host config timeout

@@ -1,6 +1,6 @@
 # The public LeanIn client over direct TLS
 
-Twelve contracts drive `Nats.Transport.LeanIn.Connection.startOn e config` over `Endpoint.tls`
+Fifteen contracts drive `Nats.Transport.LeanIn.Connection.startOn e config`
 from the application caller's side. One starts and closes the accepted
 direct-TLS route against a real loopback `nats-server` 2.15.3; one holds the
 handshake `PONG` behind a controlled direct-TLS peer and binds the peer's
@@ -19,6 +19,14 @@ the settled result to the request's exact inbox; and five state the direct-TLS
 refusal and termination surface carried by this selector: an untrusted chain,
 a certificate naming another address, a plaintext suffix after `INFO`, a
 pending flush when the broker is killed, and an idle client's passive close.
+One more drives the public client TLS configuration surface over direct TLS:
+mTLS accepted with an absent-certificate control, a server-name override
+accepted with its host-mismatch control, the insecure-skip-verify switch
+refused before any listen with its default-verification controls, and the
+preserved custom-root and untrusted-chain controls. The remaining two state
+the public client's attached carrier facts across `tls://`, `wss://`, `tcp://`
+and `ws://` (C24), and the preserved plaintext `tcp://` refusal against a
+`tls_required` broker with its direct-TLS control (C23).
 
 A direct-TLS NATS listener sends its `INFO` greeting in plaintext on the
 accepted connection and only then begins the TLS handshake on that same
@@ -47,6 +55,26 @@ Focused runs, from the repository root:
 ```sh
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-client'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client tls'
+```
+
+The `client-tls-config` selector runs the C25 direct-TLS configurations:
+
+```sh
+nix develop -c bash -c 'unset NATS_LEANIN_C4_TEST_MODE; cd packages/transport-leanin && lake build nats-transport-leanin-contract-client && lake env ./.lake/build/bin/nats-transport-leanin-contract-client client-tls-config'
+```
+
+The `connection-tls-facts` selector runs the C24 public client TLS facts
+contract:
+
+```sh
+nix develop -c bash -c 'unset NATS_LEANIN_C4_TEST_MODE; cd packages/transport-leanin && lake build nats-transport-leanin-contract-client && lake env ./.lake/build/bin/nats-transport-leanin-contract-client connection-tls-facts'
+```
+
+The `tls-required` selector runs the C23 plain `tcp://` refusal against a
+`tls_required` broker:
+
+```sh
+nix develop -c bash -c 'unset NATS_LEANIN_C4_TEST_MODE; cd packages/transport-leanin && lake build nats-transport-leanin-contract-client && lake env ./.lake/build/bin/nats-transport-leanin-contract-client tls-required'
 ```
 
 The non-default `worker-carriers` selector runs the WC8 contracts below, which
@@ -428,6 +456,148 @@ outcome rather than a race against an answered flush.
 **Why:** an idle verified connection that the peer kills must report the loss
 as a typed non-clean end; a client that reports `none` would hide a truncated
 TLS stream behind an orderly-close shape.
+
+## C25 — public client TLS configuration over direct TLS
+
+- **Actor:** an application caller invoking public
+  `Connection.startOn e config` with direct-TLS endpoints carrying the client
+  TLS configuration fields, and calling `Client.publish` and
+  `Connection.flush` on accepted connections.
+- **Boundary:** loopback `nats-server` 2.15.3 direct-TLS listeners with
+  run-generated certificates: one requiring and verifying a client certificate
+  from a client authority, one presenting a leaf carrying only
+  `DNS:nats.test.invalid`, and one presenting the trusted listener leaf; plus a
+  counting loopback listener that records accepted TCP connections.
+- **Given:** run-generated server and client authorities, a server leaf
+  carrying `IP:127.0.0.1`, a server leaf carrying only
+  `DNS:nats.test.invalid`, a client leaf signed by the client authority, and an
+  unrelated authority; configurations supplying the client certificate/key,
+  the `nats.test.invalid` server-name override, `insecureSkipVerify := true`,
+  and `insecureSkipVerify := false` with the trusted authority.
+- **When:** the caller attempts `Connection.startOn` with the client-verifying
+  listener without a client identity and then with the client certificate/key,
+  attempts the SAN-only listener without an override and then with the
+  `nats.test.invalid` override, attempts `insecureSkipVerify := true` against
+  the counting listener and then makes a public TCP connection to that listener,
+  and attempts the trusted listener with an unrelated trust anchor and then
+  with the trusted authority and `insecureSkipVerify := false`; each accepted
+  caller publishes and flushes a fixed body before closing.
+- **Then:** the absent-client-identity start returns a typed start failure
+  rather than a live connection (`c25-mtls-absent-refused`), and the broker
+  trace records no parsed `CONNECT` or sent `PONG` for that attempt
+  (`c25-mtls-absent-no-exchange`, `c25-mtls-only-accepted-connect`); because
+  the TLS 1.3 client handshake completes locally before the server's
+  `certificate_required` alert, the typed failure is the first-operation
+  transport cause (for example the ciphertext write refusal) or the certificate
+  alert wording, and the contract pins the typed failure plus the absence of
+  any broker command rather than one string. The client-certificate start
+  succeeds and its publication and sent `PONG` are bound to the one accepted
+  connection whose broker trace records `TLS handshake complete` before
+  `CONNECT` (`c25-mtls-accepted`, `c25-mtls-handshake-before-connect`,
+  `c25-mtls-publish-flush`); the
+  SAN-only endpoint without an override fails with the exact `127.0.0.1` host
+  mismatch wording while the override start succeeds with its publication,
+  `PONG` and handshake-before-`CONNECT` bound to the sole accepted connection
+  (`c25-server-name-mismatch-refused`, `c25-server-name-accepted`,
+  `c25-server-name-handshake-before-connect`,
+  `c25-server-name-publish-flush`, `c25-server-name-only-accepted-connect`);
+  `insecureSkipVerify := true` returns
+  `ConnectionError.tls .insecureSkipVerify` with the exact insecure-switch
+  wording and zero accepted connections at the counting listener, which then
+  counts the public TCP control (`c25-insecure-refused`,
+  `c25-insecure-message`, `c25-insecure-zero-accepts`,
+  `c25-counting-listener-control`); and the untouched controls hold: the custom
+  root with `insecureSkipVerify := false` succeeds with its handshake-before-
+  `CONNECT` and publish/flush on the sole accepted connection, while the
+  unrelated authority is refused with the exact chain wording
+  (`c25-untrusted-chain-refused`, `c25-default-false-accepted`,
+  `c25-custom-root-accepted`, `c25-custom-root-handshake-before-connect`,
+  `c25-custom-root-publish-flush`, `c25-custom-root-only-accepted-connect`).
+
+**Why:** the client-level configuration must be observable through the public
+`Connection.startOn` boundary on direct TLS: a client identity is accepted
+only with both certificate and key, a server-name override changes the verified
+name without changing the dialled address, the insecure switch is refused
+before any socket is accepted, and the existing custom-root and untrusted-chain
+behaviour stays green in the same run.
+
+## C23 — plain `tcp://` against a `tls_required` broker is refused
+
+Selector: `tls-required`.
+
+- **Actor:** an application caller invoking public `Connection.startOn e config`
+  with a plain `Endpoint.tcp` against a direct-TLS listener, and a direct-TLS
+  control caller invoking `Connection.startOn` with `Endpoint.tls` on the same
+  listener.
+- **Boundary:** a loopback `nats-server` 2.15.3 direct-TLS listener whose
+  greeting announces `tls_required`, audited through its debug/trace log; the
+  plaintext caller starts with `.tcp "127.0.0.1" <tls-port> 65536` and the
+  control caller with `.tls "127.0.0.1" <tls-port> { caFile := <CA> } 65536`.
+- **Given:** a run-generated server authority signing a leaf carrying
+  `IP:127.0.0.1`; the direct-TLS listener configured with that leaf and key.
+- **When:** the caller starts a plaintext TCP connection to the TLS listener and
+  closes any connection that returns; then a direct-TLS control caller starts,
+  publishes a fixed body, flushes and closes on the same broker and listener.
+- **Then:** the plaintext start returns `ConnectionError.handshake .tlsRequired`
+  (`tls-required-refusal`) whose message is exactly `the server requires TLS,
+  but the endpoint did not establish it` (`tls-required-exact-message`); the
+  broker trace records the accepted plaintext connection
+  (`tls-required-plaintext-accepted`), and on that connection it carries no
+  parsed `CONNECT`, no sent `PONG` and no completed TLS handshake
+  (`tls-required-no-connect`); the direct-TLS control succeeds, with the broker
+  trace recording `TLS handshake complete` before the parsed `CONNECT` on its
+  own accepted connection, distinct from the plaintext one
+  (`tls-required-control-succeeds`,
+  `tls-required-control-handshake-before-connect`).
+
+**Why:** a plaintext carrier cannot answer a broker that demands TLS, so the
+refusal must be typed with its exact wording and leave the accepted connection
+with no NATS command or handshake completed, while the direct-TLS control proves
+the same broker and listener do complete the handshake and session when the
+endpoint establishes TLS.
+
+## C24 — the public client states its attached carrier's TLS facts
+
+Selector: `connection-tls-facts`.
+
+- **Actor:** an application caller invoking public `Connection.startOn e config`
+  over direct TLS, secure WebSocket, plaintext TCP and plaintext WebSocket, and
+  reading the lane-free `Connection.tlsFacts? : IO (Option Tls.Facts)` while
+  connected and after closing.
+- **Boundary:** loopback `nats-server` 2.15.3 listeners for direct TLS and
+  secure WebSocket, each presenting either a leaf carrying `IP:127.0.0.1` or an
+  SAN-only leaf carrying `DNS:nats.test.invalid`, and plaintext TCP and
+  plaintext WebSocket listeners; public `Connection.startOn` and
+  `Connection.close`.
+- **Given:** a run-generated authority signing both server leaves and an
+  unrelated authority; configurations naming the authority, the same with
+  `serverName := some "nats.test.invalid"`, plaintext endpoints, and a direct-TLS
+  endpoint with the unrelated authority.
+- **When:** for each accepted route the caller starts the connection, reads
+  `Connection.tlsFacts?`, closes the connection, and reads it again; the
+  unrelated-authority endpoint is started as the failed-start case.
+- **Then:** while connected, direct TLS and secure WebSocket report
+  `some { serverName := "127.0.0.1", verified := true }` (`c24-tls-facts`,
+  `c24-wss-facts`) and the override variants report
+  `some { serverName := "nats.test.invalid", verified := true }`
+  (`c24-tls-override-facts`, `c24-wss-override-facts`), while plaintext TCP
+  and plaintext WebSocket report `none` (`c24-tcp-facts`, `c24-ws-facts`); after
+  `Connection.close` returns, every route reports `none`
+  (`c24-tls-after-close-none`, `c24-wss-after-close-none`,
+  `c24-tls-override-after-close-none`, `c24-wss-override-after-close-none`,
+  `c24-tcp-after-close-none`, `c24-ws-after-close-none`); the broker trace
+  records an accepted connection for each secure route with parsed `CONNECT`,
+  plus a completed TLS handshake on direct TLS (`c24-tls-broker-accepted`,
+  `c24-wss-broker-accepted`, `c24-tls-override-broker-accepted`,
+  `c24-wss-override-broker-accepted`); and the unrelated trust anchor returns
+  `ConnectionError.tls (.connect …)` with the exact chain wording and no
+  connection value (`c24-failed-start-no-connection`).
+
+**Why:** the public connection reports the facts of the carrier currently
+attached — the effective server name, including an override, and `verified` —
+and clears them at the terminal end, so a caller can distinguish a verified
+`tls://`/`wss://` carrier from a plaintext one and cannot read stale facts after
+close.
 
 ## WC8 — `tls://` and `wss://` carriers stay on the worker's own connection
 

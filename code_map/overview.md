@@ -314,8 +314,11 @@ selectors, the fetch run, the service `service`, `machine`, `drain`, `failure`
 and `service-handle` selectors, the dispatch `ar`, `ha`, `hc`, `hb`, `hw`, `hf`,
 `hq`, `hd` and `ec` selectors, and the broker-backed JetStream driver's selectors
 (`c1`–`c6`, `c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`,
-`push`, `broker`) run by default, while the channel TLS/`wss://` selectors and
-`wsf` probe, the client `tls`/`wss` selectors and the service `tls` selector are
+`push`, `broker`) run by default, while the channel TLS/`wss://` selectors
+(including `tls-mtls`, `tls-server-name`, `tls-insecure-refused`, `tls-facts`,
+`tls-reload`, `wss-server-name` and `wss-mtls`) and `wsf` probe, the client
+`tls`/`wss` selectors (including `tls-required`, `connection-tls-facts`,
+`client-tls-config` and `client-wss-config`) and the service `tls` selector are
 the slow set under `scripts/check-slow.sh`. `nix flake check` sets
 `NATS_LEAN_SANDBOX=1`, so its sandboxed run performs the gate's explicit build
 steps and the pure checks and prints `skipped` for each live step; the workspace

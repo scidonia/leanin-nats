@@ -1,12 +1,15 @@
 # The secure WebSocket byte channel
 
-Three contracts drive `Nats.Transport.LeanIn.Channel` over `Endpoint.wss`. A
+Five contracts drive `Nats.Transport.LeanIn.Channel` over `Endpoint.wss`. A
 `wss://` server runs TLS from its first byte, so the channel verifies the peer
 first and only then sends the WebSocket Upgrade inside the verified session.
 One contract round-trips a fixed binary body through the loopback TLS+WebSocket
-listener of a real `nats-server` 2.15.3; the other two use controlled loopback
-peers for an untrusted certificate and for a transport truncation after a
-successful Upgrade.
+listener of a real `nats-server` 2.15.3; two use controlled loopback peers for
+an untrusted certificate and for a transport truncation after a successful
+Upgrade; and two drive the client TLS configuration fields: WSS8 verifies a
+server-name override while reaching the endpoint host, and WSS9 accepts mTLS
+and refuses the pair-only, insecure-skip-verify and invalid-server-name
+configurations before any dial.
 
 The driver is `NatsTransportLeanInTest.ContractChannel`, built as the
 non-default `nats-transport-leanin-contract-channel` target. It prints one
@@ -26,6 +29,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel wss1'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel wss2'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel wss3'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel wss-server-name'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel wss-mtls'
 ```
 
 ## WSS1 — the wss broker round-trip returns the exact published body
@@ -118,3 +123,96 @@ it reported an I/O end, rather than receive a flattened protocol error. The
 control's exact reply and the ordered fault events prove the channel was
 established and exchanging before the truncation, so the typed read failure is
 not an establishment or setup artifact.
+
+## WSS8 — a server-name override is verified while the endpoint host is reached
+
+- **Actor:** a package caller using public `Channel.connect`, `write`, `read?`
+  and `close` with `Endpoint.wss "127.0.0.1" <port>` and a `Tls.Config` whose
+  `serverName` is `some "nats.test.invalid"`.
+- **Boundary:** a loopback `nats-server` 2.15.3 WebSocket TLS listener whose
+  leaf carries only `DNS:nats.test.invalid` and no IP subject alternative name,
+  audited through its debug/trace log; a controlled secure loopback peer that
+  parses the decrypted Upgrade request and records its `Host` authority.
+- **Given:** a run-generated authority and a leaf carrying only
+  `DNS:nats.test.invalid`; the caller reaches the listener at `127.0.0.1` with
+  configurations omitting `serverName`, naming `other.test.invalid`, and naming
+  `nats.test.invalid`; the controlled secure peer serves the same trusted leaf
+  and answers a valid `101`.
+- **When:** the caller attempts the default-name and wrong-override endpoints,
+  then connects with the matching override, completes the self-subscription
+  exchange (`CONNECT`, `SUB`, `PUB`, `PING`, the broker's `PONG` and the
+  delivered `MSG`), and closes the channel; it then opens one secure WebSocket
+  channel to the controlled peer with the same matching override.
+- **Then:** the endpoint without an override is refused with the exact host
+  mismatch wording for `127.0.0.1` (`wss-default-name-refused`) and the wrong
+  override with the exact wording for `other.test.invalid`
+  (`wss-wrong-override-refused`); the matching override establishes
+  (`override-accepted`), delivers the published subject and exact three-byte
+  body (`override-exchange`), the broker log names its secure WebSocket listener
+  for the endpoint port (`override-wss-listener`), the broker's WebSocket
+  connection creation row for the greeting's connection id precedes the parsed
+  `CONNECT` (`override-wss-connection-before-connect`), and exactly that one
+  connection carries a parsed command (`only-override-connect`). The controlled
+  peer records a completed TLS handshake, a parsed Upgrade request and its sent
+  `101` (`controlled-peer-accepted`), with its parsed `Host` authority equal to
+  `nats.test.invalid:<peer-port>` and the origin-form target `/`
+  (`controlled-upgrade-host-authority`). nats-server 2.15.3 emits no separate
+  TLS or Upgrade row for a WebSocket TLS listener, so the broker trace binds the
+  secure listener line and the accepted connection's creation row before
+  `CONNECT`; the controlled peer's parsed `Host` supplies the Upgrade
+  observation.
+
+**Why:** the override must change the identity the certificate is verified
+against and the name in the refusal wording while the resolver still reaches
+the endpoint host; the reported `Host` authority records the documented
+consequence of the URL-authority/resolver mapping, and the two refusal controls
+plus the accepted exchange prove both directions on the same listener.
+
+## WSS9 — secure WebSocket mTLS is accepted and configuration refusals precede any dial
+
+- **Actor:** a package caller using public `Channel.connect`, `write`, `read?`
+  and `close` with `Endpoint.wss` and a `Tls.Config`.
+- **Boundary:** loopback `nats-server` 2.15.3 WebSocket TLS listeners with a
+  run-generated server leaf: one configured to verify a client certificate
+  through a run-generated client authority, and one presenting the trusted leaf
+  without client verification; a counting loopback listener that records
+  accepted TCP connections for the pre-dial refusals.
+- **Given:** run-generated server and client authorities, a server leaf
+  carrying `DNS:localhost` and `IP:127.0.0.1`, a client leaf signed by the
+  client authority, the accepted configuration carrying `caFile`, `clientCertFile`
+  and `clientKeyFile`, the absent-certificate configuration carrying only
+  `caFile`, and pair-only, `insecureSkipVerify := true`, and
+  `serverName := some ""` configurations against the counting listener.
+- **When:** the caller attempts the mTLS listener without a client identity and
+  then with the client certificate/key, completing the self-subscription
+  exchange and closing; attempts the pair-only, insecure and empty-server-name
+  configurations against the counting listener, then makes one public TCP
+  connection to that listener; and opens a channel to the trusted listener with
+  `insecureSkipVerify := false`.
+- **Then:** the call without client identity is refused without a completed NATS
+  exchange and before the broker parses any `CONNECT` or sends a `PONG`
+  (`absent-cert-refused`, `absent-cert-no-exchange`,
+  `absent-cert-no-broker-connect`); the client-certificate call establishes
+  (`mtls-accepted-connect`), delivers the published subject and exact three-byte
+  body (`mtls-accepted-exchange`), the broker log names its secure WebSocket
+  listener (`mtls-wss-listener`), the broker's WebSocket connection creation
+  row for the greeting's connection id precedes the parsed `CONNECT`
+  (`mtls-connection-before-connect`), and exactly that one connection carries a
+  parsed command (`mtls-broker-only-accepted`); each pair-only configuration
+  returns `Error.tls (.clientIdentityPair)` (`pair-certificate-refused`,
+  `pair-key-refused`), `insecureSkipVerify := true` returns
+  `Error.tls .insecureSkipVerify` (`insecure-refused`), `serverName := some ""`
+  returns `Error.tls .invalidServerName` (`invalid-server-name-refused`), the
+  counting listener records zero accepted connections after all four calls
+  (`preflight-zero-accepts`) and counts the follow-up TCP control
+  (`counting-listener-control`); and the trusted default-false control
+  establishes, completes its exchange, and binds the listener and accepted
+  connection creation before `CONNECT`
+  (`trusted-default-false-accepted`, `trusted-default-false-exchange`,
+  `trusted-wss-trace`).
+
+**Why:** the client identity is accepted only when both certificate and key are
+supplied and the peer verifies them; the configuration-shape refusals must be
+typed and must happen before any TCP connection reaches the listener, while the
+trusted default-false control and counting-listener control prove the fixture
+and listener remain reachable when the configuration is valid.
