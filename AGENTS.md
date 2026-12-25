@@ -68,10 +68,10 @@ splits its core into the inherited `leanin-core` package at
 folds its native archives into the single `libleanin_LeanIn.so` loader. The
 WebSocket connection layer is
 sc-http-lean's `WebSocketLeanin` (`packages/websocket-leanin` over
-`packages/transport-leanin`), pinned at `sc-http-lean` v0.28.0
-(`bf55551a257b6e5f16b24fe1b19098efdf725bb9`; `flake.lock` node read-back holds
-`narHash` `sha256-4GKDoPuUzmyiqP5mpG/qNJYfFQETGcMAftVpjo8JNWI=` and
-`lastModified` `1798102434`, the three Lake requirements and the package and
+`packages/transport-leanin`), pinned at `sc-http-lean` v0.29.0
+(`b3e08795ea06af0ec02ef3d3d0487270b57b829f`; `flake.lock` node read-back holds
+`narHash` `sha256-7aCe5oUtkRWTzvbo6P0Ay10dWgZiLVqSNXF4OmvgKgM=` and
+`lastModified` `1798153503`, the three Lake requirements and the package and
 eleven example manifests carry that same `rev`/`inputRev`): the package's Lake requirements
 name `http` plus the sub-directory requirements `«transport-leanin»`
 (`packages/transport-leanin`) and `«websocket-leanin»`
@@ -127,7 +127,7 @@ connection engine, `tcp`/`tls` episodes run the compiled `PinnedConn`-carried
 awaits and a pinned `WebSocketLeanin` dial through `setupWebSocketChannel` (no
 `Runtime.connectPinned` body, no second connection, a persistent reader parked
 in the view read). The lane pairing is pinned at the `Task.Async.spawn` form and
-`DispatchRoute.capture`, not LeanIn internals. Pinned v0.28.0 `WebSocketLeanin`
+`DispatchRoute.capture`, not LeanIn internals. Pinned v0.29.0 `WebSocketLeanin`
 carries W1 write admission, close fencing and `Config.closeTimeout`, W2's
 canonical `Http.WebSocket.Session` core, and W3's additive client surface; this
 adapter adopts the one-mailbox write path (`openMailbox`, `offer`,
@@ -149,21 +149,31 @@ wording derives from the pinned `wrongStatus` message; the view-level
 `StreamError` has no cleanup-cause constructor; close-after-local-close TLS
 truncation is treated as peer-terminated release; an observed peer Close or
 abrupt view end is ordinary end of stream for NATS reconnect, while malformed
-frames stay protocol failures. Its own `Tls.lean` module drives the directly
-required `sc_tls` v0.8.0 `Tls` library for direct `tls://` over that connected
+frames stay protocol failures. sc-http-lean v0.29.0 leaves the `WebSocketLeanin`
+client surface unchanged and adds available-but-not-adopted surfaces that
+remain deferred migrations: H2 non-retaining client streaming (#240,
+`TransportLeanin` client streaming with `retainBody := false`), the adaptive
+HTTPS `.negotiate` ALPN backend (#241), and server-side TLS (#238,
+`packages/http-server-leanin`). Its own `Tls.lean` module drives the directly
+required `sc_tls` v0.9.0 `Tls` library for direct `tls://` over that connected
 handle; `wss://` maps `caFile` into `WebSocketLeanin`'s `TransportLeanin`, which
-drives the same `sc_tls` v0.8.0 session before the Upgrade. LeanIn
+drives the same `sc_tls` v0.9.0 session before the Upgrade. LeanIn
 v0.34.0 declares no `sc_tls` dependency, and upstream LeanIn v0.18.0 removed
 `LeanIn.Net.Tls` entirely and moved its `Http.*` modules to `sc-http-lean`. This
-package requires `sc_tls` v0.8.0 (`766d720d0cc55416b634772b192f807265c2e6c2`)
-directly; `Tls.Handshake` is available and not adopted. Its two libraries set
+package requires `sc_tls` v0.9.0 (`d6496a88f9a08288b9fb418a40144095175deb86`;
+`flake.lock` node read-back holds `narHash`
+`sha256-oKPMT2TZASCy22XdjVZKJT50BmMJaFegE943k+SwqGA=` and `lastModified`
+`1798128037`) directly; the client `Tls.Session`/`Tls.Config`/`Tls.Error` API is
+unchanged, `Tls.Handshake` remains available and not adopted, and `Tls.Server`
+(the server-mode record session re-exported by `Tls`) is available and not
+adopted. Its two libraries set
 `precompileModules := true` for LeanIn's `@[extern]` opaques, its two umbrella
 root modules exist for the lib-level dynlib plugin initializers, the root `Nats`
 lean_lib carries `globs = ["Nats.*"]` so its shared library holds every core
 module, and the adapter exposes a `ConnectedStream` view over the message-level
 client for LeanIn's `BufReader`-class surfaces where adopted. The package's
 Lake manifest and the root flake's `leanin`, `sc-http-lean` and
-`sc-tls-lean-v08` inputs are separate declarations and resolutions.
+`sc-tls-lean-v09` inputs are separate declarations and resolutions.
 `scripts/packages-build.sh` is the separate build-only helper (the core build,
 `nats-test`, and every package and example build).
 `packages/README.md` states the boundary and the interfaces a package plugs
@@ -295,16 +305,16 @@ says which instrument produced it.
   observations use a loopback `nats-server` 2.15.3 listener, test-controlled
   loopback peers and, where a scenario needs one, a test-only terminator. None
   is a general server, proxy or trust-store guarantee.
-- The shared `sc_tls` v0.8.0 OpenSSL session is trusted native code: OpenSSL
+- The shared `sc_tls` v0.9.0 OpenSSL session is trusted native code: OpenSSL
   makes the trust, chain and host-name decisions for the LeanIn transport's
   direct `tls://` and `wss://` TLS, and the contracts observe the refusals and
   the accepted connections rather than proving that a peer was verified.
   `packages/transport-leanin` drives it for direct `tls://` through its own
-  `Tls.lean` over the directly required `sc_tls` v0.8.0 session; for `wss://` it
+  `Tls.lean` over the directly required `sc_tls` v0.9.0 session; for `wss://` it
   passes the endpoint's `caFile` into `WebSocketLeanin`/`TransportLeanin`, which
-  drives that same shared `sc_tls` v0.8.0 session before the Upgrade.
+  drives that same shared `sc_tls` v0.9.0 session before the Upgrade.
 - `packages/transport-leanin`'s TLS boundary is its own `Tls.lean` adapter over
-  the directly required `sc_tls` v0.8.0 session and its OpenSSL bridge, trusted on the
+  the directly required `sc_tls` v0.9.0 session and its OpenSSL bridge, trusted on the
   same terms. The observed LeanIn boundary coverage is the channel `tls1`–`tls8`
   and `wss1`–`wss3` selectors, the channel `wsf` framing probe, the client
   `tls`/`wss` selectors including the ported TLS2/3/5/8/9 relations, and the

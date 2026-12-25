@@ -31,7 +31,7 @@ the binary NATS route is refused as a non-fatal `.protocol`: it is not delivered
 next receive still proceeds. The view refuses text the same way because NATS carries a binary
 byte stream and a text frame that looks like a NATS message must not be parsed as one.
 
-**One writer and one closing path.** The adapter runs over `WebSocketLeanin` v0.28.0 and
+**One writer and one closing path.** The adapter runs over `WebSocketLeanin` v0.29.0 and
 adopts its additive W3 client surface: one `SendMailbox` per connection, opened with
 `Config.writeQueue`, carries every view `write` chunk and every `sendBinary` chunk as one
 `.binary` `OutboundMessage` in mailbox FIFO order; the call completes only after
