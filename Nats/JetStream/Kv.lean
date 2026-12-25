@@ -26,10 +26,15 @@
   * A purge carries `KV-Operation: PURGE` and `Nats-Rollup: sub`, which removes
     the key's older revisions as well and keeps only the purge marker for the
     subject.
+  * A write may carry `Nats-TTL: <duration>` to give that stored message a
+    per-entry time-to-live, when the bucket's stream permits it
+    (`allow_msg_ttl`).  The duration is a Go-style positive duration with a
+    one-second minimum; this layer encodes it in seconds, as a whole-second
+    count or a decimal fraction.  A delete and a purge carry no TTL.
 
   The expected-sequence header is the JetStream optimistic-concurrency header;
-  the operation header and the rollup are the KV layer's.  The header block is
-  built here and read back by the check suite through
+  the operation header, the rollup and `Nats-TTL` are the KV layer's.  The
+  header block is built here and read back by the check suite through
   `Headers.HeaderBlock.encode` and `Headers.parseHeaders`.
 -/
 import Nats.Headers
@@ -58,6 +63,64 @@ def rollupHeader : String := "Nats-Rollup"
 /-- The rollup value that keeps only the subject's latest message. -/
 def subjectRollup : String := "sub"
 
+/-- The header carrying a per-entry time-to-live for one stored message. -/
+def ttlHeader : String := "Nats-TTL"
+
+/-- The smallest per-entry TTL the server accepts, in nanoseconds (one second). -/
+def minTtlNs : Nat := 1000000000
+
+/-! ## Per-entry TTL -/
+
+/-- Encode a per-entry TTL as the server's Go-duration wire value.
+
+The server accepts a Go duration of at least one second (`1000000000`
+nanoseconds) and refuses anything shorter as an invalid per-message TTL
+(`400`, `10165`).  This encoding uses only the seconds unit: a whole-second
+value is `<seconds>s`; a fractional value is `<seconds>.<fraction>s`, where the
+fraction is the nine-digit nanosecond part with trailing zeros trimmed
+(`1000000000 → "1s"`, `1500000000 → "1.5s"`, `1000000001 → "1.000000001s"`,
+`60000000000 → "60s"`).  No other unit is emitted. -/
+def ttlWire? (ttlNs : Nat) : Except String String :=
+  if ttlNs < minTtlNs then
+    .error s!"a per-entry TTL is at least one second (1000000000 nanoseconds); \
+      got {ttlNs} nanoseconds"
+  else
+    let seconds := ttlNs / 1000000000
+    let remainder := ttlNs % 1000000000
+    if remainder == 0 then
+      .ok (toString seconds ++ "s")
+    else
+      let digits := (toString remainder).toList
+      let padded := List.replicate (9 - digits.length) '0' ++ digits
+      let trimmed := (padded.reverse.dropWhile (fun char => char == '0')).reverse
+      .ok (toString seconds ++ "." ++ String.ofList trimmed ++ "s")
+
+/-- The `Nats-TTL` header field for an optional TTL.
+
+No TTL is `none`; a TTL is encoded with `ttlWire?` and paired with the
+`Nats-TTL` name.  A refused TTL is the error `ttlWire?` reports. -/
+def ttlField? (ttlNs : Option Nat) : Except String (Option (View × View)) :=
+  match ttlNs with
+  | none => .ok none
+  | some ns =>
+    match ttlWire? ns with
+    | .error message => .error message
+    | .ok value => .ok (some (viewOfString ttlHeader, viewOfString value))
+
+/-- The header block a plain put carries for an optional TTL.
+
+A put without a TTL stays headerless, exactly as a put always was.  A put with
+a TTL carries exactly one field, `Nats-TTL` with the encoded duration.  A
+refused TTL is the error `ttlWire?` reports. -/
+def putHeaders? (ttlNs : Option Nat) : Except String (Option Headers.HeaderBlock) :=
+  match ttlNs with
+  | none => .ok none
+  | some ns =>
+    match ttlField? (some ns) with
+    | .error message => .error message
+    | .ok none => .ok none
+    | .ok (some ttl) => .ok (some { fields := [ttl] })
+
 /-! ## Mutations -/
 
 /-- The tombstone operation the `KV-Operation` header names.
@@ -82,7 +145,8 @@ A `create` publishes expecting no existing message for the subject; an `update`
 publishes expecting the revision the caller read.  A `delete` and a `purge`
 publish tombstones and carry no expected sequence, because the caller is not
 comparing against a revision.  The constructor records the caller's intent; the
-header block that carries it is `Mutation.headers`. -/
+header block that carries it is `Mutation.headers`, and `Mutation.headersWith?`
+adds a per-entry TTL to a create or update. -/
 inductive Mutation where
   /-- Create the key, refusing the write when the subject already has a message. -/
   | create (bucket key : String)
@@ -155,6 +219,29 @@ def headers : Mutation → Headers.HeaderBlock
   | .purge _ _ =>
     { fields := [field operationHeader (Operation.toWire Operation.purge),
                  field rollupHeader subjectRollup] }
+
+/-- The header block a mutation's publish carries with an optional per-entry
+TTL.
+
+No TTL is exactly `Mutation.headers`.  A create or an update with a TTL keeps
+its expected-sequence field first and appends `Nats-TTL` second, so the server
+evaluates the compare-and-swap precondition and the TTL together.  A delete or
+a purge with a TTL is refused: per-entry TTL is exposed only on stored values,
+not on tombstone markers. -/
+def headersWith? (mutation : Mutation) (ttlNs : Option Nat) :
+    Except String Headers.HeaderBlock :=
+  match ttlNs with
+  | none => .ok mutation.headers
+  | some ns =>
+    match mutation with
+    | .create _ _ | .update _ _ _ =>
+      match ttlField? (some ns) with
+      | .error message => .error message
+      | .ok none => .ok mutation.headers
+      | .ok (some ttl) => .ok { fields := mutation.headers.fields ++ [ttl] }
+    | .delete _ _ | .purge _ _ =>
+      .error "a per-entry TTL is not exposed on a delete or purge marker: \
+        publish a value with the TTL instead"
 
 end Mutation
 

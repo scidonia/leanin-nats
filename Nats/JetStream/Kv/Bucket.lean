@@ -11,6 +11,9 @@
   becomes `max_age`, and the storage policy is passed through.  `discard` is
   `new` and `allow_rollup` is on, as the KV layer requires: a full per-subject
   limit refuses the incoming write, and a purge publishes a rollup marker.
+  `allow_msg_ttl` is the bucket's `allowMsgTtl`, which opts the stream into
+  per-message TTLs; the server default is `false`, and a write carrying
+  `Nats-TTL` is refused on a stream that does not allow it.
 
   The record is local to this module rather than the shared `StreamConfig`:
   `StreamConfig` has no `allow_rollup` member, and this model does not carry the
@@ -35,8 +38,11 @@ namespace Kv
 
 `history` is the number of revisions kept under each key's subject; a bucket
 asks for at least one.  `maxAge` is a duration in nanoseconds, the wire unit,
-with `0` meaning the stream never expires a message.  `storage` chooses file or
-memory backing, and the stream default is `file`. -/
+  with `0` meaning the stream never expires a message.  `storage` chooses file or
+  memory backing, and the stream default is `file`.  `allowMsgTtl` opts the
+  stream into per-message TTLs when the bucket is created; an update rewrites
+  only `max_msgs_per_subject`, `max_age` and `storage`, so the server's current
+  `allow_msg_ttl` is preserved by an update. -/
 structure BucketConfig where
   /-- The bucket's name; its stream is `KV_<name>`. -/
   name : String
@@ -47,14 +53,17 @@ structure BucketConfig where
   maxAge : Nat := 0
   /-- Whether the stream is file- or memory-backed. -/
   storage : StoragePolicy := .file
+  /-- Whether the stream accepts per-message TTLs (`allow_msg_ttl`), which a
+  write requests with `Nats-TTL`.  The server default is `false`. -/
+  allowMsgTtl : Bool := false
   deriving Repr, DecidableEq, BEq
 
 /-- The stream members a bucket decides, named as the wire object names them.
 
 Keeping the protocol spelling (`max_msgs_per_subject`, `max_age`,
-`allow_rollup`) makes the mapping from a bucket to its stream visible field by
-field, and keeps the record comparable with `StreamConfig` where the two share a
-member. -/
+`allow_rollup`, `allow_msg_ttl`) makes the mapping from a bucket to its stream
+visible field by field, and keeps the record comparable with `StreamConfig`
+where the two share a member. -/
 structure BucketStreamConfig where
   /-- The stream name: `KV_<bucket>`. -/
   name : String
@@ -72,6 +81,8 @@ structure BucketStreamConfig where
   discard : DiscardPolicy
   /-- Whether a purge may roll the stream up to the subject's latest message. -/
   allow_rollup : Bool
+  /-- Whether a message may carry a per-message TTL (`Nats-TTL`). -/
+  allow_msg_ttl : Bool
   deriving Repr, DecidableEq, BEq
 
 /-- A bucket's stream description and the messages the stream holds per subject.
@@ -104,9 +115,10 @@ def streamName (bucket : BucketConfig) : String := "KV_" ++ bucket.name
 The stream's name is `KV_<bucket>` and its subject filter is `$KV.<bucket>.>`,
 one subject per key.  `max_msgs_per_subject` is the bucket's `history`, so the
 requested number of revisions is kept per key; `max_age` is the requested
-maximum age; `storage` is the requested policy; `discard` is `new`; and
-`allow_rollup` is on for purge.  `retention` is `limits`, because a bucket keeps
-messages until one of those limits removes them. -/
+maximum age; `storage` is the requested policy; `discard` is `new`;
+`allow_rollup` is on for purge; and `allow_msg_ttl` is the bucket's
+`allowMsgTtl`.  `retention` is `limits`, because a bucket keeps messages until
+one of those limits removes them. -/
 def streamConfig (bucket : BucketConfig) : BucketStreamConfig :=
   { name := bucket.streamName
     subjects := #[Key.subjectFilter bucket.name]
@@ -115,7 +127,8 @@ def streamConfig (bucket : BucketConfig) : BucketStreamConfig :=
     max_msgs_per_subject := Int.ofNat bucket.history
     max_age := bucket.maxAge
     discard := .new
-    allow_rollup := true }
+    allow_rollup := true
+    allow_msg_ttl := bucket.allowMsgTtl }
 
 end BucketConfig
 

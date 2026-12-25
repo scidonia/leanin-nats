@@ -15,6 +15,12 @@
   check pins the block without one; the exact field lists make "purge has the
   rollup and delete does not" a property of the built bytes rather than of a
   token search.
+
+  The per-entry TTL checks pin the Go-duration seconds encoding and its
+  one-second refusal, the headerless put, the `Nats-TTL`-only put block, and
+  the create/update blocks that keep the expected-sequence field first and
+  append `Nats-TTL`; a delete or purge with a TTL is refused, and the
+  no-TTL mutation blocks stay their exact existing bytes.
 -/
 import Nats.JetStream.Kv
 import NatsTest.Harness
@@ -56,6 +62,21 @@ private def operationField (value : String) : View × View :=
 private def rollupField : View × View :=
   (viewOfString rollupHeader, viewOfString subjectRollup)
 
+/-- The per-entry TTL field with a literal value. -/
+private def ttlFieldSpec (value : String) : View × View :=
+  (viewOfString ttlHeader, viewOfString value)
+
+/-- Whether a block has no status, exactly the expected fields and wire text,
+and parses back to itself. -/
+private def exactBlock (block : HeaderBlock) (fields : List (View × View))
+    (wire : String) : Bool :=
+  block.status == none &&
+    block.fields == fields &&
+    encodeText block == some wire &&
+    (match roundTrip block with
+     | .ok parsed => parsed == block
+     | .error _ => false)
+
 /-! ## Key grammar -/
 
 /-- Every documented key shape is accepted and mapped to its exact subject,
@@ -96,15 +117,18 @@ def keyGrammar : IO Result :=
 /-! ## Bucket stream settings -/
 
 /-- A bucket maps to the `KV_<bucket>` stream over `$KV.<bucket>.>`, with the
-requested history, age and storage and the KV layer's discard and rollup
-settings, for two buckets whose requested values differ. -/
+requested history, age, storage and per-message TTL permission and the KV
+layer's discard and rollup settings, for two buckets whose requested values
+differ. -/
 def bucketMapping : IO Result :=
   let name :=
     "a bucket maps to its KV_ stream over $KV.<bucket>.> with the requested settings"
   let durable : BucketConfig :=
-    { name := "orders", history := 5, maxAge := 60000000000, storage := .memory }
+    { name := "orders", history := 5, maxAge := 60000000000, storage := .memory,
+      allowMsgTtl := true }
   let transient : BucketConfig :=
-    { name := "events", history := 1, maxAge := 0, storage := .file }
+    { name := "events", history := 1, maxAge := 0, storage := .file,
+      allowMsgTtl := false }
   let durableStream := durable.streamConfig
   let transientStream := transient.streamConfig
   check name
@@ -117,11 +141,15 @@ def bucketMapping : IO Result :=
       durableStream.max_age == 60000000000 &&
       durableStream.discard == .new &&
       durableStream.allow_rollup &&
+      durable.allowMsgTtl &&
+      durableStream.allow_msg_ttl &&
       transient.streamName == "KV_events" &&
       transientStream.subjects == #["$KV.events.>"] &&
       transientStream.storage == .file &&
       transientStream.max_msgs_per_subject == 1 &&
-      transientStream.max_age == 0)
+      transientStream.max_age == 0 &&
+      !transient.allowMsgTtl &&
+      !transientStream.allow_msg_ttl)
     s!"durable {repr durableStream}, transient {repr transientStream}"
 
 /-! ## Mutation headers -/
@@ -238,6 +266,109 @@ def mutationSubject : IO Result :=
   check name (mapped && invalid.toOption.isNone)
     s!"subjects {repr subjects}, invalid {repr invalid}"
 
+/-! ## Per-entry TTL -/
+
+/-- A per-entry TTL is encoded as a Go duration in seconds with the server's
+one-second minimum: whole seconds have no fraction, fractional seconds keep the
+nine-digit nanosecond part with trailing zeros trimmed, and a sub-second value
+is refused with a message naming the minimum. -/
+def ttlWireEncoding : IO Result :=
+  let name :=
+    "a per-entry TTL encodes as Go-duration seconds and refuses sub-second values"
+  let accepted : List (Nat × String) :=
+    [ (1000000000, "1s")
+    , (1500000000, "1.5s")
+    , (1000000001, "1.000000001s")
+    , (60000000000, "60s")
+    , (1200000000, "1.2s") ]
+  let acceptedFailures := accepted.filterMap fun (ttlNs, expected) =>
+    match ttlWire? ttlNs with
+    | .ok wire => if wire == expected then none else some s!"{ttlNs} -> {repr wire}"
+    | .error message => some s!"{ttlNs} refused: {message}"
+  let refused : List Nat := [0, 1, 500000000, 999999999]
+  let refusedFailures := refused.filterMap fun ttlNs =>
+    match ttlWire? ttlNs with
+    | .error message =>
+      if message.contains "at least one second" &&
+          message.contains "1000000000" then none
+      else some s!"{ttlNs} refused with unrelated message: {message}"
+    | .ok wire => some s!"{ttlNs} accepted as {repr wire}"
+  check name
+    (minTtlNs == 1000000000 &&
+      acceptedFailures.isEmpty && refusedFailures.isEmpty)
+    s!"min {minTtlNs}, accepted failures {repr acceptedFailures}, \
+      refused failures {repr refusedFailures}"
+
+/-- A put is headerless without a TTL, carries exactly `Nats-TTL` with one, and
+refuses a sub-second TTL before encoding. -/
+def putHeadersBlocks : IO Result :=
+  let name :=
+    "a put is headerless without a TTL, carries Nats-TTL alone with one, and refuses a sub-second TTL"
+  let noneOk :=
+    match putHeaders? none with
+    | .ok none => true
+    | _ => false
+  let someOk :=
+    match putHeaders? (some 1500000000) with
+    | .ok (some block) =>
+      exactBlock block [ttlFieldSpec "1.5s"]
+        "NATS/1.0\r\nNats-TTL: 1.5s\r\n\r\n"
+    | _ => false
+  let refusedOk :=
+    match putHeaders? (some 999999999) with
+    | .error message => message.contains "at least one second"
+    | .ok _ => false
+  check name (noneOk && someOk && refusedOk)
+    s!"none {repr (putHeaders? none)}, some {repr (putHeaders? (some 1500000000))}, \
+      refused {repr (putHeaders? (some 999999999))}"
+
+/-- A create and an update with a TTL keep their expected-sequence header first
+and append `Nats-TTL`; without a TTL each keeps its existing exact block; a
+delete or purge refuses a TTL and stays its existing block without one. -/
+def mutationHeadersWithTtl : IO Result :=
+  let name :=
+    "a mutation combines its expected-sequence header with Nats-TTL and refuses TTL on markers"
+  let create := Mutation.create "orders" "a.b"
+  let update := Mutation.update "orders" "a.b" 42
+  let delete := Mutation.delete "orders" "a.b"
+  let purge := Mutation.purge "orders" "a.b"
+  let noneOk :=
+    match create.headersWith? none, update.headersWith? none,
+      delete.headersWith? none, purge.headersWith? none with
+    | .ok c, .ok u, .ok d, .ok p =>
+      c == create.headers && u == update.headers &&
+        d == delete.headers && p == purge.headers
+    | _, _, _, _ => false
+  let createTtlOk :=
+    match create.headersWith? (some 1500000000) with
+    | .ok block =>
+      exactBlock block [expectedField "0", ttlFieldSpec "1.5s"]
+        "NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: 0\r\nNats-TTL: 1.5s\r\n\r\n"
+    | .error _ => false
+  let updateTtlOk :=
+    match update.headersWith? (some 1000000001) with
+    | .ok block =>
+      exactBlock block [expectedField "42", ttlFieldSpec "1.000000001s"]
+        "NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: 42\r\nNats-TTL: 1.000000001s\r\n\r\n"
+    | .error _ => false
+  let subSecondOk :=
+    match create.headersWith? (some 500000000) with
+    | .error message => message.contains "at least one second"
+    | .ok _ => false
+  let markerRefusedOk :=
+    [delete.headersWith? (some 1000000000),
+      purge.headersWith? (some 1000000000)].all fun result =>
+      match result with
+      | .error message => message.contains "not exposed"
+      | .ok _ => false
+  check name
+    (noneOk && createTtlOk && updateTtlOk && subSecondOk && markerRefusedOk)
+    s!"create none {repr (create.headersWith? none)}, \
+      create ttl {repr (create.headersWith? (some 1500000000))}, \
+      update ttl {repr (update.headersWith? (some 1000000001))}, \
+      delete ttl {repr (delete.headersWith? (some 1000000000))}, \
+      purge ttl {repr (purge.headersWith? (some 1000000000))}"
+
 /-- Every KV check. -/
 def run : IO (List Result) := do
   let keyGrammarCheck ← keyGrammar
@@ -247,7 +378,11 @@ def run : IO (List Result) := do
   let deleteCheck ← deleteHeaders
   let purgeCheck ← purgeHeaders
   let mutationSubjectCheck ← mutationSubject
+  let ttlWireCheck ← ttlWireEncoding
+  let putHeadersCheck ← putHeadersBlocks
+  let mutationHeadersWithTtlCheck ← mutationHeadersWithTtl
   return [keyGrammarCheck, bucketMappingCheck, createCheck, updateCheck,
-    deleteCheck, purgeCheck, mutationSubjectCheck]
+    deleteCheck, purgeCheck, mutationSubjectCheck, ttlWireCheck,
+    putHeadersCheck, mutationHeadersWithTtlCheck]
 
 end NatsTest.JetStream.Kv

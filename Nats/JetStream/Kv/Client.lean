@@ -10,7 +10,7 @@
   sequences the ordinary JetStream exchanges a bucket is made of:
 
   * a bucket is created with `$JS.API.STREAM.CREATE.KV_<bucket>` and a minimal
-    stream configuration;
+    stream configuration, carrying the bucket's `allow_msg_ttl` flag;
   * a bucket's stream is read with subject-filtered, offset-paged
     `$JS.API.STREAM.INFO.KV_<bucket>` requests, updated with
     `$JS.API.STREAM.UPDATE.KV_<bucket>` carrying the stream's whole current
@@ -20,8 +20,12 @@
   * a write is a publish to the key's `$KV.<bucket>.<key>` subject with a
     reply, and the publish acknowledgement on that reply decides whether the
     store accepted it.  A create and an update carry the expected
-    last-subject-sequence header, and a delete carries the `KV-Operation: DEL`
-    tombstone header;
+    last-subject-sequence header; a put, a create and an update may also carry
+    `Nats-TTL` for a per-entry time-to-live when the bucket's stream allows it
+    (`allow_msg_ttl`), with the server requiring a duration of at least one
+    second and refusing a disabled stream's TTL as `(400, 10166)` and an
+    invalid one as `(400, 10165)`.  A delete carries the `KV-Operation: DEL`
+    tombstone header, and a delete and a purge carry no TTL;
   * a read is `$JS.API.STREAM.MSG.GET.KV_<bucket>` with `last_by_subj` set to
     the key's subject, and the response's message or its terminal API error
     decides the outcome;
@@ -164,7 +168,9 @@ inductive CreateError (transportError : Type) where
 
 /-- Why a write produced no publish acknowledgement. -/
 inductive MutationError (transportError : Type) where
-  /-- The bucket or key could not be made into a publish subject. -/
+  /-- The bucket or key could not be made into a publish subject, or a
+  requested per-entry TTL was refused before an exchange, including one below
+  the server's one-second minimum. -/
   | invalidRequest (message : String)
   /-- The core's request settled without an answer. -/
   | request (error : Nats.RequestError)
@@ -472,10 +478,10 @@ private def responseText (label : String) (message : Nats.Msg) : Except String S
 
 The members are the bucket's modeled settings: its stream name, its subject
 filter, limits retention, the requested storage, the per-subject history as
-`max_msgs_per_subject`, the maximum age and `new` discard.  The rollup member
-is the server's wire spelling `allow_rollup_hdrs`; `allow_rollup` is not a
-stream-config member the server accepts.  Members the bucket does not decide
-are omitted so the server applies its own defaults. -/
+`max_msgs_per_subject`, the maximum age, `new` discard and `allow_msg_ttl`.
+The rollup member is the server's wire spelling `allow_rollup_hdrs`;
+`allow_rollup` is not a stream-config member the server accepts.  Members the
+bucket does not decide are omitted so the server applies its own defaults. -/
 private def createBody (config : BucketConfig) : Json :=
   let stream := config.streamConfig
   Json.mkObj [
@@ -486,13 +492,16 @@ private def createBody (config : BucketConfig) : Json :=
     ("max_msgs_per_subject", Lean.toJson stream.max_msgs_per_subject),
     ("max_age", Lean.toJson stream.max_age),
     ("discard", Lean.toJson stream.discard),
-    ("allow_rollup_hdrs", Lean.toJson stream.allow_rollup)
+    ("allow_rollup_hdrs", Lean.toJson stream.allow_rollup),
+    ("allow_msg_ttl", Lean.toJson stream.allow_msg_ttl)
   ]
 
 /-- Create a bucket and return the broker's stream-create result.
 
 The exchange is one `$JS.API.STREAM.CREATE.KV_<bucket>` request whose body is
-the bucket's minimal stream configuration.  A successful reply is the decoded
+the bucket's minimal stream configuration, including its `allow_msg_ttl`
+flag.  `allowMsgTtl` is a create-time setting: an update preserves the
+server's current `allow_msg_ttl`.  A successful reply is the decoded
 `StreamCreateResponse`; a server refusal is `CreateError.apiError`, and a
 reply this layer cannot decode is `CreateError.malformed`.  A transport
 failure and a request timeout/no-responders/closed outcome stay their own
@@ -548,51 +557,82 @@ private def publish (client : Client transportError) (subject : String)
   | .error error => return .error (ExchangeError.toMutation error)
   | .ok message => return classifyAck message
 
-/-- Publish a modeled mutation's subject, payload and header block. -/
-private def publishMutation (client : Client transportError) (mutation : Mutation)
-    (payload : ByteArray) : IO (Except (MutationError transportError) Ack.PubAck) := do
+/-- Publish a modeled mutation with an optional per-entry TTL.
+
+The mutation's subject is checked with the key grammar and its header block is
+built by `Mutation.headersWith?` before any exchange: a refused key or a
+refused TTL is `MutationError.invalidRequest` and reaches no host callback. -/
+private def publishMutationWithTtl (client : Client transportError)
+    (mutation : Mutation) (payload : ByteArray) (ttlNs : Option Nat) :
+    IO (Except (MutationError transportError) Ack.PubAck) := do
   match mutation.subject? with
   | .error message => return .error (.invalidRequest message)
-  | .ok subject => publish client subject payload (some mutation.headers)
+  | .ok subject =>
+    match mutation.headersWith? ttlNs with
+    | .error message => return .error (.invalidRequest message)
+    | .ok headers => publish client subject payload (some headers)
+
+/-- Publish a modeled mutation's subject, payload and header block. -/
+private def publishMutation (client : Client transportError) (mutation : Mutation)
+    (payload : ByteArray) : IO (Except (MutationError transportError) Ack.PubAck) :=
+  publishMutationWithTtl client mutation payload none
 
 /-- Put bytes under a key unconditionally and return the publish
 acknowledgement.
 
 The exchange is one publish with a reply to the key's `$KV.<bucket>.<key>`
-subject, with no expected-sequence header: the latest write wins.  The
-acknowledgement's `seq` is the stored sequence the server reported.  A
-malformed acknowledgement, a server error, a request failure and a transport
-failure each keep their own `MutationError` case. -/
-def put (client : Client transportError) (bucket key : String) (payload : ByteArray) :
+subject, with no expected-sequence header: the latest write wins.  Without a
+TTL the publish is headerless.  With `ttlNs`, the publish carries
+`Nats-TTL: <duration>`; the server requires at least one second and refuses a
+shorter duration as `(400, 10165)` and a stream that does not allow per-message
+TTLs as `(400, 10166)`, both kept whole as `MutationError.apiError`.  A
+sub-second TTL is refused as `MutationError.invalidRequest` before any
+exchange.  The acknowledgement's `seq` is the stored sequence the server
+reported.  A malformed acknowledgement, a server error, a request failure and a
+transport failure each keep their own `MutationError` case. -/
+def put (client : Client transportError) (bucket key : String) (payload : ByteArray)
+    (ttlNs : Option Nat := none) :
     IO (Except (MutationError transportError) Ack.PubAck) := do
   match Key.subject? bucket key with
   | .error message => return .error (.invalidRequest message)
-  | .ok subject => publish client subject payload none
+  | .ok subject =>
+    match putHeaders? ttlNs with
+    | .error message => return .error (.invalidRequest message)
+    | .ok headers => publish client subject payload headers
 
 /-- Create a key only when its subject has no message.
 
 The exchange is one publish to the key's subject carrying
 `Nats-Expected-Last-Subject-Sequence: 0`, so the broker accepts it only for a
-subject with no stored message.  A publish acknowledgement's `seq` is the
-create's stored sequence.  An existing key is the server's exact
-`(400, 10071)` refusal, returned as `MutationError.conflict`. -/
+subject with no stored message.  With `ttlNs`, the same publish also carries
+`Nats-TTL`, and the server evaluates the expected sequence and the TTL
+together; a sub-second TTL is `MutationError.invalidRequest` before any
+exchange, and a server refusal keeps its whole `ApiError` under
+`MutationError.apiError`.  A publish acknowledgement's `seq` is the create's
+stored sequence.  An existing key is the server's exact `(400, 10071)`
+refusal, returned as `MutationError.conflict`. -/
 def createIfAbsent (client : Client transportError) (bucket key : String)
-    (payload : ByteArray) : IO (Except (MutationError transportError) Ack.PubAck) :=
-  publishMutation client (.create bucket key) payload
+    (payload : ByteArray) (ttlNs : Option Nat := none) :
+    IO (Except (MutationError transportError) Ack.PubAck) :=
+  publishMutationWithTtl client (.create bucket key) payload ttlNs
 
 /-- Update a key only when its subject's last sequence is `revision`.
 
 The exchange is one publish to the key's subject carrying the caller's
-revision as `Nats-Expected-Last-Subject-Sequence`.  This layer reads no
+revision as `Nats-Expected-Last-Subject-Sequence`.  With `ttlNs`, the same
+publish also carries `Nats-TTL` after the expected-sequence header, and the
+server evaluates both together; a sub-second TTL is
+`MutationError.invalidRequest` before any exchange, and a server refusal keeps
+its whole `ApiError` under `MutationError.apiError`.  This layer reads no
 current sequence and performs no retry: the revision the caller supplies is
 the compare-and-swap operand.  A revision that is no longer the subject's last
 sequence is the server's exact `(400, 10071)` refusal, returned as
 `MutationError.conflict`; a matching revision returns the publish
 acknowledgement with the new sequence. -/
 def compareAndUpdate (client : Client transportError) (bucket key : String)
-    (revision : Nat) (payload : ByteArray) :
+    (revision : Nat) (payload : ByteArray) (ttlNs : Option Nat := none) :
     IO (Except (MutationError transportError) Ack.PubAck) :=
-  publishMutation client (.update bucket key revision) payload
+  publishMutationWithTtl client (.update bucket key revision) payload ttlNs
 
 /-- Delete a key with a tombstone and return the publish acknowledgement.
 
@@ -714,8 +754,8 @@ private def updateSubject? (stream : String) : Except String String :=
 starts from the object the server reported and replaces only
 `max_msgs_per_subject`, `max_age` and `storage`.  Every other member stays
 exactly as the server sent it, including `allow_rollup_hdrs` (which a purge
-needs) and members the shared `StreamConfig` model does not name.  The
-decoded model is therefore never re-encoded into the update body. -/
+needs), `allow_msg_ttl` and members the shared `StreamConfig` model does not
+name.  The decoded model is therefore never re-encoded into the update body. -/
 private def updateConfigJson (configJson : Json) (config : BucketConfig) :
     Except String Json := do
   match configJson.getObj? with
@@ -960,6 +1000,8 @@ def bucketInfo (client : Client transportError) (bucket : String) :
 `config` is the bucket's complete requested settings: `history`, `maxAge` and
 `storage` replace those three stream-configuration members, and every other
 member of the current configuration is preserved as the server reported it.
+`allowMsgTtl` is a create-time setting: an update does not send or compare
+`allow_msg_ttl`, so the server's current value is preserved.
 The sequence is one `$JS.API.STREAM.INFO.KV_<bucket>` read followed by one
 `$JS.API.STREAM.UPDATE.KV_<bucket>` request carrying the whole configuration.
 
