@@ -427,6 +427,20 @@ def submit (client : Client)
   | .ok result => pure result
   | .error error => pure (.error error.message)
 
+/-- Publish one message with a `Nats-Msg-Id` header and wait for the stream's
+classified acknowledgement.
+
+The reply is the stream's acknowledgement on the request's generated inbox; an
+invalid acknowledgement text or a transport failure is returned as the error
+text. -/
+def publishWithAck (client : Client) (subject : String) (payload : ByteArray)
+    (messageId : String) (timeoutMs : Nat := 5000) :
+    IO (Except String Nats.JetStream.Submit.PublishOutcome) := do
+  match ← runClient client.runtime (Nats.Transport.LeanIn.JetStream.publishWithAck
+      client.inner subject payload messageId timeoutMs) with
+  | .ok result => pure result
+  | .error error => pure (.error error.message)
+
 end JetStream
 
 end TransportBridge

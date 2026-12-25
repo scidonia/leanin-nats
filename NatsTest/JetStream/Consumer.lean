@@ -157,6 +157,40 @@ def allDeliversRefresh : IO Result :=
     s!"appended {repr afterNew.state.ackPending}, refreshed {repr result.ackPending}, \
       well formed {wellFormed}"
 
+/-- Under `flow_control`, delivery and acknowledgement settle exactly like `all`:
+acknowledging a middle sequence leaves only the later pending records, delivery
+refreshes or appends, and every transition matches the `all` policy's state.
+The explicit policy on the same input leaves an earlier pending record behind,
+so the check observes cumulative settlement rather than any prefix removal. -/
+def flowControlSettlesLikeAll : IO Result :=
+  let three := pending [first, second, third]
+  let settled := step .flowControl three (.ack 2)
+  let zero := step .flowControl three (.ack 0)
+  let last := step .flowControl three (.ack 3)
+  let delivered := step .flowControl (pending [first]) (.deliver second)
+  let refreshed := step .flowControl delivered.state (.deliver firstRedelivered)
+  let parity :=
+    settled.state == (step .all three (.ack 2)).state &&
+      zero.state == (step .all three (.ack 0)).state &&
+      last.state == (step .all three (.ack 3)).state &&
+      delivered.state == (step .all (pending [first]) (.deliver second)).state &&
+      refreshed.state ==
+        (step .all (step .all (pending [first]) (.deliver second)).state
+          (.deliver firstRedelivered)).state
+  let explicitDiffers :=
+    (step .explicit three (.ack 2)).state == pending [first, third]
+  let wellFormed := wellFormedHolds refreshed.state
+  check
+    "under flow_control ack, deliveries and acknowledgements settle exactly like all"
+    (settled.state == pending [third] && zero.state == three &&
+      last.state == pending [] && delivered.state == pending [first, second] &&
+      refreshed.state == pending [firstRedelivered, second] &&
+      parity && explicitDiffers && wellFormed)
+    s!"prefix {repr settled.state.ackPending}, zero {repr zero.state.ackPending}, \
+      last {repr last.state.ackPending}, delivered {repr delivered.state.ackPending}, \
+      refreshed {repr refreshed.state.ackPending}, parity {parity}, \
+      explicit differs {explicitDiffers}, well formed {wellFormed}"
+
 /-- Every consumer check. -/
 def run : IO (List Result) := do
   let explicit ← explicitAccumulates
@@ -167,10 +201,11 @@ def run : IO (List Result) := do
   let allZero ← allAckZero
   let allLast ← allAckLast
   let allDelivers ← allDeliversRefresh
+  let flowControl ← flowControlSettlesLikeAll
   let none ← noneLeavesState
   let wfEmpty ← wellFormedEmpty
   let wfScripted ← wellFormedScripted
   return [explicit, redelivery, ackTargets, ackAbsent, allPrefix, allZero,
-    allLast, allDelivers, none, wfEmpty, wfScripted]
+    allLast, allDelivers, flowControl, none, wfEmpty, wfScripted]
 
 end NatsTest.JetStream.Consumer

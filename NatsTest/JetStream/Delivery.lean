@@ -283,6 +283,39 @@ def laterAckCrossesExhaustionRemoval : IO Result :=
       after ack 10 floor {afterTenth.ackFloor} pending {repr afterTenth.pending}, \
       after ack 13 floor {afterThirteenth.ackFloor} pending {repr afterThirteenth.pending}"
 
+/-- Under `flow_control`, every event produces the same state as under `all`: an
+acknowledgement settles the consumer-sequence prefix (leaving the later pending
+record, unlike `explicit`), and take, nak, working, term and expiry match the
+`all` policy's state on the same input. -/
+def flowControlSettlesLikeAll : IO Result :=
+  let flowControlConfig : Config := { cumulativeConfig with ackPolicy := .flowControl }
+  let first := pending (address 11 1 1) 30
+  let second := pending (address 12 2 1) 30
+  let third := pending thirdAddress 30
+  let state := stateWith [first, second, third] 10
+  let ackAddress := address 12 2 1
+  let settled := step flowControlConfig state (.settle ackAddress .ack)
+  let allPrefix := step cumulativeConfig state (.settle ackAddress .ack)
+  let explicitPrefix := step explicitConfig state (.settle ackAddress .ack)
+  let events : List Event :=
+    [ .take thirdAddress 0
+    , .settle firstAddress (.nak 40)
+    , .settle firstAddress (.working 40)
+    , .settle firstAddress .term
+    , .settle secondAddress .ack
+    , .ackWaitExpiry 1000 ]
+  let parity := events.all fun event =>
+    step flowControlConfig state event == step cumulativeConfig state event
+  check
+    "under flow_control ack, a settlement uses the cumulative prefix and every event matches all"
+    (settled == stateOf [third] 12 [13] &&
+      settled == allPrefix &&
+      explicitPrefix == stateOf [first, third] 10 [11, 12, 13] &&
+      parity)
+    s!"flowControl ack {repr settled.pending} floor {settled.ackFloor}, \
+      all ack {repr allPrefix.pending} floor {allPrefix.ackFloor}, \
+      explicit ack {repr explicitPrefix.pending}, event parity {parity}"
+
 /-- Every Delivery check. -/
 def run : IO (List Result) := do
   let take ← takeCarriesAckAddress
@@ -298,7 +331,8 @@ def run : IO (List Result) := do
   let sparse ← sparseStreamSequencesAdvanceFloor
   let termCross ← laterAckCrossesTermRemoval
   let exhaustionCross ← laterAckCrossesExhaustionRemoval
+  let flowControl ← flowControlSettlesLikeAll
   return [take, ack, nak, working, term, expiry, exhausted, bound, floor,
-    allSequence, sparse, termCross, exhaustionCross]
+    allSequence, sparse, termCross, exhaustionCross, flowControl]
 
 end NatsTest.JetStream.Delivery

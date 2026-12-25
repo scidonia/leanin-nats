@@ -31,6 +31,16 @@
   100 this model does not know, is passed on as a delivery, because Push's own
   surface is the place an unrecognized message becomes visible.
 
+  `AckPolicy.flowControl` is accepted and accounted like `all`: the loop takes
+  a ticket only when the mirrored engine holds the delivery, and settles it the
+  way `.all` does.  A limitation of this loop is that `Ops.reply` publishes an
+  empty body on the control message's reply subject, while the server's
+  flow-control acknowledgement path reads the `Nats-Last-Consumer` and
+  `Nats-Last-Stream` response headers (`server/consumer.go:6103-6122`).  The
+  `Ops.reply` signature cannot express those headers, so the policy is
+  accepted and settles like `all` here, but the server's flow-control response
+  header expectation is not met by this transport surface.
+
   A control reply is published only after every piece of work the loop accepted
   has finished, under every acknowledgement policy, `.none` included:
 
@@ -656,11 +666,11 @@ private def admitOrdered {Error : Type} (model : Std.Mutex (Model Error))
 
 Under `.none` the push runtime dispatches every delivery it reads and settles
 nothing, so every message takes its own ticket, retired when its handler
-returns.  Under `.explicit` and `.all` the ticket is taken only when the
-mirrored engine holds the delivery — the same decision Push will make — and a
-redelivery of a sequence already in flight takes no ticket: Push defers it
-instead, and the running handler's decision transfers the ticket when it
-rejects the delivery.
+returns.  Under `.explicit`, `.all` and `.flowControl` the ticket is taken only
+when the mirrored engine holds the delivery — the same decision Push will
+make — and a redelivery of a sequence already in flight takes no ticket: Push
+defers it instead, and the running handler's decision transfers the ticket
+when it rejects the delivery.
 
 The mirrored take passes time zero because the push loop never observes an
 acknowledgement-wait expiry, so only the pending membership, the floor and the
@@ -680,7 +690,7 @@ private def recordAccepted {Error : Type} (config : Config)
       | none =>
         set ({ current with unsequenced := current.unsequenced + 1 }
           : Model Error)
-  | .explicit | .all =>
+  | .explicit | .all | .flowControl =>
     match address with
     | none =>
       model.atomically do
@@ -937,7 +947,7 @@ private def guardedHandler {Client Subscription Error : Type}
             | some streamSeq =>
               (removeTicket current.tickets streamSeq, current.unsequenced)
             | none => (current.tickets, current.unsequenced - 1)
-          | .explicit | .all =>
+          | .explicit | .all | .flowControl =>
             match streamSeq? with
             | some _ => (current.tickets, current.unsequenced)
             | none => (current.tickets, current.unsequenced - 1)

@@ -13,6 +13,7 @@ import NatsTest.JetStream.Consumer
 import NatsTest.JetStream.Fetch
 import NatsTest.JetStream.FetchReceive
 import NatsTest.JetStream.Get
+import NatsTest.JetStream.Direct
 import NatsTest.JetStream.Kv
 import NatsTest.JetStream.Object
 import NatsTest.JetStream.Umbrellas
@@ -36,6 +37,7 @@ def run : IO (List Result) := do
   let fetch ← Fetch.run
   let fetchReceive ← FetchReceive.run
   let get ← Get.run
+  let direct ← Direct.run
   let kv ← Kv.run
   let objects ← Object.run
   let delivery ← Delivery.run
@@ -45,7 +47,7 @@ def run : IO (List Result) := do
   let runtimePull ← RuntimePull.run
   let service ← Service.run
   return streamConfig ++ consumerConfig ++ ack ++ streamApi ++ consumerApi ++
-    consumer ++ fetch ++ fetchReceive ++ get ++ kv ++ objects ++ delivery ++
+    consumer ++ fetch ++ fetchReceive ++ get ++ direct ++ kv ++ objects ++ delivery ++
     submit ++ runtimePush ++ runtimeFlow ++ runtimePull ++ service
 
 end NatsTest.JetStream

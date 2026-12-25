@@ -2,9 +2,9 @@
 # The workspace gate: build the core and run its checks, then build and run
 # the optional packages' checks, the leanin-nats-transport package's drivers and
 # selectors, the auth-nkey pure, flow and live checks, and every example
-# package's build and live scenarios: echo; jetstream-echo (JE1–JE3); the ten
-# JetStream KV scenarios (KV1–KV10); the thirteen JetStream object scenarios
-# (JO1–JO13); the JetStream administration scenarios (AD1–AD3); the JetStream
+# package's build and live scenarios: echo; jetstream-echo (JE1–JE3); the
+# thirteen JetStream KV scenarios (KV1–KV13); the thirteen JetStream object
+# scenarios (JO1–JO13); the JetStream administration scenarios (AD1–AD6); the JetStream
 # service scenarios (JS1–JS4); the queue scenario (JQ1); the push-window
 # scenarios (PW1 and PW1-CAP); the service-micro scenarios (SM1–SM7); and the
 # dead-letter scenarios (JDP1–JDP3). In the slow set it runs the
@@ -191,6 +191,12 @@ live "examples/jetstream-kv: live bucket keys omit markers and return after a pu
 
 live "examples/jetstream-kv: bucket info, counts, update, storage refusal and delete (KV10)" bash examples/jetstream-kv/scripts/test.sh KV10
 
+live "examples/jetstream-kv: per-entry TTL readable then expiring to no-message, control survives (KV11)" bash examples/jetstream-kv/scripts/test.sh KV11
+
+live "examples/jetstream-kv: wildcard watches a.* and a.> deliver matching keys and exclude siblings (KV12)" bash examples/jetstream-kv/scripts/test.sh KV12
+
+live "examples/jetstream-kv: bucket purge returns the stored count, erases markers and keeps the stream (KV13)" bash examples/jetstream-kv/scripts/test.sh KV13
+
 live "examples/jetstream-object: multi-chunk object round trip, list and delete (JO1)" bash examples/jetstream-object/scripts/test.sh JO1
 
 live "examples/jetstream-object: failed chunk purge after the tombstone is reported (JO2)" bash examples/jetstream-object/scripts/test.sh JO2
@@ -225,6 +231,12 @@ live "examples/jetstream-admin: stream create, info, update and delete (AD1)" ba
 live "examples/jetstream-admin: consumer create, info and delete (AD2)" bash examples/jetstream-admin/scripts/test.sh AD2
 
 live "examples/jetstream-admin: stream and consumer lists and names report created objects (AD3)" bash examples/jetstream-admin/scripts/test.sh AD3
+
+live "examples/jetstream-admin: stream config breadth round trip through create and info (AD4)" bash examples/jetstream-admin/scripts/test.sh AD4
+
+live "examples/jetstream-admin: consumer config breadth round trip through create and info (AD5)" bash examples/jetstream-admin/scripts/test.sh AD5
+
+live "examples/jetstream-admin: direct get reads stored messages by sequence and last subject (AD6)" bash examples/jetstream-admin/scripts/test.sh AD6
 
 step "examples/jetstream-service: build"
 (cd examples/jetstream-service && lake build)

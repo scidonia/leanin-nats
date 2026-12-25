@@ -6,11 +6,18 @@
   that address: `ack` settles it, `term` settles it without redelivery, `nak`
   requests redelivery, and `working` keeps it pending while the acknowledgement
   wait starts again.  An explicit acknowledgement settles the one addressed
-  delivery, while an `all` acknowledgement settles every pending delivery whose
-  consumer sequence is at or below the addressed consumer sequence.  A pending
+  delivery, while an `all` or `flow_control` acknowledgement settles every
+  pending delivery whose consumer sequence is at or below the addressed
+  consumer sequence (the server's `AckFlowControl` path shares the `AckAll`
+  case, so `.flowControl` settles through `ackAll`).  A pending
   delivery whose acknowledgement wait elapsed is redelivered by the next expiry
   event, and a delivery that has already been delivered its configured maximum
   number of times is removed instead of delivered again.
+
+  The `AckAddress` a delivery is taken with is parsed from the delivered
+  message's `reply` subject, not the reply subject of the publish request that
+  stored the message; application correlation travels in the payload or through
+  a second result stream.
 
   Time is an input, never a clock: a take, a `nak` and a `working` carry the
   time they happened, and `ackWaitExpiry` carries the time it observes.  A take,
@@ -313,6 +320,7 @@ def step (config : Config) (state : State) (event : Event) : State :=
   | _, .take address now => take config state address now
   | .explicit, .settle address .ack => ackExplicit state address
   | .all, .settle address .ack => ackAll state address
+  | .flowControl, .settle address .ack => ackAll state address
   | _, .settle address (.nak now) => nak state address now
   | _, .settle address (.working now) => working config state address now
   | _, .settle address .term => term state address

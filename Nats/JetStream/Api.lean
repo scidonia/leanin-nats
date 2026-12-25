@@ -1,13 +1,16 @@
 /-
   The JetStream administration API umbrella.
 
-  A caller that needs the stream or consumer administration exchange reads this
-  module instead of the leaf modules: it re-exports the shared error object and
-  decoder (`Nats.JetStream.Api.Error`), the stream administration subjects and
-  typed request/response JSON (`Nats.JetStream.Api.Stream`), and the consumer
-  administration ones (`Nats.JetStream.Api.Consumer`).  This module adds no
+  A caller that needs the stream or consumer administration exchange, or the
+  direct-get exchange, reads this module instead of the leaf modules: it
+  re-exports the shared error object and decoder (`Nats.JetStream.Api.Error`),
+  the stream administration subjects and typed request/response JSON
+  (`Nats.JetStream.Api.Stream`), the consumer administration ones
+  (`Nats.JetStream.Api.Consumer`), and the direct-get subject, selector, body
+  and response decoder (`Nats.JetStream.Api.Direct`).  This module adds no
   definitions of its own.
 -/
 import Nats.JetStream.Api.Error
 import Nats.JetStream.Api.Stream
 import Nats.JetStream.Api.Consumer
+import Nats.JetStream.Api.Direct

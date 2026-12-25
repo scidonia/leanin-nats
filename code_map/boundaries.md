@@ -11,7 +11,7 @@ none of them establishes anything about a server.
 38 in `Nats/Client/Invariants.lean:24-94`, 38 in
 `Nats/Service/Invariants.lean:17-281` and 6 in
 `Nats/JetStream/Invariants.lean:21-27`. The delivery theorem is also audited beside
-its own model (`Nats/JetStream/Invariants/Delivery.lean:947-948`), so a build reports
+its own model (`Nats/JetStream/Invariants/Delivery.lean:983-984`), so a build reports
 it twice while this count includes it once. What they establish, and where each
 statement stops:
 
@@ -186,7 +186,7 @@ transport route calls them; their proofs and witnesses stand on their own.
 **The JetStream models.** Six gated results state three pure JetStream models. Four
 ([proof map](proofs.md#the-jetstream-model-results)) are the acknowledgement-pending
 bookkeeping
-(`Nats/JetStream/Consumer.lean:67`): every transition preserves the invariant that no
+(`Nats/JetStream/Consumer.lean:78`): every transition preserves the invariant that no
 two pending records share a stream sequence; an `explicit` acknowledgement leaves
 exactly the pre-state records whose sequence differs from the acknowledged one; an
 `all` acknowledgement leaves exactly those strictly later; and, under `explicit`, a
@@ -210,6 +210,28 @@ message are inputs, a redelivery is a value rather than a timer, and no result s
 server redelivered a message, accepted an acknowledgement, agreed with the pending
 count, or sent no more than the batch the caller asked for. `Submit` has no theorem:
 its classification, route correlation and retry identity are model-checked only.
+
+`Consumer.Delivery.ackSubject` is a subject text in the `Consumer` bookkeeping
+model and `Delivery.Pending.ackAddress` is an `AckAddress` in the `Delivery`
+engine; they are fields of two distinct models, and binding a delivered
+message's `reply` subject to an acknowledgement address is the runtime/parser
+boundary, not a theorem. The runtime push and pull loops
+(`Nats/JetStream/Runtime/Push.lean:256-262` and
+`Nats/JetStream/Runtime/Pull.lean:262-273`) read the delivered message's `reply`
+subject, parse its text with `AckAddress.parse?` (push, yielding an optional
+address) or `AckAddress.parse` (pull) (`Nats/JetStream/Ack/Protocol.lean:126`,
+scripted-checked in `NatsTest/JetStream/Ack.lean`), and pass the parsed
+`AckAddress` into `Delivery` when one is produced. No theorem says the reply
+subject of the publish request that stored the message reaches the consumer on
+the delivery. The correlation route is the payload or a second result stream:
+the payload route
+is taken by `examples/jetstream-echo/` (pull), `examples/jetstream-service/`
+(push and pull) and `examples/jetstream-dlq/` (push); `examples/jetstream-queue/`
+and `examples/jetstream-push-window/` use the delivered `reply` only as
+settlement address; `examples/jetstream-kv/` reads the stream sequence from the
+`$JS.ACK` reply subject its deliveries carry for a watch entry, while the
+watch's ephemeral consumer configures `ack_policy := .none`, so the watch
+publishes no acknowledgement.
 
 **The policy log.** Three further results, outside the default build, state the
 service delivery policy's pure dedupe log
@@ -252,23 +274,24 @@ the theorem state the property a reader had in mind.
 
 ## 2. What is checked
 
-477 checks are registered across nine groups and run by `nats-test`
+510 checks are registered across nine groups and run by `nats-test`
 (`NatsTest/Main.lean:22-32`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
 (`NatsTest/Info.lean:113`), 66 credentials (`NatsTest/Auth.lean:694`), 81 machine
 (`NatsTest/Connection.lean:1090`), 65 client-model checks
 (`NatsTest/Client.lean:17-24`) — 19 headers, 3 inbound, 5 subject, 6 queue, 8 request
-and 24 session — 28 recovery checks (`NatsTest/Recovery.lean:194`) — 181 JetStream
-checks (`NatsTest/JetStream.lean:7-47`) — 14 stream config, 9 consumer config, 14
-acknowledgement, 14 stream administration, 12 consumer
-administration, 11 consumer transitions, 13 pull request and status, 7 fetch
-receive, 6 message get, 7 KV, 14 object, 13 delivery, 6 submit, 9 runtime push, 10
-runtime flow, 19 runtime pull and 3 service binding — 2 JWT handshake checks
-(`NatsTest/JwtHandshake.lean:98`) and 9 service checks (`NatsTest/Service.lean:369`).
+and 24 session — 28 recovery checks (`NatsTest/Recovery.lean:194`) — 214 JetStream
+checks (`NatsTest/JetStream.lean:7-51`) — 20 stream config, 15 consumer config, 14
+acknowledgement, 16 stream administration, 12 consumer
+administration, 12 consumer transitions, 13 pull request and status, 7 fetch
+receive, 6 message get, 7 direct get, 20 KV, 14 object, 14 delivery, 6 submit, 10
+runtime push, 11 runtime flow, 19 runtime pull and 3 service binding — 2 JWT
+handshake checks (`NatsTest/JwtHandshake.lean:98`) and 9 service checks
+(`NatsTest/Service.lean:369`).
 Each drives a public function with literal bytes, JSON or a scripted state and
 asserts on the exact value or the ordered effects; none opens a socket, reads a
 file or consults a wall clock, and the runtime checks use check-supplied operations,
 fakes and clocks rather than a broker. The per-group entries above are their
-measured counts and total 477, matching the runner's tally of 477 checks in nine
+measured counts and total 510, matching the runner's tally of 510 checks in nine
 groups, including the `NatsTest.Recovery` group's 28 checks.
 
 The service model now has its own group. `NatsTest/Service.lean` drives the pure
@@ -581,11 +604,15 @@ The core library does not provide these, and no theorem is about them:
   than send an empty signature (`Nats/Connection.lean:272-285`).
 - **A dedicated adapter-package broker contract.** The JetStream
   layer under `Nats/JetStream/`
-  holds the stream and consumer configuration values, the stream and consumer
-  administration subjects, request bodies and typed responses, the acknowledgement
-  subject parser and acknowledgement bodies, the publish acknowledgement, the
-  consumer's acknowledgement-pending bookkeeping, the pure delivery engine, the
-  pure submit model, the pull request with its typed
+  holds the stream and consumer configuration values (including the stream's
+  mirror/sources, republish, direct-access flags, metadata, placement and
+  compression; the consumer's backoff, filter subjects, batch bound, flow-control
+  flag and idle heartbeat; and the seven closed policy value sets), the stream and
+  consumer administration subjects, request bodies and typed responses, the
+  direct-get request subject, selector/body and raw response decoder, the
+  acknowledgement subject parser and acknowledgement bodies, the publish
+  acknowledgement, the consumer's acknowledgement-pending bookkeeping, the pure
+  delivery engine, the pure submit model, the pull request with its typed
   statuses, the receive machine that counts one batch, and the message-get,
   key-value and object-store models — the object store's `Chunk` leaf adds the
   streaming chunk framer, incremental SHA-256 and per-chunk digest, and its
@@ -595,10 +622,13 @@ The core library does not provide these, and no theorem is about them:
   operations; they name no concrete transport, and `Nats.lean` does not import
   them. The three clients — `Kv.Client`, `Object.Client` and `Admin.Client` —
   sequence an operation into caller-supplied callbacks and import no transport;
-  the object client's `Broker` seam is a request, a publish, an acknowledged
-  `publishAck` and a bounded `pullBatch` (with its streaming `Source`/`Sink`
-  callbacks beside it), and the administration client's `Host`
-  is one bounded request/reply exchange per request, with a listing's pages
+  the KV client covers the bucket lifecycle and status, per-entry TTL writes,
+  wildcard pattern watches, bucket purge, key existence and key revisions beside
+  enumeration and history; the object client's `Broker` seam is a request, a
+  publish, an acknowledged `publishAck` and a bounded `pullBatch` (with its
+  streaming `Source`/`Sink` callbacks beside it), and the
+  administration client's `Host` is one bounded request/reply exchange per
+  request, with a listing's pages
   aggregated from the server-reported `offset + limit`. The runtime's checks drive scripted operations and fakes rather
   than a broker, and no theorem establishes its IO completion or settlement;
   `Submit` has no theorem. No check in the group contacts a broker; the LeanIn
@@ -627,15 +657,17 @@ The core library does not provide these, and no theorem is about them:
   exchanges observed in the
   tree are the example contracts: the echo example's three real-broker scenarios
   (the round trip, terminal malformed work, and a failed echo publication
-  recovered by redelivery), the KV example's ten bucket contracts (KV1–KV10),
+  recovered by redelivery), the KV example's thirteen bucket contracts (KV1–KV13),
   the object example's thirteen contracts (JO1, JO3–JO11 and JO13 against a
   broker; JO2 over a caller-supplied fake; JO12's three broker cases —
   missing-prefix refusal, stored-prefix-at-index-0 refusal with its index-1
   control, and the untouched-prefix control — and its two fake-`Broker` cases —
   unsupported-response refusal and listed-prefix control; object resume over generic
   filtered `STREAM.INFO` and `STREAM.MSG.GET` since the observed server has no
-  dedicated object-store resume endpoint), the administration example's three contracts
-  (AD1–AD3), the service example's four scenarios (JS1 push completion and
+  dedicated object-store resume endpoint), the administration example's six
+  contracts (AD1–AD6: stream and consumer lifecycle, list and names, stream and
+  consumer configuration breadth, and direct get), the service example's four scenarios
+  (JS1 push completion and
   acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4
   pull failure exit), the queue example's JQ1 (a grouped
   explicit-acknowledgement consumer on the direct `Push.run` route; grouped
@@ -660,13 +692,23 @@ The core library does not provide these, and no theorem is about them:
   contracts, and Flow's external control signal also lacks one. Reasoning about
   JetStream delivery remains conditional, and the value and model modules run no
   exchange of their own.
-- **NATS 2.11 administration features and direct get.** Consumer priority groups,
-  consumer pause, per-message TTL and subject transforms are not modelled by any
-  client here. The direct `STREAM.MSG.GET` API is also out of scope; it is not the
+- **NATS 2.11 administration features.** Consumer priority groups, consumer
+  pause and subject transforms are not modelled by any client here. Per-message
+  TTL is modelled for the KV client: the KV bucket's `allowMsgTtl` create flag
+  maps to the shared stream `allow_msg_ttl` member, and KV writes carry the
+  optional `Nats-TTL` header; generic per-message TTL publishing outside the KV
+  client is not modelled. Direct get
+  (`$JS.API.DIRECT.GET.<stream>`) is modeled by `Nats.JetStream.Api.Direct` as a
+  pure request subject, selector/body and raw response decoder with typed
+  success/missing/bad-request/end-of-batch/status outcomes; it adds no
+  administration client operation, and the server's alternate subject-suffix form
+  plus its `max_bytes`, `start_time`, `multi_last`, `up_to_seq`, `up_to_time` and
+  `no_hdr` request members stay unmodeled (2.15.3 has no `no_wait` member). The
   request/reply `STREAM.MSG.GET` that `Object.Client` uses to read metadata and
   chunks (in `get`, `getToSink`, `info` and `resumeUpload`;
-  `Nats/JetStream/Object/Client.lean:889`, `:1019`). `wss://` and TLS work is tracked
-  outside this completion phase. No event rate is measured anywhere in this tree.
+  `Nats/JetStream/Object/Client.lean:889`, `:1019`) is unchanged. `wss://` and TLS
+  work is tracked outside this completion phase. No event rate is measured
+  anywhere in this tree.
 - **Leafnode.** The leafnode protocol is a server-to-server link, not a client
   transport, so it is not on the client's route at all (`README.md`, "Roadmap";
   `docs/architecture.md`, "Phases").
@@ -742,6 +784,38 @@ contracts add chain and name refusals, a bounded handshake and a typed stream
 failure against that build, two test-controlled peers and fixture certificates;
 none of them says anything about another server version, a proxy or a trust store.
 
+No theorem in this repository bridges to a LeanIn axiom or states a LeanIn model
+result: the core package declares no LeanIn dependency, `Nats` and `NatsTest`
+import no LeanIn module, and the transport package's two private helper
+theorems state lookup and membership facts over this repository's handler lists;
+by inspection their statements and proofs mention no LeanIn declaration. They
+are not in the gate, so this is a source-level observation rather than an axiom
+audit. The transport package builds on LeanIn pinned at `v0.34.0`
+(`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`;
+`packages/transport-leanin/lakefile.lean:67`), and the four audited LeanIn model
+modules — `Cancel`, `Cell`, `OwnerLifetime` and `Ordering`, 128 source theorems
+checked by LeanIn's own explicit, compile-failing audit
+(`LeanIn/Test/AxiomAudit.lean:39-40,81-211`; `LeanIn/Test/axiom-audit.sh`) — are
+LeanIn's evidence, not ours. `Pool.Consistent` with its step laws, along with
+the `Multi` obligations, are outside that audit. The `#print axioms` lines in the
+pool and `Multi` model files are LeanIn's own printed reports, not the
+kernel-record `Lean.collectAxioms` check this repository's core gate uses
+(`Nats/Connection/Invariants.lean:65`); the pool block
+(`LeanIn/Model/Pool.lean:628-641`) omits `steal_conserves`, so this page claims
+no axiom reading for that law, and the `Multi` obligations' lines are
+`LeanIn/Model/Multi.lean:1834-1836`. D30 records the three obligations' printed
+`#print axioms` lines as exactly `[propext, Quot.sound]` (LeanIn's
+`docs/decisions.md:524`), and this repository does not import the audit module,
+run its wrapper, or re-check those lines. The multi-carrier pool→executor
+composition over LeanIn's P worker carriers (not the transport's four carriers
+`tcp`, `tls`, `ws` and `wss`) is LeanIn's named assumption D30, argued rather
+than proved and tracked at upstream `scidonia/leanin#114` (LeanIn's
+`docs/decisions.md:520-530`), and `Nats/JetStream/Runtime/Flow.lean`'s liveness
+bound in this tree is a runtime heartbeat-stall deadline
+(`:76-84,161-168`). Our transport contracts observe runtime behaviour against the
+pinned sources and a broker build; they do not prove executor liveness or a
+model-to-runtime composition.
+
 ## 6. Re-deriving this page
 
 - Counts come from source: the connection gate's thirteen lists
@@ -751,16 +825,16 @@ none of them says anything about another server version, a proxy or a trust stor
   (`Nats/JetStream/Invariants.lean:21-27`) names 6 — 164 unique names in total, from
   the four files' `#assert_core_axioms` registrations rather than a build-output
   summary; the delivery theorem is registered a second time beside its model
-  (`Nats/JetStream/Invariants/Delivery.lean:947-948`), so the four-file count names
+  (`Nats/JetStream/Invariants/Delivery.lean:983-984`), so the four-file count names
   it once while a build reports it twice. The
   check counts come from `nix develop -c lake build nats-test` followed by
-  `nix develop -c .lake/build/bin/nats-test`, whose tally is `477 checks passed`; the
-  JetStream subtotal of 181 is the number the seventeen run modules under
-  `NatsTest/JetStream/` register (eighteen imports including the compile-only
-  `Umbrellas`) — the original eleven contribute 14, 9, 14, 14, 12, 11, 13, 7, 6, 7
-  and 14, `Delivery`, `Submit`, `RuntimePush`, `RuntimeFlow` and `RuntimePull`
-  contribute 13, 6, 9, 10 and 19, and `Service` contributes 3 — and it matches the
-  contiguous JetStream block of that run's output.
+  `nix develop -c .lake/build/bin/nats-test`, whose tally is `510 checks passed`; the
+  JetStream subtotal of 214 is the number the eighteen run modules under
+  `NatsTest/JetStream/` register (nineteen imports including the compile-only
+  `Umbrellas`) — the original eleven contribute 20, 15, 14, 16, 12, 12, 13, 7, 6, 20
+  and 14, `Direct`, `Delivery`, `Submit`, `RuntimePush`, `RuntimeFlow` and
+  `RuntimePull` contribute 7, 14, 6, 10, 11 and 19, and `Service` contributes 3 —
+  and it matches the contiguous JetStream block of that run's output.
 - Rows in section 3 are re-checked by searching for the identifier's declaration and for
   an `example` beside it; a new witness would make a row stale.
 - The 164 is a source count, not a build-output summary. A registration is one name

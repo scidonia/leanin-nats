@@ -112,6 +112,14 @@ theorem step_preserves_wellFormed
     | ack sequence =>
       simp only [step]
       exact List.Sublist.nodup (List.Sublist.map Delivery.streamSeq List.filter_sublist) hstate
+  | flowControl =>
+    cases input with
+    | deliver d =>
+      simp only [step]
+      exact refresh_nodup state.ackPending d hstate
+    | ack sequence =>
+      simp only [step]
+      exact List.Sublist.nodup (List.Sublist.map Delivery.streamSeq List.filter_sublist) hstate
 
 /-! ## A concrete witness -/
 

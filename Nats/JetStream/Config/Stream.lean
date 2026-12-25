@@ -7,7 +7,8 @@
   between releases, so a member this record does not name is skipped whole.  A
   modeled member with the wrong type, and a JSON text that is not a well-formed
   object, are errors: a wrong-typed member decoded as a default would hide what
-  the server actually sent.
+  the server actually sent.  A present `null` is a wrong-typed member and is
+  refused; only an absent key takes the default.
 
   Signed members keep the server's `-1` unlimited sentinel and durations are
   integer nanoseconds, so a decoded value is compared with the literal wire
@@ -16,20 +17,43 @@
   `replicas`.
 
   Only `name` is required.  A missing member decodes as the server's default:
-  `subjects` as the stream name (`StreamConfig`: "If subjects is empty the name
-  will be used", which also covers an explicitly empty array), `retention` as
-  `"limits"`, `storage` as `"file"`, the five `-1`-sentinelled limits as `-1`,
-  `max_age` as `0`, `discard` as `"old"`, `num_replicas` as `1`, `no_ack` as
-  `false`, and `duplicate_window` as two minutes (`StreamDefaultDuplicatesWindow`)
-  clamped to a shorter nonzero `max_age`.  The server also normalizes a zero
-  value where zero is not a configuration of its own — a zero limit is `-1`,
-  zero replicas is `1`, a zero duplicate window is that same default — so the
-  decoder applies the same normalization and a decoded record never carries a
-  zero sentinel.  An explicit `duplicate_window` above a nonzero `max_age` is
-  refused, because the server refuses it; the clamp applies only to the default
-  the server installs.  A caller that wants "the server default" omits the member or
-  sends the zero the server accepts; the record it gets back holds the
-  normalized value, and encoding writes the values the record holds.
+  for an ordinary stream `subjects` as the stream name (`StreamConfig`: "If
+  subjects is empty the name will be used", which also covers an explicitly
+  empty array), but as the empty array for a mirror or source stream: the
+  server refuses a mirror with nonempty subjects and omits `subjects` for
+  mirror and source streams, so an absent or empty `subjects` decodes as the
+  stream name only when `mirror` is `none` and `sources` is empty.  `retention`
+  as `"limits"`, `storage` as `"file"`, the five `-1`-sentinelled limits as
+  `-1`, `max_age` as `0`, `discard` as `"old"`, `num_replicas` as `1`,
+  `no_ack` as `false`, and `duplicate_window` as two minutes
+  (`StreamDefaultDuplicatesWindow`)
+  clamped to a shorter nonzero `max_age`.  `allow_direct`, `mirror_direct` and
+  `allow_msg_ttl` default to `false`; `mirror`, `republish` and `placement` to
+  `none`; `sources` to empty; `metadata` to empty; and `compression` to
+  `"none"`.  The server also normalizes a zero value where zero is not a
+  configuration of its own — a zero limit is `-1`, zero replicas is `1`, a zero
+  duplicate window is that same default — so the decoder applies the same
+  normalization and a decoded record never carries a zero sentinel.  An
+  explicit `duplicate_window` above a nonzero `max_age` is refused, because the
+  server refuses it; the clamp applies only to the default the server installs.
+
+  `mirror` and the `sources` entries are `StreamSource` records: `name` is
+  required and `filter_subject`, `opt_start_seq` and `opt_start_time` are
+  optional members whose absence is `none`; the server's `subject_transforms`,
+  `external` and `consumer` source members are not modeled and are skipped
+  whole.  `republish` carries required `src` and `dest` with `headers_only`
+  defaulting to `false`.  `placement` carries an optional `cluster` and a
+  `tags` array.  `metadata` is a JSON object of string values, decoded in the
+  object's deterministic key order.  A caller that wants "the server default"
+  omits the member or sends the zero the server accepts; the record it gets back
+  holds the normalized value, and encoding writes the values the record holds:
+  `subjects` is always written, including the empty array a mirror or source
+  stream carries; `allow_direct`, `mirror_direct`, `allow_msg_ttl` and
+  `compression` are always written, while `mirror`, `republish` and `placement`
+  are omitted when `none`, `sources` when empty, and `metadata` when empty.
+  Members this module does not model — such as `description`,
+  `subject_transform`, `sealed`, `deny_delete`, `deny_purge` and
+  `allow_rollup_hdrs` — are skipped whole.
 -/
 import Lean.Data.Json
 import Nats.JetStream.Types
@@ -38,6 +62,208 @@ namespace Nats
 namespace JetStream
 
 open Lean
+
+/-! ## Nested configuration records -/
+
+/-- One object member of a JSON object encoder, absent when the value is
+`none`. -/
+private def field (key : String) (value : Option Json) : List (String × Json) :=
+  match value with
+  | none => []
+  | some json => [(key, json)]
+
+/-- A required string member of a labeled JSON object. -/
+private def reqStringMember (label key : String) (json : Json) : Except String String :=
+  match json.getObjVal? key with
+  | .ok value =>
+    match value.getStr? with
+    | .ok string => pure string
+    | .error _ =>
+      throw s!"{label} member {key} must be a string, got {value.compress}"
+  | .error _ => throw s!"{label} has no member {key}"
+
+/-- An optional string member of a labeled JSON object; absent is `none`. -/
+private def optStringMember (label key : String) (json : Json) :
+    Except String (Option String) :=
+  match json.getObjVal? key with
+  | .error _ => pure none
+  | .ok value =>
+    match value.getStr? with
+    | .ok string => pure (some string)
+    | .error _ =>
+      throw s!"{label} member {key} must be a string, got {value.compress}"
+
+/-- An optional nonnegative integer member of a labeled JSON object; absent is
+`none`, and a negative number is refused rather than wrapped to `Nat`. -/
+private def optNatMember (label key : String) (json : Json) :
+    Except String (Option Nat) :=
+  match json.getObjVal? key with
+  | .error _ => pure none
+  | .ok value =>
+    match value.getNat? with
+    | .ok natural => pure (some natural)
+    | .error _ =>
+      throw s!"{label} member {key} must be a nonnegative integer, got {value.compress}"
+
+/-- A boolean member of a labeled JSON object, decoding as `absent` when the
+key is missing. -/
+private def boolMemberOf (label key : String) (json : Json) (absent : Bool) :
+    Except String Bool :=
+  match json.getObjVal? key with
+  | .error _ => pure absent
+  | .ok value =>
+    match value.getBool? with
+    | .ok boolean => pure boolean
+    | .error _ =>
+      throw s!"{label} member {key} must be a boolean, got {value.compress}"
+
+/-- An array-of-strings member of a labeled JSON object, decoding as `absent`
+when the key is missing. -/
+private def stringsMemberOf (label key : String) (json : Json) (absent : Array String) :
+    Except String (Array String) :=
+  match json.getObjVal? key with
+  | .error _ => pure absent
+  | .ok value =>
+    match value.getArr? with
+    | .error _ =>
+      throw s!"{label} member {key} must be an array, got {value.compress}"
+    | .ok elements =>
+      elements.mapM fun element =>
+        match element.getStr? with
+        | .ok string => pure string
+        | .error _ =>
+          throw s!"{label} member {key} elements must be strings, got {element.compress}"
+
+/-- A stream's mirror or one of its sources.
+
+`name` is the source stream's name; `filter_subject`, `opt_start_seq` and
+`opt_start_time` are optional source settings that are omitted from the wire
+object when absent.  The server's `subject_transforms`, `external` and
+`consumer` source members are not modeled and are skipped whole. -/
+structure StreamSource where
+  /-- The source stream's name. -/
+  name : String
+  /-- The subject filter applied to the source stream, when filtered. -/
+  filter_subject : Option String := none
+  /-- The start sequence in the source stream, when started by sequence. -/
+  opt_start_seq : Option Nat := none
+  /-- The RFC 3339 start timestamp in the source stream, when started by time. -/
+  opt_start_time : Option String := none
+  deriving Repr, DecidableEq, BEq
+
+namespace StreamSource
+
+/-- Decode a stream source from a JSON object.  `name` is required; the other
+modeled members are optional, and a member this module does not model is
+skipped whole. -/
+def ofJson? (json : Json) : Except String StreamSource := do
+  match json.getObj? with
+  | .ok _ => pure ()
+  | .error _ => throw s!"stream source must be a JSON object; got {json.compress}"
+  let name ← reqStringMember "stream source" "name" json
+  let filterSubject ← optStringMember "stream source" "filter_subject" json
+  let optStartSeq ← optNatMember "stream source" "opt_start_seq" json
+  let optStartTime ← optStringMember "stream source" "opt_start_time" json
+  pure
+    { name := name
+      filter_subject := filterSubject
+      opt_start_seq := optStartSeq
+      opt_start_time := optStartTime }
+
+/-- Encode a stream source as a JSON object, writing `name` and each present
+option. -/
+def toJson (source : StreamSource) : Json :=
+  Json.mkObj <|
+    [("name", Lean.toJson source.name)] ++
+    field "filter_subject" (source.filter_subject.map Lean.toJson) ++
+    field "opt_start_seq" (source.opt_start_seq.map Lean.toJson) ++
+    field "opt_start_time" (source.opt_start_time.map Lean.toJson)
+
+end StreamSource
+
+/-- A stream's republish configuration: the source and destination subject
+patterns and whether only headers are republished. -/
+structure Republish where
+  /-- The subject pattern of the stored messages to republish. -/
+  src : String
+  /-- The subject pattern the republished messages are published on. -/
+  dest : String
+  /-- Whether only the message headers are republished. -/
+  headers_only : Bool := false
+  deriving Repr, DecidableEq, BEq
+
+namespace Republish
+
+/-- Decode a republish configuration from a JSON object.  `src` and `dest` are
+required; an absent `headers_only` decodes as `false`. -/
+def ofJson? (json : Json) : Except String Republish := do
+  match json.getObj? with
+  | .ok _ => pure ()
+  | .error _ => throw s!"stream republish must be a JSON object; got {json.compress}"
+  let src ← reqStringMember "stream republish" "src" json
+  let dest ← reqStringMember "stream republish" "dest" json
+  let headersOnly ← boolMemberOf "stream republish" "headers_only" json false
+  pure
+    { src := src
+      dest := dest
+      headers_only := headersOnly }
+
+/-- Encode a republish configuration as a JSON object carrying `src`, `dest`
+and `headers_only`. -/
+def toJson (republish : Republish) : Json :=
+  Json.mkObj [
+    ("src", Lean.toJson republish.src),
+    ("dest", Lean.toJson republish.dest),
+    ("headers_only", Lean.toJson republish.headers_only)
+  ]
+
+end Republish
+
+/-- Where a stream's replicas are placed: an optional cluster and optional
+server tags. -/
+structure Placement where
+  /-- The cluster the stream's replicas are placed in, when pinned. -/
+  cluster : Option String := none
+  /-- The server tags the stream's replicas are placed on. -/
+  tags : Array String := #[]
+  deriving Repr, DecidableEq, BEq
+
+namespace Placement
+
+/-- Decode a placement from a JSON object.  An absent `cluster` decodes as
+`none` and absent `tags` as empty. -/
+def ofJson? (json : Json) : Except String Placement := do
+  match json.getObj? with
+  | .ok _ => pure ()
+  | .error _ => throw s!"stream placement must be a JSON object; got {json.compress}"
+  let cluster ← optStringMember "stream placement" "cluster" json
+  let tags ← stringsMemberOf "stream placement" "tags" json #[]
+  pure
+    { cluster := cluster
+      tags := tags }
+
+/-- Encode a placement as a JSON object, writing `cluster` when present and
+`tags` when nonempty. -/
+def toJson (placement : Placement) : Json :=
+  Json.mkObj <|
+    field "cluster" (placement.cluster.map Lean.toJson) ++
+    (if placement.tags.isEmpty then [] else [("tags", Lean.toJson placement.tags)])
+
+end Placement
+
+instance : ToJson StreamSource := ⟨StreamSource.toJson⟩
+
+instance : FromJson StreamSource := ⟨StreamSource.ofJson?⟩
+
+instance : ToJson Republish := ⟨Republish.toJson⟩
+
+instance : FromJson Republish := ⟨Republish.ofJson?⟩
+
+instance : ToJson Placement := ⟨Placement.toJson⟩
+
+instance : FromJson Placement := ⟨Placement.ofJson?⟩
+
+/-! ## Stream configuration -/
 
 /-- A stream's settings.
 
@@ -72,6 +298,24 @@ structure StreamConfig where
   /-- The duplicate-detection window in nanoseconds; `0` asks for the server's
   default, two minutes clamped to a shorter `max_age`. -/
   duplicate_window : Nat
+  /-- Whether direct get is allowed on the stream. -/
+  allow_direct : Bool := false
+  /-- Whether direct get is allowed on the stream's mirror. -/
+  mirror_direct : Bool := false
+  /-- Whether messages may carry a per-message TTL. -/
+  allow_msg_ttl : Bool := false
+  /-- The stream this stream mirrors, when it is a mirror. -/
+  mirror : Option StreamSource := none
+  /-- The streams this stream sources from. -/
+  sources : Array StreamSource := #[]
+  /-- The stream's republish configuration, when it republishes. -/
+  republish : Option Republish := none
+  /-- The stream's metadata, as string key-value pairs. -/
+  metadata : List (String × String) := []
+  /-- Where the stream's replicas are placed, when placement is pinned. -/
+  placement : Option Placement := none
+  /-- How the stream compresses stored messages. -/
+  compression : CompressionPolicy := .none
   deriving Repr, DecidableEq, BEq
 
 /-! ## Policy JSON
@@ -119,6 +363,13 @@ instance : ToJson DiscardPolicy :=
 instance : FromJson DiscardPolicy :=
   ⟨policyFromJson "discard policy" DiscardPolicy.wireValues
     DiscardPolicy.ofWire⟩
+
+instance : ToJson CompressionPolicy :=
+  ⟨policyToJson CompressionPolicy.toWire⟩
+
+instance : FromJson CompressionPolicy :=
+  ⟨policyFromJson "compression policy" CompressionPolicy.wireValues
+    CompressionPolicy.ofWire⟩
 
 /-! ## Decoding and encoding -/
 
@@ -215,6 +466,43 @@ private def boolMember (json : Json) (key : String) (absent : Bool) :
   | .ok value => asBool key value
   | .error _ => pure absent
 
+/-- An optional object member decoded through its `FromJson` instance; absent
+is `none` and a present `null` or wrong-typed value is refused. -/
+private def optionalObject [FromJson α] (json : Json) (key : String) :
+    Except String (Option α) :=
+  match json.getObjVal? key with
+  | .ok value => return some (← as key value)
+  | .error _ => pure none
+
+/-- An array-of-objects member decoded element by element; absent is empty. -/
+private def objectArrayMember [FromJson α] (json : Json) (key : String) :
+    Except String (Array α) :=
+  match json.getObjVal? key with
+  | .error _ => pure #[]
+  | .ok value =>
+    match value.getArr? with
+    | .error _ =>
+      throw s!"stream config member {key} must be an array, got {value.compress}"
+    | .ok elements => elements.mapM fun element => as key element
+
+/-- A metadata object: every value must be a string; absent is empty.  The
+pairs come from the object's entries in deterministic key order. -/
+private def metadataMember (json : Json) (key : String) :
+    Except String (List (String × String)) :=
+  match json.getObjVal? key with
+  | .error _ => pure []
+  | .ok value =>
+    match value.getObj? with
+    | .error _ =>
+      throw s!"stream config member {key} must be a JSON object, got {value.compress}"
+    | .ok object =>
+      object.toList.mapM fun (name, entry) =>
+        match entry.getStr? with
+        | .ok text => pure (name, text)
+        | .error _ =>
+          throw s!"stream config member {key} value for {name} must be a string, \
+            got {entry.compress}"
+
 /-- Decode a configuration from a JSON value.
 
 Only `name` is required; every other modeled member is optional and takes the
@@ -226,12 +514,20 @@ def ofJson? (json : Json) : Except String StreamConfig := do
   | .ok _ => pure ()
   | .error _ => throw s!"stream config must be a JSON object; got {json.compress}"
   let name ← asString "name" (← member json "name")
+  let mirror : Option StreamSource ← optionalObject json "mirror"
+  let sources : Array StreamSource ← objectArrayMember json "sources"
   let subjects ←
     match json.getObjVal? "subjects" with
     | .ok value =>
       let list ← asStrings "subjects" value
-      pure (if list.isEmpty then #[name] else list)
-    | .error _ => pure #[name]
+      if !list.isEmpty then
+        pure list
+      else if mirror.isNone && sources.isEmpty then
+        pure #[name]
+      else
+        pure #[]
+    | .error _ =>
+      pure (if mirror.isNone && sources.isEmpty then #[name] else #[])
   let retention : RetentionPolicy ← policyMember json "retention" .limits
   let storage : StoragePolicy ← policyMember json "storage" .file
   let max_consumers ← limitMember json "max_consumers"
@@ -254,6 +550,13 @@ def ofJson? (json : Json) : Except String StreamConfig := do
       else
         pure requested
     | .error _ => pure (duplicateWindowDefault max_age)
+  let allow_direct ← boolMember json "allow_direct" false
+  let mirror_direct ← boolMember json "mirror_direct" false
+  let allow_msg_ttl ← boolMember json "allow_msg_ttl" false
+  let republish : Option Republish ← optionalObject json "republish"
+  let metadata ← metadataMember json "metadata"
+  let placement : Option Placement ← optionalObject json "placement"
+  let compression : CompressionPolicy ← policyMember json "compression" .none
   return {
     name := name
     subjects := subjects
@@ -269,30 +572,52 @@ def ofJson? (json : Json) : Except String StreamConfig := do
     num_replicas := num_replicas
     no_ack := no_ack
     duplicate_window := duplicate_window
+    allow_direct := allow_direct
+    mirror_direct := mirror_direct
+    allow_msg_ttl := allow_msg_ttl
+    mirror := mirror
+    sources := sources
+    republish := republish
+    metadata := metadata
+    placement := placement
+    compression := compression
   }
 
 /-- Decode a configuration from a JSON document. -/
 def ofJsonString? (text : String) : Except String StreamConfig :=
   Json.parse text >>= ofJson?
 
-/-- Encode a configuration as a JSON object carrying every modeled member. -/
+/-- Encode a configuration as a JSON object.  `subjects`, `allow_direct`,
+`mirror_direct`, `allow_msg_ttl` and `compression` are always written;
+`mirror`, `republish` and `placement` are omitted when `none`, and `sources`
+and `metadata` are omitted when empty. -/
 def toJson (config : StreamConfig) : Json :=
-  Json.mkObj [
-    ("name", Lean.toJson config.name),
-    ("subjects", Lean.toJson config.subjects),
-    ("retention", Lean.toJson config.retention),
-    ("storage", Lean.toJson config.storage),
-    ("max_consumers", Lean.toJson config.max_consumers),
-    ("max_msgs", Lean.toJson config.max_msgs),
-    ("max_msgs_per_subject", Lean.toJson config.max_msgs_per_subject),
-    ("max_bytes", Lean.toJson config.max_bytes),
-    ("max_age", Lean.toJson config.max_age),
-    ("max_msg_size", Lean.toJson config.max_msg_size),
-    ("discard", Lean.toJson config.discard),
-    ("num_replicas", Lean.toJson config.num_replicas),
-    ("no_ack", Lean.toJson config.no_ack),
-    ("duplicate_window", Lean.toJson config.duplicate_window)
-  ]
+  Json.mkObj <|
+    [ ("name", Lean.toJson config.name),
+      ("subjects", Lean.toJson config.subjects),
+      ("retention", Lean.toJson config.retention),
+      ("storage", Lean.toJson config.storage),
+      ("max_consumers", Lean.toJson config.max_consumers),
+      ("max_msgs", Lean.toJson config.max_msgs),
+      ("max_msgs_per_subject", Lean.toJson config.max_msgs_per_subject),
+      ("max_bytes", Lean.toJson config.max_bytes),
+      ("max_age", Lean.toJson config.max_age),
+      ("max_msg_size", Lean.toJson config.max_msg_size),
+      ("discard", Lean.toJson config.discard),
+      ("num_replicas", Lean.toJson config.num_replicas),
+      ("no_ack", Lean.toJson config.no_ack),
+      ("duplicate_window", Lean.toJson config.duplicate_window),
+      ("allow_direct", Lean.toJson config.allow_direct),
+      ("mirror_direct", Lean.toJson config.mirror_direct),
+      ("allow_msg_ttl", Lean.toJson config.allow_msg_ttl),
+      ("compression", Lean.toJson config.compression) ] ++
+    field "mirror" (config.mirror.map Lean.toJson) ++
+    (if config.sources.isEmpty then [] else [("sources", Lean.toJson config.sources)]) ++
+    field "republish" (config.republish.map Lean.toJson) ++
+    (if config.metadata.isEmpty then [] else
+      [("metadata", Json.mkObj (config.metadata.map fun (name, value) =>
+        (name, Json.str value)))]) ++
+    field "placement" (config.placement.map Lean.toJson)
 
 instance : ToJson StreamConfig := ⟨toJson⟩
 
