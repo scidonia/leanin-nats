@@ -12,6 +12,11 @@
   event, and a delivery that has already been delivered its configured maximum
   number of times is removed instead of delivered again.
 
+  The `AckAddress` a delivery is taken with is parsed from the delivered
+  message's `reply` subject, not the reply subject of the publish request that
+  stored the message; application correlation travels in the payload or through
+  a second result stream.
+
   Time is an input, never a clock: a take, a `nak` and a `working` carry the
   time they happened, and `ackWaitExpiry` carries the time it observes.  A take,
   a `working` and a redelivery derive the stored deadline as the event time plus
