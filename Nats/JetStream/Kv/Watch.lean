@@ -5,9 +5,11 @@
   <https://docs.nats.io/nats-concepts/jetstream/key-value-store>
   <https://docs.nats.io/nats-concepts/jetstream/consumers>
 
-  A watch reads a stream through a pull consumer.  Its target is either one key,
-  whose filter is the key's `$KV.<bucket>.<key>` subject, or the whole bucket,
-  whose filter is `$KV.<bucket>.>`.  A pull delivery carries no stream sequence
+  A watch reads a stream through a pull consumer.  Its target is one key, whose
+  filter is the key's `$KV.<bucket>.<key>` subject, a key pattern, whose filter
+  is `$KV.<bucket>.<pattern>` with the server's subject wildcards (`*` for one
+  key token and a final `>` for that token and deeper tokens), or the whole
+  bucket, whose filter is `$KV.<bucket>.>`.  A pull delivery carries no stream sequence
   of its own: the sequence is the stream-sequence field of the message's
   `$JS.ACK` reply subject, and the operation is the message's stored
   `KV-Operation` header — absent for a put, `DEL` for a delete and `PURGE` for a
@@ -34,10 +36,14 @@ open Nats.Wire
 
 /-! ## What a watch reads -/
 
-/-- What a watch reads: one key or the whole bucket. -/
+/-- What a watch reads: one key, a key pattern, or the whole bucket. -/
 inductive Target where
   /-- One key, watched at its `$KV.<bucket>.<key>` subject. -/
   | key (keyName : String)
+  /-- A key pattern, watched at its `$KV.<bucket>.<pattern>` filter: `*`
+  matches one key token and a final `>` matches that token and any deeper
+  tokens. -/
+  | pattern (pattern : String)
   /-- The whole bucket, watched at its `$KV.<bucket>.>` filter. -/
   | bucket
   deriving Repr, DecidableEq, BEq
@@ -47,10 +53,13 @@ namespace Target
 /-- The subject filter a target watches in `bucket`.
 
 A key target is checked with the KV key grammar, so a filter that could not
-address a stored key is refused rather than watched.  A bucket target is the
-bucket's own `$KV.<bucket>.>` filter. -/
+address a stored key is refused rather than watched.  A pattern target is
+checked with the KV filter grammar, so `$KV.<bucket>.<pattern>` carries `*`
+and a final `>` where the server's subject wildcards allow them.  A bucket
+target is the bucket's own `$KV.<bucket>.>` filter. -/
 def filter? (bucket : String) : Target → Except String String
   | .key keyName => Key.subject? bucket keyName
+  | .pattern keyPattern => Key.filter? bucket keyPattern
   | .bucket => pure (Key.subjectFilter bucket)
 
 end Target

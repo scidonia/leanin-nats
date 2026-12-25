@@ -21,8 +21,16 @@
   the create/update blocks that keep the expected-sequence field first and
   append `Nats-TTL`; a delete or purge with a TTL is refused, and the
   no-TTL mutation blocks stay their exact existing bytes.
+
+  The wildcard filter check drives accepted key patterns, including exact key
+  patterns and `*`/`>` placements, through `Key.filter?` to their exact
+  `$KV.<bucket>.<pattern>` subjects, and drives refused shapes (empty tokens,
+  misplaced `>`, non-whole wildcards, non-key characters) through the same
+  predicate and mapper; the watch target check maps key, pattern and bucket
+  targets for two buckets and pins the refusal of malformed patterns and keys.
 -/
 import Nats.JetStream.Kv
+import Nats.JetStream.Kv.Watch
 import NatsTest.Harness
 
 namespace NatsTest.JetStream.Kv
@@ -369,6 +377,98 @@ def mutationHeadersWithTtl : IO Result :=
       delete ttl {repr (delete.headersWith? (some 1000000000))}, \
       purge ttl {repr (purge.headersWith? (some 1000000000))}"
 
+/-! ## Wildcard key filter grammar -/
+
+/-- Every accepted key pattern, including exact key patterns and whole `*` and
+final `>` wildcards, maps to its exact `$KV.<bucket>.<pattern>` filter; every
+refused pattern (empty tokens, misplaced `>`, non-whole wildcards, non-key
+characters) is refused by the same predicate and mapper, and `valid` still
+refuses wildcard keys. -/
+def wildcardFilterGrammar : IO Result :=
+  let name :=
+    "a KV key filter accepts key tokens with whole * and final > and refuses malformed patterns"
+  let accepted : List (String × String) :=
+    [ ("a", "$KV.orders.a")
+    , ("a.b", "$KV.orders.a.b")
+    , ("*", "$KV.orders.*")
+    , (">", "$KV.orders.>")
+    , ("a.*", "$KV.orders.a.*")
+    , ("a.>", "$KV.orders.a.>")
+    , ("a.*.b", "$KV.orders.a.*.b")
+    , ("*.>", "$KV.orders.*.>")
+    , ("a/b.*", "$KV.orders.a/b.*")
+    , ("A0.>", "$KV.orders.A0.>") ]
+  let acceptedFailures := accepted.filterMap fun (pattern, expectedFilter) =>
+    if validFilter pattern then
+      match filter? "orders" pattern with
+      | .ok actual =>
+        if actual == expectedFilter then none
+        else some s!"{repr pattern} -> {repr actual}, expected {repr expectedFilter}"
+      | .error message => some s!"{repr pattern} refused: {message}"
+    else
+      some s!"{repr pattern} rejected by validFilter"
+  let rejected : List String :=
+    [ "", ".", ".a", "a.", "a..b", "*.", ".*", "a.*.", "a..*",
+      "a.>.b", "a.>.*", "a.b>", "a.>b", "a.*b", "a.b*", "*a", ">a",
+      "a**", "a>>", "a.> ", "a b", " a", "a\nb", "a:b", "a?b", "a$b",
+      "a.*:b", "a.*?", "é", "a.*é" ]
+  let rejectionFailures := rejected.filterMap fun pattern =>
+    let filterRefused := (filter? "orders" pattern).toOption.isNone
+    if !validFilter pattern && filterRefused then none
+    else some s!"{repr pattern} accepted={validFilter pattern} \
+      filter={repr (filter? "orders" pattern)}"
+  let messageOk :=
+    match filter? "orders" "a.>.*" with
+    | .error message =>
+      message.contains "valid KV key filter" && message.contains "final token"
+    | .ok _ => false
+  let validUnchanged := !valid "*" && !valid "a.*" && !valid "a.>"
+  check name
+    (acceptedFailures.isEmpty && rejectionFailures.isEmpty && messageOk &&
+      validUnchanged)
+    s!"accepted failures {repr acceptedFailures}, \
+      rejection failures {repr rejectionFailures}, message ok {messageOk}, \
+      valid unchanged {validUnchanged}"
+
+/-! ## Watch target mapping -/
+
+/-- A watch's key, pattern and bucket targets map to their exact filter
+subjects for two buckets whose names differ; an exact pattern maps like its
+key target; a malformed pattern and a wildcard key are refused. -/
+def watchTargetPattern : IO Result :=
+  let name :=
+    "a watch key, pattern and bucket target map to their exact filter subjects"
+  let cases : List (String × Watch.Target × String) :=
+    [ ("orders", .key "a.b", "$KV.orders.a.b")
+    , ("orders", .pattern "a.*", "$KV.orders.a.*")
+    , ("orders", .pattern "a.>", "$KV.orders.a.>")
+    , ("orders", .pattern "a.b", "$KV.orders.a.b")
+    , ("orders", .bucket, "$KV.orders.>")
+    , ("events", .key "k", "$KV.events.k")
+    , ("events", .pattern "*", "$KV.events.*")
+    , ("events", .pattern "x.y.>", "$KV.events.x.y.>")
+    , ("events", .bucket, "$KV.events.>") ]
+  let mappingFailures := cases.filterMap fun (bucket, target, expected) =>
+    match Watch.Target.filter? bucket target with
+    | .ok actual =>
+      if actual == expected then none
+      else some s!"{bucket} {repr target} -> {repr actual}, expected {repr expected}"
+    | .error message => some s!"{bucket} {repr target} refused: {message}"
+  let refusalsOk :=
+    (Watch.Target.filter? "orders" (.pattern "a..b")).toOption.isNone &&
+      (Watch.Target.filter? "events" (.pattern "a.>.*")).toOption.isNone &&
+      (Watch.Target.filter? "orders" (.key "a.*")).toOption.isNone &&
+      (Watch.Target.filter? "orders" (.key "a.>")).toOption.isNone
+  let exactPatternMatchesKey :=
+    match Watch.Target.filter? "orders" (.pattern "a.b"),
+        Watch.Target.filter? "orders" (.key "a.b") with
+    | .ok patternSubject, .ok keySubject => patternSubject == keySubject
+    | _, _ => false
+  check name
+    (mappingFailures.isEmpty && refusalsOk && exactPatternMatchesKey)
+    s!"mapping failures {repr mappingFailures}, refusals ok {refusalsOk}, \
+      exact pattern matches key {exactPatternMatchesKey}"
+
 /-- Every KV check. -/
 def run : IO (List Result) := do
   let keyGrammarCheck ← keyGrammar
@@ -381,8 +481,11 @@ def run : IO (List Result) := do
   let ttlWireCheck ← ttlWireEncoding
   let putHeadersCheck ← putHeadersBlocks
   let mutationHeadersWithTtlCheck ← mutationHeadersWithTtl
+  let wildcardFilterCheck ← wildcardFilterGrammar
+  let watchTargetPatternCheck ← watchTargetPattern
   return [keyGrammarCheck, bucketMappingCheck, createCheck, updateCheck,
     deleteCheck, purgeCheck, mutationSubjectCheck, ttlWireCheck,
-    putHeadersCheck, mutationHeadersWithTtlCheck]
+    putHeadersCheck, mutationHeadersWithTtlCheck, wildcardFilterCheck,
+    watchTargetPatternCheck]
 
 end NatsTest.JetStream.Kv

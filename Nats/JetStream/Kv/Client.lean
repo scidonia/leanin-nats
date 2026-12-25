@@ -40,12 +40,12 @@
     single-message pull per message, and reports each subject's latest retained
     operation: a delete or purge marker leaves the key out, and a later put
     makes it live again;
-  * a watch reads one key or the whole bucket from a caller-chosen stream
-    sequence through a caller-named ephemeral pull consumer, one bounded pull
-    per entry.  The stream sequence is the delivered message's acknowledgement
-    subject's stream-sequence field, and the operation is its stored
-    `KV-Operation` header; a pull delivery carries no stored `time`, and this
-    client does not invent one.
+  * a watch reads one key, a key pattern, or the whole bucket from a
+    caller-chosen stream sequence through a caller-named ephemeral pull
+    consumer, one bounded pull per entry.  The stream sequence is the delivered
+    message's acknowledgement subject's stream-sequence field, and the
+    operation is its stored `KV-Operation` header; a pull delivery carries no
+    stored `time`, and this client does not invent one.
 
   The module is transport-neutral.  A `Host` supplies two bounded callbacks.
   One performs a request/reply exchange — subject, payload, timeout and
@@ -1498,9 +1498,11 @@ def keys (client : Client transportError) (bucket consumer : String) :
 /-- Start watching a target from a caller-chosen stream sequence.
 
 The exchange is one `CONSUMER.CREATE` for the caller's named ephemeral pull
-consumer: a key target filters the key's `$KV.<bucket>.<key>` subject, a bucket
-target filters `$KV.<bucket>.>`, and the consumer starts at `startSequence`
-with `deliver_policy: by_start_sequence`, `.instant` replay and acknowledgements
+consumer: a key target filters the key's `$KV.<bucket>.<key>` subject, a
+pattern target filters `$KV.<bucket>.<pattern>` (with `*` matching one key
+token and a final `>` matching that token and deeper tokens), a bucket target
+filters `$KV.<bucket>.>`, and the consumer starts at `startSequence` with
+`deliver_policy: by_start_sequence`, `.instant` replay and acknowledgements
 off.  `startSequence` must be positive: zero is not a stream sequence, and the
 server's by-start-sequence consumer starts at one.  The returned `Handle`
 carries the stream, consumer, target and start sequence the subsequent
