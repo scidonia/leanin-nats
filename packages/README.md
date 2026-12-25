@@ -183,8 +183,8 @@ the terminal-malformed-work and failed-publication contracts by selector, each
 against an isolated `nats-server` v2.15.3 with JetStream enabled, and whose
 non-default `jetstream-echo-fault-server` refuses the first echo so the
 redelivery is observable; `examples/jetstream-kv/` supplies the LeanIn host for
-the core KV client and ten live contracts (KV1–KV10) over a bucket's writes, reads,
-deletes, purges, history, watches, key enumeration and bucket lifecycle, each
+the core KV client and thirteen live contracts (KV1–KV13) over a bucket's writes,
+reads, deletes, purges, history, watches, key enumeration and bucket lifecycle, each
 against an isolated `nats-server` v2.15.3 with JetStream enabled and a temporary
 store directory (`examples/jetstream-kv/README.md`); `examples/jetstream-object/`
 supplies the LeanIn adapter for the core object client and eight contracts: the
@@ -314,7 +314,7 @@ core, runs `nats-test`, and then runs `packages/auth/scripts/test.sh` (pure and
 live), the auth-nkey pure checks, flow contract and live script, the echo and
 JetStream echo builds, the JetStream echo's three live scenarios (the round
 trip, terminal malformed work, and a failed echo publication recovered by
-redelivery), the JetStream KV example's ten contracts (KV1–KV10), the object
+redelivery), the JetStream KV example's thirteen contracts (KV1–KV13), the object
 example's eight (JO1 and JO3–JO8 against an isolated broker, JO2 over a
 caller-supplied fake), the administration example's build and six contracts
 (AD1–AD6), the service example's build and four live scenarios (JS1 push

@@ -17,6 +17,14 @@
   may carry `.`, `/` and `=`, so the general publish-subject token grammar
   refuses keys the store accepts, and it would accept punctuation a key may not
   carry.
+
+  A watch may filter by a key pattern instead of one exact key.  Because a
+  bucket's keys are subject tokens after `$KV.<bucket>.`, a filter pattern
+  follows the server's subject wildcard conventions: period-separated nonempty
+  tokens, where a token is either the whole `*` (one token), the whole `>`
+  only as the last token (that token and any deeper tokens), or a key token of
+  key characters.  A pattern with no wildcard is an exact key pattern.  Stored
+  keys themselves never carry wildcards, so `valid` still refuses `*` and `>`.
 -/
 
 namespace Nats
@@ -56,6 +64,32 @@ def valid (key : String) : Bool :=
     !key.endsWith "." &&
     !adjacentDots key.toList
 
+/-- Whether one period-separated filter token is a key token: nonempty and
+made only of key characters.  A period cannot occur inside a token because the
+pattern is split on periods first. -/
+private def validFilterKeyToken (token : String) : Bool :=
+  !token.isEmpty && token.toList.all isKeyChar
+
+/-- Whether the period-separated filter tokens obey the wildcard placement
+rules: every token is nonempty, a leading token is `*` or a key token, and
+only the last token may be `>`. -/
+private def validFilterTokens : List String → Bool
+  | [] => false
+  | [token] => validFilterKeyToken token || token == "*" || token == ">"
+  | token :: rest =>
+    (validFilterKeyToken token || token == "*") && validFilterTokens rest
+
+/-- Whether `pattern` is a valid KV key filter.
+
+The pattern is split on `.`: it is nonempty and has no empty tokens, so there
+is no leading, trailing or consecutive period.  Each token is either the whole
+`*` wildcard (exactly one token), the whole `>` wildcard only as the final
+token (that token and any deeper tokens), or a nonempty run of key characters
+(`isKeyChar`).  A pattern without a wildcard is an exact key pattern.  No other
+punctuation or whitespace is a filter token character. -/
+def validFilter (pattern : String) : Bool :=
+  validFilterTokens (pattern.splitOn ".")
+
 /-- The subject prefix every key of a bucket shares: `$KV.<bucket>.`. -/
 def subjectPrefix (bucket : String) : String := "$KV." ++ bucket ++ "."
 
@@ -83,6 +117,23 @@ def subject? (bucket key : String) : Except String String :=
     throw s!"{repr key} is not a valid KV key: a key is nonempty, uses only \
       ASCII letters, digits, '-', '_', '=', '.' and '/', does not begin or end \
       with '.', and does not contain two adjacent periods"
+
+/-- The subject filter a key pattern under `bucket` watches:
+`$KV.<bucket>.<pattern>`.
+
+The pattern passes `validFilter`, so `*` matches one key token and a final `>`
+matches that token and any deeper tokens, following the server's subject
+wildcards (for example `$KV.orders.a.*`, `$KV.orders.a.>` and `$KV.orders.>`).
+The refusal states the accepted form so a caller learns what to send. -/
+def filter? (bucket pattern : String) : Except String String :=
+  if validFilter pattern then
+    pure (subjectPrefix bucket ++ pattern)
+  else
+    throw s!"{repr pattern} is not a valid KV key filter: a filter is \
+      period-separated nonempty tokens; each token is either '*', '>' as the \
+      final token, or a nonempty run of ASCII letters, digits, '-', '_', '=', \
+      '/' (no leading, trailing or consecutive periods, and no other \
+      punctuation or whitespace)"
 
 end Key
 end Kv

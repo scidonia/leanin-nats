@@ -66,3 +66,15 @@ moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 name = "jetstream-kv-kv10-contract"
 root = "JetStreamKvKV10Contract"
 moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-kv-kv11-contract"
+root = "JetStreamKvKV11Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-kv-kv12-contract"
+root = "JetStreamKvKV12Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-kv-kv13-contract"
+root = "JetStreamKvKV13Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
