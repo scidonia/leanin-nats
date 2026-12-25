@@ -1,7 +1,8 @@
 /-
   The JetStream administration client: stream and consumer create, info,
-  update, delete, purge, list and names, and stream-message get and delete,
-  over a transport-neutral host of bounded request/reply exchanges.
+  update, delete, purge, list and names, account info and limits, and
+  stream-message get and delete, over a transport-neutral host of bounded
+  request/reply exchanges.
 
   The module is transport-neutral.  A `Host` supplies one bounded callback that
   performs a request/reply exchange — subject, payload, timeout — and returns
@@ -30,6 +31,7 @@ import Nats.Request
 import Nats.JetStream.Api.Stream
 import Nats.JetStream.Api.Consumer
 import Nats.JetStream.Api.Msg
+import Nats.JetStream.Api.Account
 import Nats.JetStream.Get
 
 namespace Nats
@@ -515,6 +517,40 @@ private partial def collectConsumerNames (client : Client transportError)
 def consumerNames (client : Client transportError) (stream : String) :
     IO (Except (Error transportError) (Array String)) :=
   collectConsumerNames client stream 0 #[]
+
+/-! ## Account administration -/
+
+/-- Read the account's JetStream statistics and limits.
+
+The exchange is one `$JS.API.INFO` request with the empty object body, the
+subject `nats-server` v2.15.3 serves account statistics on; the server has no
+`$JS.API.ACCOUNT.INFO` subject.  The response's `limits` object is part of the
+returned `AccountInfo`, and a server refusal is `apiError` with the whole
+`ApiError`.  A non-UTF-8, non-JSON or wrongly typed reply is `malformed`. -/
+def accountInfo (client : Client transportError) :
+    IO (Except (Error transportError) Api.Account.AccountInfo) := do
+  let request : Api.Account.InfoRequest := {}
+  match ← requestJson client "the account info response" request.subject
+      (Api.Account.InfoRequest.body request) with
+  | .error error => return .error error
+  | .ok json =>
+    match Api.Account.InfoResult.ofJson? json with
+    | .error message => return .error (.malformed message)
+    | .ok (.error apiError) => return .error (.apiError apiError)
+    | .ok (.ok info) => return .ok info
+
+/-- Read the account's JetStream limits.
+
+The exchange is one `$JS.API.INFO` request returning the response's `limits`
+projection; `nats-server` v2.15.3 has no dedicated account-limits subject, so
+this is one exchange with no cached state and no fallback route.  A server
+refusal is the same `apiError` with the whole `ApiError` that `accountInfo`
+reports. -/
+def accountLimits (client : Client transportError) :
+    IO (Except (Error transportError) Api.Account.AccountLimits) := do
+  match ← accountInfo client with
+  | .error error => return .error error
+  | .ok info => return .ok info.limits
 
 /-! ## Message access -/
 

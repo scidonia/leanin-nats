@@ -1,8 +1,9 @@
 /-
-  Checks for `Nats.JetStream.Admin.Client`'s message-access and stream-purge
-  operations: `getMessage` over `$JS.API.STREAM.MSG.GET`, `deleteMessage` over
-  `$JS.API.STREAM.MSG.DELETE`, and `purgeStream` over
-  `$JS.API.STREAM.PURGE`.
+  Checks for `Nats.JetStream.Admin.Client`'s message-access, stream-purge and
+  account operations: `getMessage` over `$JS.API.STREAM.MSG.GET`,
+  `deleteMessage` over `$JS.API.STREAM.MSG.DELETE`, `purgeStream` over
+  `$JS.API.STREAM.PURGE`, and `accountInfo`/`accountLimits` over
+  `$JS.API.INFO`.
 
   Every check drives the client over a deterministic fake `Client.Host String`
   that records each exchange and answers a canned `Nats.RequestResult` or fails
@@ -23,7 +24,12 @@
   message count, map `success: false` without an error to `.notDeleted` naming
   the stream and server refusals to `.apiError` with the whole `ApiError`, and
   refuse a `seq` with a `keep` and a non-token stream name before the host sees
-  any exchange while a valid call makes one.
+  any exchange while a valid call makes one.  The account checks bind both
+  operations to one exchange each on `$JS.API.INFO` with the empty object body
+  and the client deadline, return the decoded statistics or the response's
+  `limits` projection equal to the decoded limits, map server refusals to
+  `.apiError` with the whole `ApiError`, report malformed replies as
+  `.malformed`, and keep request and transport failures distinct.
 -/
 import Nats.JetStream.Admin.Client
 import Nats.Wire
@@ -738,7 +744,295 @@ def purgeStreamMalformedAndSeparation : IO Result := do
       transport {describePurgeResult transportResult}, \
       control {describePurgeResult control}"
 
-/-- Every administration client message-access and stream-purge check. -/
+/-! ## Account info and limits -/
+
+/-- The success `type` for `$JS.API.INFO`. -/
+private def accountInfoType : String :=
+  "io.nats.jetstream.api.v1.account_info_response"
+
+/-- A server-shaped `$JS.API.INFO` success carrying usage, mixed `-1` and
+configured limits, a `tiers` map this layer does not model and API statistics
+whose `inflight` is absent. -/
+private def accountInfoSuccessJson : String :=
+  "{\"type\":\"" ++ accountInfoType ++ "\"," ++
+    "\"memory\":2048,\"storage\":8192,\"reserved_memory\":16," ++
+    "\"reserved_storage\":32,\"streams\":2,\"consumers\":3," ++
+    "\"limits\":{\"max_memory\":-1,\"max_storage\":96000000," ++
+    "\"max_streams\":7,\"max_consumers\":9,\"max_ack_pending\":-1," ++
+    "\"memory_max_stream_bytes\":16000000," ++
+    "\"storage_max_stream_bytes\":-1,\"max_bytes_required\":true}," ++
+    "\"api\":{\"level\":1,\"total\":17,\"errors\":2}," ++
+    "\"tiers\":{\"R1\":{\"memory\":1,\"storage\":2,\"streams\":1," ++
+    "\"consumers\":0,\"limits\":{}}}}"
+
+/-- The limits `accountInfoSuccessJson` reports. -/
+private def expectedAccountLimits : Api.Account.AccountLimits :=
+  { max_memory := -1, max_storage := 96000000, max_streams := 7,
+    max_consumers := 9, max_ack_pending := -1, memory_max_stream_bytes := 16000000,
+    storage_max_stream_bytes := -1, max_bytes_required := true }
+
+/-- The wire form of `expectedAccountLimits`, for embedding in literal envelopes. -/
+private def expectedAccountLimitsJson : String :=
+  "{\"max_memory\":-1,\"max_storage\":96000000,\"max_streams\":7," ++
+    "\"max_consumers\":9,\"max_ack_pending\":-1,\"memory_max_stream_bytes\":16000000," ++
+    "\"storage_max_stream_bytes\":-1,\"max_bytes_required\":true}"
+
+/-- The account info `accountInfoSuccessJson` decodes to. -/
+private def expectedAccountInfo : Api.Account.AccountInfo :=
+  { memory := 2048, storage := 8192, reserved_memory := 16, reserved_storage := 32,
+    streams := 2, consumers := 3, limits := expectedAccountLimits, domain := none,
+    api := { level := 1, total := 17, errors := 2, inflight := none } }
+
+/-- The outcome of one `Client.accountInfo` in words, for a failure detail. -/
+private def describeAccountInfoResult :
+    Except (Client.Error String) Api.Account.AccountInfo → String
+  | .ok info =>
+    s!"ok streams={info.streams} consumers={info.consumers} \
+       limits={repr info.limits} domain={repr info.domain} api={repr info.api}"
+  | .error (.invalidRequest message) => s!"invalidRequest ({message})"
+  | .error (.request error) => s!"request ({repr error})"
+  | .error (.transport error) => s!"transport ({repr error})"
+  | .error (.malformed message) => s!"malformed ({message})"
+  | .error (.apiError error) => s!"apiError ({repr error})"
+  | .error (.notDeleted message) => s!"notDeleted ({message})"
+
+/-- The outcome of one `Client.accountLimits` in words, for a failure detail. -/
+private def describeAccountLimitsResult :
+    Except (Client.Error String) Api.Account.AccountLimits → String
+  | .ok limits => s!"ok limits={repr limits}"
+  | .error (.invalidRequest message) => s!"invalidRequest ({message})"
+  | .error (.request error) => s!"request ({repr error})"
+  | .error (.transport error) => s!"transport ({repr error})"
+  | .error (.malformed message) => s!"malformed ({message})"
+  | .error (.apiError error) => s!"apiError ({repr error})"
+  | .error (.notDeleted message) => s!"notDeleted ({message})"
+
+/-- Run one `Client.accountInfo` over a scripted fake host and return the
+outcome together with the exchanges it made. -/
+private def runAccountInfo (answer : Nats.RequestResult) :
+    IO (Except (Client.Error String) Api.Account.AccountInfo × List Client.Exchange) := do
+  let exchanges ← IO.mkRef ([] : List Client.Exchange)
+  let client : Client String :=
+    { host := scriptedHost exchanges answer, timeoutMs := 4321 }
+  let result ← Client.accountInfo client
+  let recorded ← exchanges.get
+  pure (result, recorded)
+
+/-- Run one `Client.accountLimits` over a scripted fake host and return the
+outcome together with the exchanges it made. -/
+private def runAccountLimits (answer : Nats.RequestResult) :
+    IO (Except (Client.Error String) Api.Account.AccountLimits × List Client.Exchange) := do
+  let exchanges ← IO.mkRef ([] : List Client.Exchange)
+  let client : Client String :=
+    { host := scriptedHost exchanges answer, timeoutMs := 4321 }
+  let result ← Client.accountLimits client
+  let recorded ← exchanges.get
+  pure (result, recorded)
+
+/-- `accountInfo` sends one exchange on `$JS.API.INFO` with the empty object
+body and the client's deadline, and returns the decoded statistics with the
+ignored `tiers` map. -/
+def accountInfoSuccess : IO Result := do
+  let name :=
+    "accountInfo sends one $JS.API.INFO exchange with an empty body and returns the account statistics"
+  let (result, recorded) ← runAccountInfo (.ok (replyText accountInfoSuccessJson))
+  let outcomeOk :=
+    match result with
+    | .ok info => info == expectedAccountInfo
+    | _ => false
+  let exchangeOk :=
+    match recorded with
+    | [exchange] =>
+      exchange.subject == "$JS.API.INFO" &&
+        exchange.timeoutMs == 4321 &&
+        String.fromUTF8? exchange.payload == some "{}"
+    | _ => false
+  check name (outcomeOk && exchangeOk)
+    s!"outcome {describeAccountInfoResult result}, exchange ok {exchangeOk}, \
+      recorded {recorded.length}"
+
+/-- A server refusal carrying the account-info type, the generic
+`system_response` type or a success-shaped body maps to `.apiError` with the
+whole `ApiError` in one exchange, while a success response is returned in the
+same run. -/
+def accountInfoApiErrors : IO Result := do
+  let name :=
+    "accountInfo maps server refusals to apiError with the whole ApiError in one exchange"
+  let jetstreamDisabled : ApiError :=
+    { code := 503, err_code := some 10039, description := some "JetStream not enabled" }
+  let clusterUnavailable : ApiError :=
+    { code := 503, err_code := some 10008, description := some "cluster not available" }
+  let requiredApiLevel : ApiError :=
+    { code := 412, err_code := some 10185, description := some "required API level" }
+  let checkError (json : String) (expected : ApiError) : IO Bool := do
+    let (result, recorded) ← runAccountInfo (.ok (replyText json))
+    pure <|
+      (match result with
+       | .error (.apiError error) => error == expected
+       | _ => false) &&
+        recorded.length == 1
+  let ownTypeOk ←
+    checkError (errorResponseJson accountInfoType jetstreamDisabled) jetstreamDisabled
+  let clusterOk ←
+    checkError (errorResponseJson systemType clusterUnavailable) clusterUnavailable
+  let levelOk ←
+    checkError (errorResponseJson systemType requiredApiLevel) requiredApiLevel
+  let genericOk ←
+    checkError (errorResponseJson systemType noRespondersError) noRespondersError
+  let successBodyOk ←
+    checkError
+      ("{\"type\":\"" ++ accountInfoType ++ "\",\"memory\":1,\"storage\":2," ++
+        "\"reserved_memory\":0,\"reserved_storage\":0,\"streams\":0,\"consumers\":0," ++
+        "\"limits\":" ++ expectedAccountLimitsJson ++ "," ++
+        "\"api\":{\"level\":1,\"total\":0,\"errors\":0},\"error\":" ++
+        Json.compress (Lean.toJson jetstreamDisabled) ++ "}") jetstreamDisabled
+  let (control, controlExchanges) ←
+    runAccountInfo (.ok (replyText accountInfoSuccessJson))
+  let controlOk :=
+    (match control with
+     | .ok info => info == expectedAccountInfo
+     | _ => false) &&
+      controlExchanges.length == 1
+  check name
+    (ownTypeOk && clusterOk && levelOk && genericOk && successBodyOk && controlOk)
+    s!"own type {ownTypeOk}, cluster {clusterOk}, level {levelOk}, \
+      generic {genericOk}, success body {successBodyOk}, control {controlOk} \
+      ({describeAccountInfoResult control})"
+
+/-- A non-JSON reply, a wrong success type, a missing modeled member and a
+non-UTF-8 reply are `.malformed`, a settled request without an answer is
+`.request` and a transport failure is `.transport`, each in one exchange,
+while the same client returns account info from a valid reply in the same
+run. -/
+def accountInfoMalformedAndSeparation : IO Result := do
+  let name :=
+    "accountInfo reports malformed replies and keeps request and transport errors distinct"
+  let (notJson, notJsonExchanges) ←
+    runAccountInfo (.ok (replyText "not json"))
+  let (wrongType, wrongTypeExchanges) ←
+    runAccountInfo (.ok (replyText
+      ("{\"type\":\"io.nats.jetstream.api.v1.stream_info_response\"," ++
+        "\"memory\":1,\"storage\":2,\"reserved_memory\":0,\"reserved_storage\":0," ++
+        "\"streams\":0,\"consumers\":0,\"limits\":" ++
+        expectedAccountLimitsJson ++ "," ++
+        "\"api\":{\"level\":1,\"total\":0,\"errors\":0}}")))
+  let (missingMemory, missingExchanges) ←
+    runAccountInfo (.ok (replyText
+      ("{\"type\":\"" ++ accountInfoType ++ "\",\"storage\":2," ++
+        "\"reserved_memory\":0,\"reserved_storage\":0,\"streams\":0," ++
+        "\"consumers\":0,\"limits\":" ++
+        expectedAccountLimitsJson ++ "," ++
+        "\"api\":{\"level\":1,\"total\":0,\"errors\":0}}")))
+  let (notUtf8, notUtf8Exchanges) ←
+    runAccountInfo (.ok (replyBytes (ByteArray.mk #[0xFF, 0xFE])))
+  let (requestResult, requestExchanges) ← runAccountInfo (.error .timeout)
+  let transportExchanges ← IO.mkRef ([] : List Client.Exchange)
+  let transportClient : Client String :=
+    { host := transportHost transportExchanges "socket closed" }
+  let transportResult ← Client.accountInfo transportClient
+  let transportRecorded ← transportExchanges.get
+  let (control, controlExchanges) ←
+    runAccountInfo (.ok (replyText accountInfoSuccessJson))
+  let malformedOk :=
+    (match notJson with | .error (.malformed _) => true | _ => false) &&
+      notJsonExchanges.length == 1 &&
+      (match wrongType with | .error (.malformed _) => true | _ => false) &&
+      wrongTypeExchanges.length == 1 &&
+      (match missingMemory with | .error (.malformed _) => true | _ => false) &&
+      missingExchanges.length == 1 &&
+      (match notUtf8 with | .error (.malformed _) => true | _ => false) &&
+      notUtf8Exchanges.length == 1
+  let separationOk :=
+    (match requestResult with
+     | .error (.request .timeout) => true
+     | _ => false) &&
+      requestExchanges.length == 1 &&
+      (match transportResult with
+       | .error (.transport "socket closed") => true
+       | _ => false) &&
+      transportRecorded.length == 1
+  let controlOk :=
+    (match control with
+     | .ok info => info == expectedAccountInfo
+     | _ => false) &&
+      controlExchanges.length == 1
+  check name (malformedOk && separationOk && controlOk)
+    s!"not json {describeAccountInfoResult notJson}, \
+      wrong type {describeAccountInfoResult wrongType}, \
+      missing memory {describeAccountInfoResult missingMemory}, \
+      not UTF-8 {describeAccountInfoResult notUtf8}, \
+      request {describeAccountInfoResult requestResult}, \
+      transport {describeAccountInfoResult transportResult}, \
+      control {describeAccountInfoResult control}"
+
+/-- `accountLimits` performs one `$JS.API.INFO` exchange per call with the
+empty object body and the client deadline, and returns the response's `limits`
+projection equal to the limits `accountInfo` decodes from the same reply. -/
+def accountLimitsSuccess : IO Result := do
+  let name :=
+    "accountLimits performs one $JS.API.INFO exchange and returns the limits projection equal to the decoded limits"
+  let exchanges ← IO.mkRef ([] : List Client.Exchange)
+  let client : Client String :=
+    { host := scriptedHost exchanges (.ok (replyText accountInfoSuccessJson))
+      timeoutMs := 4321 }
+  let info ← Client.accountInfo client
+  let limits ← Client.accountLimits client
+  let recorded ← exchanges.get
+  let infoLimits? :=
+    match info with
+    | .ok info => some info.limits
+    | _ => none
+  let limitsOk :=
+    match limits with
+    | .ok projected => projected == expectedAccountLimits &&
+        infoLimits? == some projected
+    | _ => false
+  let exchangesOk :=
+    match recorded with
+    | [infoExchange, limitsExchange] =>
+      infoExchange.subject == "$JS.API.INFO" &&
+        infoExchange.timeoutMs == 4321 &&
+        String.fromUTF8? infoExchange.payload == some "{}" &&
+        limitsExchange.subject == "$JS.API.INFO" &&
+        limitsExchange.timeoutMs == 4321 &&
+        String.fromUTF8? limitsExchange.payload == some "{}"
+    | _ => false
+  check name (limitsOk && exchangesOk)
+    s!"limits {describeAccountLimitsResult limits}, \
+      info limits {repr infoLimits?}, exchanges ok {exchangesOk}, \
+      recorded {recorded.length}"
+
+/-- A server refusal propagates through `accountLimits` as `.apiError` with
+the whole `ApiError` in one exchange, whatever the response type says, while a
+success response returns the limits in the same run. -/
+def accountLimitsApiErrors : IO Result := do
+  let name :=
+    "accountLimits propagates a server refusal as apiError with the whole ApiError in one exchange"
+  let jetstreamDisabled : ApiError :=
+    { code := 503, err_code := some 10039, description := some "JetStream not enabled" }
+  let checkError (json : String) (expected : ApiError) : IO Bool := do
+    let (result, recorded) ← runAccountLimits (.ok (replyText json))
+    pure <|
+      (match result with
+       | .error (.apiError error) => error == expected
+       | _ => false) &&
+        recorded.length == 1
+  let ownTypeOk ←
+    checkError (errorResponseJson accountInfoType jetstreamDisabled) jetstreamDisabled
+  let genericOk ←
+    checkError (errorResponseJson systemType noRespondersError) noRespondersError
+  let (control, controlExchanges) ←
+    runAccountLimits (.ok (replyText accountInfoSuccessJson))
+  let controlOk :=
+    (match control with
+     | .ok limits => limits == expectedAccountLimits
+     | _ => false) &&
+      controlExchanges.length == 1
+  check name (ownTypeOk && genericOk && controlOk)
+    s!"own type {ownTypeOk}, generic {genericOk}, \
+      control {controlOk} ({describeAccountLimitsResult control})"
+
+/-- Every administration client message-access, stream-purge and account check. -/
 def run : IO (List Result) := do
   let getSuccess ← getMessageSuccess
   let getBodies ← getMessageSelectorBodies
@@ -757,9 +1051,15 @@ def run : IO (List Result) := do
   let purgeErrors ← purgeStreamApiErrors
   let purgeInvalid ← purgeStreamInvalidRequest
   let purgeMalformed ← purgeStreamMalformedAndSeparation
+  let accountInfoOk ← accountInfoSuccess
+  let accountInfoErrors ← accountInfoApiErrors
+  let accountInfoMalformed ← accountInfoMalformedAndSeparation
+  let accountLimitsOk ← accountLimitsSuccess
+  let accountLimitsErrors ← accountLimitsApiErrors
   return [getSuccess, getBodies, getInvalid, getErrors, getMalformed,
     getSeparation, deleteSuccess, deleteInvalid, deleteNotDeleted, deleteErrors,
     deleteMalformed, deleteSeparation, purgeSuccess, purgeNotDeleted, purgeErrors,
-    purgeInvalid, purgeMalformed]
+    purgeInvalid, purgeMalformed, accountInfoOk, accountInfoErrors,
+    accountInfoMalformed, accountLimitsOk, accountLimitsErrors]
 
 end NatsTest.JetStream.Admin

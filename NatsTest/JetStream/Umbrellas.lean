@@ -15,5 +15,6 @@ import Nats.JetStream.Fetch
 #check Nats.JetStream.StreamConfig
 #check Nats.JetStream.Api.Consumer.CreateResult
 #check Nats.JetStream.Api.Msg.MsgDeleteResult
+#check Nats.JetStream.Api.Account.InfoResult
 #check Nats.JetStream.Api.Direct.DirectGetResponse
 #check Nats.JetStream.Fetch.FetchRequest
