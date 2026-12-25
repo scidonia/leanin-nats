@@ -8,11 +8,14 @@
   JWTs — the nonce the client signs.
 
   This is a reader of that one object, not a JSON parser: the values the client
-  reads are strings, numbers and booleans at the object's top level, and a
-  member the client does not know is skipped whole.  That skipping is
-  load-bearing — `connect_urls` is an array and a nested object is legal JSON —
-  so a lookup that searched the text for `"max_payload"` would read a value that
-  belongs to some other member.
+  reads are strings, numbers, booleans and the `connect_urls` array at the
+  object's top level, and a member the client does not know is skipped whole.
+  That skipping is load-bearing — an unknown array member and a nested object
+  are legal JSON — so a lookup that searched the text for `"max_payload"` would
+  read a value that belongs to some other member.  `connect_urls` itself is read
+  as data: a top-level array of `"host:port"` strings carried in
+  `Info.connectUrls`.  The core never dials or follows an advertised address;
+  that is for a transport to decide.
 
   Strictness is deliberate and one-directional: a member the client does not
   know is ignored, because the server's options object grows between releases,
@@ -285,6 +288,69 @@ def decodeBool (raw : Bytes) : Except String Bool :=
   | some text => .error s!"INFO: expected a boolean, got {repr text}"
   | none => .error s!"INFO: {render raw} is not valid UTF-8"
 
+/-- One or more remaining `connect_urls` strings, starting at `j` immediately
+after the opening `'['` or a separating `','`, accumulating already-decoded
+entries in `acc`.
+
+Every recursive step consumes at least one byte past `j`, so termination is
+measured by `buf.size - j`: the whitespace scan and the string scan both move
+forward.  A string element is required here, so a `']'` where an element is
+expected — including after a comma — is refused rather than closing the array.
+The last element is followed by `']'` with nothing after it. -/
+private def scanStringArray (buf : Bytes) (j : Nat) (acc : List String) :
+    Except String (List String) := do
+  let k := skipSpace buf j
+  if k ≥ buf.size then
+    throw "INFO: the connect_urls array is not closed"
+  else
+    match _hstr : skipString buf k with
+    | none => throw s!"INFO: expected a string in connect_urls at byte {k}"
+    | some afterStr => do
+      let element ← decodeString (buf.extract k afterStr)
+      let next := skipSpace buf afterStr
+      if next ≥ buf.size then
+        throw "INFO: the connect_urls array is not closed"
+      else if buf.get! next == 0x2C then
+        scanStringArray buf (next + 1) (element :: acc)
+      else if buf.get! next == 0x5D then
+        let after := skipSpace buf (next + 1)
+        if after != buf.size then
+          throw s!"INFO: bytes after the connect_urls array at {after}"
+        return (element :: acc).reverse
+      else
+        throw s!"INFO: expected ',' or ']' in connect_urls at byte {next}"
+termination_by buf.size - j
+decreasing_by
+  have hj : j ≤ k := skipSpace_ge buf j
+  have hstr : k < afterStr := skipString_gt _hstr
+  have hstrle : afterStr ≤ buf.size := skipString_le _hstr
+  have hn : afterStr ≤ next := skipSpace_ge buf afterStr
+  have hjlt : j < buf.size := Nat.lt_of_lt_of_le (Nat.lt_of_le_of_lt hj hstr) hstrle
+  exact Nat.sub_lt_sub_left hjlt (by omega)
+
+/-- The `connect_urls` array's entries, from its raw JSON text.
+
+`connect_urls` is a top-level JSON array of `"host:port"` strings.  Whitespace
+around the brackets, the entries and the separators is insignificant, the array
+may be empty, and each entry is decoded by `decodeString`, so an escape is
+refused here the same way it is refused in a field value.  A member that is not
+an array of strings — a string, an object, a number, or an array holding a
+non-string element — is an error rather than an empty list; a trailing comma,
+a leading comma, a repeated comma and bytes after the closing bracket are
+refused too. -/
+def decodeStringArray (raw : Bytes) : Except String (List String) := do
+  let start := skipSpace raw 0
+  if start ≥ raw.size || raw.get! start != 0x5B then
+    throw s!"INFO: expected a JSON array of strings, got {render raw}"
+  let afterOpen := skipSpace raw (start + 1)
+  if afterOpen < raw.size && raw.get! afterOpen == 0x5D then
+    let after := skipSpace raw (afterOpen + 1)
+    if after != raw.size then
+      throw s!"INFO: bytes after the connect_urls array at {after}"
+    return []
+  else
+    scanStringArray raw (start + 1) []
+
 /-! ## The object -/
 
 /-- What the client reads out of `INFO`.
@@ -318,6 +384,11 @@ structure Info where
   headers : Bool := false
   /-- The server has JetStream enabled. -/
   jetstream : Bool := false
+  /-- The addresses the server advertises in `connect_urls`, a top-level JSON
+  array of `"host:port"` strings.  An absent member is `none`, an empty array is
+  `some []`.  The list is carried as data; the core never dials or follows an
+  advertised address. -/
+  connectUrls : Option (List String) := none
   deriving Repr, Inhabited, BEq, DecidableEq
 
 /-- The object's top-level members, in wire order, each with its value's raw
@@ -401,6 +472,7 @@ def ofMembers (members : List (String × Bytes)) : Except String Info :=
       | ("tls_available", value) => return { info with tlsAvailable := ← decodeBool value }
       | ("headers", value) => return { info with headers := ← decodeBool value }
       | ("jetstream", value) => return { info with jetstream := ← decodeBool value }
+      | ("connect_urls", value) => return { info with connectUrls := some (← decodeStringArray value) }
       | _ => return info)
     {}
 

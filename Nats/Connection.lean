@@ -35,10 +35,11 @@
     Advertising `headers` is safe because the machine already routes an `HMSG`
     to the subscription its sid names.
   * `INFO` may arrive again at any time, so a later one is applied rather than
-    treated as a violation.  It replaces the payload limit the machine
-    enforces.  Its advertised addresses are never followed: the URL members are
-    dropped by `Nats.Info` as members this client does not read, so there is
-    nothing to follow.
+    treated as a violation.  It replaces the payload limit the machine enforces
+    and, when it carries `connect_urls`, replaces the advertised address list
+    the machine retains as data.  The machine never dials or follows an
+    advertised address; deciding what to do with the list belongs to a
+    transport.
 
   A caller command is refused when the phase forbids it, and a refusal returns
   no `Outcome`, so nothing reaches `Send`: a publish before the greeting, an
@@ -370,6 +371,10 @@ structure State where
   the server's demand for TLS can be answered and whether `CONNECT` declares
   TLS. -/
   carrierTlsEstablished : Bool := false
+  /-- The latest address list the server advertised in `INFO`'s
+  `connect_urls`, carried as data.  The core never dials or follows an
+  advertised address. -/
+  connectUrls : List String := []
 
 /-- The numbered flushes in a purpose list, in order.
 
@@ -455,7 +460,8 @@ def handshake (state : State) (info : Nats.Info.Info) : Except String Outcome :=
   let proto := info.proto.getD 0
   let policy : OutboundPolicy :=
     { maxPayload := info.maxPayload, proto, headers := info.headers, echo := proto < 1 }
-  return { state := { state with phase := .connected, policy }
+  return { state := { state with phase := .connected, policy,
+                                    connectUrls := info.connectUrls.getD [] }
            effects :=
              [.send (encode (.connect
                (connectOptions state.carrierTlsEstablished state.clientName policy fields)))] }
@@ -586,11 +592,12 @@ def heartbeat (state : State) (maxPingsOut : Nat) : Outcome :=
 
 The reset is connection-local.  The credential, signer, configured client name,
 subscription table and flush counter are retained, because the recovery is the
-same client's; the parser buffer and INFO-derived policy are cleared, the
-carrier's TLS fact is reset until the replacement carrier verifies its peer, and
-the ordered PING queue and missed-PONG count are cleared so no old `PONG` can
-settle anything on the replacement connection.  Each flush still outstanding is
-reported as `flushClosed`, which the transport turns into the typed
+same client's; the parser buffer, INFO-derived policy and advertised address
+list are cleared, the carrier's TLS fact is reset until the replacement carrier
+verifies its peer, and the ordered PING queue and missed-PONG count are cleared
+so no old `PONG` can settle anything on the replacement connection.  Each flush
+still outstanding is reported as `flushClosed`, which the transport turns into
+the typed
 `nats: connection closed` failure; it is not re-armed.
 
 A terminal connection is not recovered, and one already awaiting its greeting is
@@ -607,7 +614,8 @@ def disconnect (state : State) : Outcome :=
             buffer := Buffer.empty
             pendingPings := []
             missedPings := 0
-            carrierTlsEstablished := false }
+            carrierTlsEstablished := false
+            connectUrls := [] }
       effects := flushes.map (fun id => .flushClosed id) }
 
 /-- Write the `PING` for every held outstanding purpose after a replacement
@@ -625,10 +633,12 @@ def resendPings (state : State) : Outcome :=
 
 The protocol lets a server re-send `INFO` whenever something about it changes,
 so this is a normal frame rather than a violation.  The machine applies the
-payload limit it carries and keeps the connection.  It does not rebuild
-`CONNECT`: what the handshake said about the protocol generation and header
-support is already on the wire.  Advertised addresses are not followed — the
-URL members are not read at all. -/
+payload limit it carries and keeps the connection.  When the frame carries
+`connect_urls`, the advertised address list in `State.connectUrls` is replaced
+by it; a frame omitting the member keeps the last list.  The machine never
+dials or follows an advertised address.  It does not rebuild `CONNECT`: what
+the handshake said about the protocol generation and header support is already
+on the wire. -/
 def update (state : State) (json : String) : Outcome :=
   match Nats.Info.parse json.toUTF8 with
   | .error message => failure state s!"malformed INFO: {message}"
@@ -637,7 +647,11 @@ def update (state : State) (json : String) : Outcome :=
       match info.maxPayload with
       | some limit => some limit
       | none => state.policy.maxPayload
-    { state := { state with policy := { state.policy with maxPayload } }
+    let connectUrls :=
+      match info.connectUrls with
+      | some urls => urls
+      | none => state.connectUrls
+    { state := { state with policy := { state.policy with maxPayload }, connectUrls }
       effects := [] }
 
 /-- Apply the server's greeting, turning a malformed or refused one into a failed

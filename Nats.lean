@@ -12,6 +12,7 @@ import Nats.Info
 import Nats.Auth
 import Nats.Connection
 import Nats.Connection.Invariants
+import Nats.Cluster
 import Nats.Headers
 import Nats.Headers.Builder
 import Nats.Msg

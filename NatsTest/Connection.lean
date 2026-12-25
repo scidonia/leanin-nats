@@ -475,6 +475,62 @@ def aGreetingRepeatedAfterTheHandshakeIsNotFollowedToItsUrls : IO Result :=
       (outcome.effects == [] && outcome.state.phase == .connected)
       s!"effects {repr outcome.effects}, phase {phaseName outcome.state.phase}"
 
+def aGreetingCarriesConnectUrls : IO Result :=
+  let name := "a greeting's connect_urls is carried on the connection state"
+  match runHandshake "{\"proto\":1,\"connect_urls\":[\"127.0.0.1:4222\",\"127.0.0.1:4223\"]}" with
+  | .error message => check name false s!"expected a handshake, got error: {message}"
+  | .ok outcome =>
+    check name
+      (outcome.state.phase == .connected
+        && outcome.state.connectUrls == ["127.0.0.1:4222", "127.0.0.1:4223"])
+      s!"phase {phaseName outcome.state.phase}, connectUrls {repr outcome.state.connectUrls}"
+
+def aGreetingWithoutConnectUrlsCarriesNoAddresses : IO Result :=
+  let name := "a greeting without connect_urls carries an empty address list"
+  match runHandshake serverInfo with
+  | .error message => check name false s!"expected a handshake, got error: {message}"
+  | .ok outcome =>
+    check name
+      (outcome.state.connectUrls == [])
+      s!"connectUrls {repr outcome.state.connectUrls}"
+
+def aLaterInfoReplacesTheAdvertisedAddresses : IO Result :=
+  let name := "a later INFO replaces the carried connect_urls"
+  match afterGreetingFeed serverInfo
+      "INFO {\"connect_urls\":[\"10.0.0.2:4222\"],\"max_payload\":1048576}\r\n" with
+  | .error message => check name false s!"expected tolerance, got error: {message}"
+  | .ok outcome =>
+    check name
+      (outcome.effects == [] && outcome.state.phase == .connected
+        && outcome.state.connectUrls == ["10.0.0.2:4222"])
+      s!"effects {repr outcome.effects}, phase {phaseName outcome.state.phase}, connectUrls {repr outcome.state.connectUrls}"
+
+def aLaterInfoOmittingConnectUrlsKeepsTheAdvertisedAddresses : IO Result :=
+  let name := "a later INFO omitting connect_urls keeps the carried address list"
+  match afterGreeting "{\"proto\":1,\"connect_urls\":[\"a:1\"]}"
+      (fun state => feed state (bytes "INFO {\"max_payload\":1048576}\r\n")) with
+  | .error message => check name false s!"expected tolerance, got error: {message}"
+  | .ok outcome =>
+    check name
+      (outcome.effects == [] && outcome.state.connectUrls == ["a:1"]
+        && outcome.state.policy.maxPayload == some 1048576)
+      s!"effects {repr outcome.effects}, connectUrls {repr outcome.state.connectUrls}, maxPayload {repr outcome.state.policy.maxPayload}"
+
+def aMalformedLaterConnectUrlsEndsTheConnection : IO Result :=
+  let name := "a later INFO with a malformed connect_urls ends the connection"
+  match afterGreetingFeed serverInfo "INFO {\"connect_urls\":\"a:1\"}\r\n" with
+  | .error message => check name false s!"expected a failed outcome, got error: {message}"
+  | .ok outcome => checkEnded name outcome "malformed INFO"
+
+def disconnectClearsTheAdvertisedAddresses : IO Result :=
+  let name := "disconnect clears the carried connect_urls"
+  match connectedState "{\"proto\":1,\"connect_urls\":[\"a:1\"]}" with
+  | .error message => check name false message
+  | .ok state =>
+    check name
+      (state.connectUrls == ["a:1"] && (disconnect state).state.connectUrls == [])
+      s!"before {repr state.connectUrls}, after {repr (disconnect state).state.connectUrls}"
+
 def aLaterGreetingReplacesTheEnforcedPayloadLimit : IO Result :=
   let name := "a later INFO replaces the payload limit the machine enforces"
   match afterGreetingFeed serverInfo "INFO {\"max_payload\":4}\r\n" with
@@ -1131,6 +1187,12 @@ def run : IO (List Result) :=
   , nothingIsFlushedBeforeTheGreeting
   , aGreetingRepeatedAfterTheHandshakeKeepsTheConnectionAndSendsNothing
   , aGreetingRepeatedAfterTheHandshakeIsNotFollowedToItsUrls
+  , aGreetingCarriesConnectUrls
+  , aGreetingWithoutConnectUrlsCarriesNoAddresses
+  , aLaterInfoReplacesTheAdvertisedAddresses
+  , aLaterInfoOmittingConnectUrlsKeepsTheAdvertisedAddresses
+  , aMalformedLaterConnectUrlsEndsTheConnection
+  , disconnectClearsTheAdvertisedAddresses
   , aLaterGreetingReplacesTheEnforcedPayloadLimit
   , subjectSubscriptionIsRecordedAndAnnounced
   , aQueueGroupIsAnnouncedWithItsSubject
