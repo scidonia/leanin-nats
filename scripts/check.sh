@@ -4,7 +4,7 @@
 # selectors, the auth-nkey pure, flow and live checks, and every example
 # package's build and live scenarios: echo; jetstream-echo (JE1–JE3); the
 # thirteen JetStream KV scenarios (KV1–KV13); the eight JetStream object scenarios
-# (JO1–JO8); the JetStream administration scenarios (AD1–AD6); the JetStream
+# (JO1–JO8); the JetStream administration scenarios (AD1–AD8); the JetStream
 # service scenarios (JS1–JS4); the queue scenario (JQ1); the push-window
 # scenarios (PW1 and PW1-CAP); the service-micro scenarios (SM1–SM7); and the
 # dead-letter scenarios (JDP1–JDP3). In the slow set it runs the
@@ -227,6 +227,10 @@ live "examples/jetstream-admin: stream config breadth round trip through create 
 live "examples/jetstream-admin: consumer config breadth round trip through create and info (AD5)" bash examples/jetstream-admin/scripts/test.sh AD5
 
 live "examples/jetstream-admin: direct get reads stored messages by sequence and last subject (AD6)" bash examples/jetstream-admin/scripts/test.sh AD6
+
+live "examples/jetstream-admin: fetch a stored message by sequence with parsed headers (AD7)" bash examples/jetstream-admin/scripts/test.sh AD7
+
+live "examples/jetstream-admin: delete a stored message and surface the typed missing-sequence error (AD8)" bash examples/jetstream-admin/scripts/test.sh AD8
 
 step "examples/jetstream-service: build"
 (cd examples/jetstream-service && lake build)

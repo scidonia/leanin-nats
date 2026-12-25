@@ -1,7 +1,7 @@
 /-
   The JetStream administration client: stream and consumer create, info,
-  update, delete, list and names over a transport-neutral host of bounded
-  request/reply exchanges.
+  update, delete, list and names, and stream-message get and delete, over a
+  transport-neutral host of bounded request/reply exchanges.
 
   The module is transport-neutral.  A `Host` supplies one bounded callback that
   performs a request/reply exchange — subject, payload, timeout — and returns
@@ -29,6 +29,8 @@ import Lean.Data.Json
 import Nats.Request
 import Nats.JetStream.Api.Stream
 import Nats.JetStream.Api.Consumer
+import Nats.JetStream.Api.Msg
+import Nats.JetStream.Get
 
 namespace Nats
 namespace JetStream
@@ -482,6 +484,68 @@ private partial def collectConsumerNames (client : Client transportError)
 def consumerNames (client : Client transportError) (stream : String) :
     IO (Except (Error transportError) (Array String)) :=
   collectConsumerNames client stream 0 #[]
+
+/-! ## Message access -/
+
+/-- Read one stored message from `stream` by its selector.
+
+The exchange is one `$JS.API.STREAM.MSG.GET.{stream}` request built through the
+`Nats.JetStream.Get` leaf's checked request and selector encoding.  A refused
+stream name or selector is `invalidRequest` before anything is sent.  On
+success the stored message is returned with its raw `hdrs` header bytes; every
+`GetResponse` failure — a missing message, a missing stream, a malformed
+request or any other API failure — is a server refusal carried as `apiError`
+with the whole `ApiError`.  A non-UTF-8, non-JSON or wrongly typed reply is
+`malformed`. -/
+def getMessage (client : Client transportError) (stream : String)
+    (selector : Get.GetSelector) :
+    IO (Except (Error transportError) Get.StoredMessage) := do
+  match Get.GetRequest.make? stream selector with
+  | .error message => return .error (.invalidRequest message)
+  | .ok request =>
+    match Get.GetRequest.body? request with
+    | .error message => return .error (.invalidRequest message)
+    | .ok payload =>
+      match ← requestJson client "the stream message get response"
+          request.subject payload with
+      | .error error => return .error error
+      | .ok json =>
+        match Get.GetResponse.ofJson? json with
+        | .error message => return .error (.malformed message)
+        | .ok (.success message) => return .ok message
+        | .ok (.noMessageFound apiError) => return .error (.apiError apiError)
+        | .ok (.streamNotFound apiError) => return .error (.apiError apiError)
+        | .ok (.badRequest apiError) => return .error (.apiError apiError)
+        | .ok (.apiError apiError) => return .error (.apiError apiError)
+
+/-- Delete a stored message from `stream` at `seq` and return the broker's
+message-delete response.
+
+The exchange is one `$JS.API.STREAM.MSG.DELETE.{stream}` request carrying `seq`
+and `no_erase` only when it is true.  A response carrying `success: false`
+without an `error` member is `notDeleted`, naming the stream and sequence,
+never a successful deletion; a server refusal is `apiError` with the whole
+`ApiError`. -/
+def deleteMessage (client : Client transportError) (stream : String)
+    (seq : UInt64) (noErase : Bool := false) :
+    IO (Except (Error transportError) Api.Msg.MsgDeleteResponse) := do
+  match Api.Msg.MsgDeleteRequest.make? stream seq noErase with
+  | .error message => return .error (.invalidRequest message)
+  | .ok request =>
+    match ← requestJson client "the stream message delete response"
+        request.subject (Api.Msg.MsgDeleteRequest.body request) with
+    | .error error => return .error error
+    | .ok json =>
+      match Api.Msg.MsgDeleteResult.ofJson? json with
+      | .error message => return .error (.malformed message)
+      | .ok (.error apiError) => return .error (.apiError apiError)
+      | .ok (.ok response) =>
+        if response.success then
+          return .ok response
+        else
+          return .error (.notDeleted
+            s!"the server reported success=false deleting message {seq} \
+               from stream {repr stream}")
 
 end Client
 end Admin

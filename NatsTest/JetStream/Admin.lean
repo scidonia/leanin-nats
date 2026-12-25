@@ -1,0 +1,530 @@
+/-
+  Checks for `Nats.JetStream.Admin.Client`'s message-access operations:
+  `getMessage` over `$JS.API.STREAM.MSG.GET` and `deleteMessage` over
+  `$JS.API.STREAM.MSG.DELETE`.
+
+  Every check drives the client over a deterministic fake `Client.Host String`
+  that records each exchange and answers a canned `Nats.RequestResult` or fails
+  at the transport.  The exchange record binds each operation's exact subject,
+  request body and client deadline, so a request routed to another subject,
+  carrying another body or more than one exchange cannot pass.  The canned
+  replies are literal server-shaped JSON: the get success retains the stored
+  message with its raw `hdrs` bytes, the missing-message `(404, 10037)`,
+  missing-stream `(404, 10059)`, bad-request `(400, 10003)` and generic
+  failures map to `.apiError` with the whole `ApiError`, the delete success
+  returns its response, `success: false` without an error is `.notDeleted`
+  naming the stream and sequence, and server refusals are `.apiError` with the
+  whole `ApiError`.  Refused inputs make zero exchanges while a valid control
+  makes one in the same run; non-UTF-8, non-JSON and wrongly typed replies are
+  `.malformed`; a settled request without an answer and a transport failure
+  stay `.request` and `.transport`.
+-/
+import Nats.JetStream.Admin.Client
+import Nats.Wire
+import NatsTest.Harness
+
+namespace NatsTest.JetStream.Admin
+
+open NatsTest
+open Lean
+open Nats
+open Nats.Wire
+open Nats.JetStream
+open Nats.JetStream.Admin
+
+/-! ## Fake hosts -/
+
+/-- A reply message carrying `text` as its payload. -/
+private def replyText (text : String) : Nats.Msg :=
+  { subject := viewOfString "reply", payload := viewOfString text }
+
+/-- A reply message carrying raw bytes as its payload. -/
+private def replyBytes (bytes : ByteArray) : Nats.Msg :=
+  { subject := viewOfString "reply", payload := viewOfBytes bytes }
+
+/-- A fake host that records each exchange and answers a fixed request result. -/
+private def scriptedHost (exchanges : IO.Ref (List Client.Exchange))
+    (answer : Nats.RequestResult) : Client.Host String :=
+  { request := fun exchange => do
+      exchanges.modify (fun recorded => recorded ++ [exchange])
+      return .ok answer }
+
+/-- A fake host that records each exchange and fails it at the transport. -/
+private def transportHost (exchanges : IO.Ref (List Client.Exchange))
+    (error : String) : Client.Host String :=
+  { request := fun exchange => do
+      exchanges.modify (fun recorded => recorded ++ [exchange])
+      return .error error }
+
+/-- The outcome of one `Client.getMessage` in words, for a failure detail. -/
+private def describeGetResult :
+    Except (Client.Error String) Get.StoredMessage → String
+  | .ok message =>
+    s!"ok subject={message.subject} seq={message.seq} \
+       hdrs={repr message.hdrs} time={message.time}"
+  | .error (.invalidRequest message) => s!"invalidRequest ({message})"
+  | .error (.request error) => s!"request ({repr error})"
+  | .error (.transport error) => s!"transport ({repr error})"
+  | .error (.malformed message) => s!"malformed ({message})"
+  | .error (.apiError error) => s!"apiError ({repr error})"
+  | .error (.notDeleted message) => s!"notDeleted ({message})"
+
+/-- The outcome of one `Client.deleteMessage` in words, for a failure detail. -/
+private def describeDeleteResult :
+    Except (Client.Error String) Api.Msg.MsgDeleteResponse → String
+  | .ok response => s!"ok success={response.success}"
+  | .error (.invalidRequest message) => s!"invalidRequest ({message})"
+  | .error (.request error) => s!"request ({repr error})"
+  | .error (.transport error) => s!"transport ({repr error})"
+  | .error (.malformed message) => s!"malformed ({message})"
+  | .error (.apiError error) => s!"apiError ({repr error})"
+  | .error (.notDeleted message) => s!"notDeleted ({message})"
+
+/-- Run one `Client.getMessage` over a scripted fake host and return the
+outcome together with the exchanges it made. -/
+private def runGetMessage (answer : Nats.RequestResult) :
+    IO (Except (Client.Error String) Get.StoredMessage × List Client.Exchange) := do
+  let exchanges ← IO.mkRef ([] : List Client.Exchange)
+  let client : Client String :=
+    { host := scriptedHost exchanges answer, timeoutMs := 4321 }
+  let result ← Client.getMessage client "ORDERS" { seq := some 7 }
+  let recorded ← exchanges.get
+  pure (result, recorded)
+
+/-- Run one `Client.deleteMessage` over a scripted fake host and return the
+outcome together with the exchanges it made. -/
+private def runDeleteMessage (answer : Nats.RequestResult)
+    (stream : String := "ORDERS") (seq : UInt64 := 42) (noErase : Bool := false) :
+    IO (Except (Client.Error String) Api.Msg.MsgDeleteResponse × List Client.Exchange) := do
+  let exchanges ← IO.mkRef ([] : List Client.Exchange)
+  let client : Client String :=
+    { host := scriptedHost exchanges answer, timeoutMs := 4321 }
+  let result ← Client.deleteMessage client stream seq noErase
+  let recorded ← exchanges.get
+  pure (result, recorded)
+
+/-! ## Stream-message get -/
+
+/-- The success `type` for `STREAM.MSG.GET`. -/
+private def getType : String := "io.nats.jetstream.api.v1.stream_msg_get_response"
+
+/-- The success `type` for `STREAM.MSG.DELETE`. -/
+private def deleteType : String := "io.nats.jetstream.api.v1.stream_msg_delete_response"
+
+/-- A server-shaped get success carrying a stored message with payload, raw
+header block, store time and members this layer does not model. -/
+private def getSuccessJson : String :=
+  "{\"type\":\"" ++ getType ++ "\",\"message\":{\"subject\":\"orders.created\"," ++
+    "\"seq\":42,\"data\":\"aGVsbG8=\",\"hdrs\":\"TkFUUy8xLjANCg0K\"," ++
+    "\"time\":\"2026-11-29T10:00:00.000000001Z\"},\"domain\":\"acc-eu\"}"
+
+/-- `getMessage` sends one exchange on the exact get subject with the selector
+body and the client's deadline, and returns the stored message with its raw
+`hdrs` header bytes and every modeled member. -/
+def getMessageSuccess : IO Result := do
+  let name :=
+    "getMessage sends one stream message get exchange and returns the stored message with its raw headers"
+  let (result, recorded) ←
+    runGetMessage (.ok (replyText getSuccessJson))
+  let outcomeOk :=
+    match result with
+    | .ok message =>
+      message.subject == "orders.created" &&
+        message.seq == 42 &&
+        message.data == "hello".toUTF8 &&
+        message.hdrs == some "NATS/1.0\r\n\r\n".toUTF8 &&
+        message.time == "2026-11-29T10:00:00.000000001Z"
+    | _ => false
+  let exchangeOk :=
+    match recorded with
+    | [exchange] =>
+      exchange.subject == "$JS.API.STREAM.MSG.GET.ORDERS" &&
+        exchange.timeoutMs == 4321 &&
+        String.fromUTF8? exchange.payload == some "{\"seq\":7}"
+    | _ => false
+  check name (outcomeOk && exchangeOk)
+    s!"outcome {describeGetResult result}, exchange ok {exchangeOk}, \
+      recorded {recorded.length}"
+
+/-- Two different selectors are encoded by the reused `Nats.JetStream.Get`
+request builders and travel on their own streams' get subjects in one exchange
+each. -/
+def getMessageSelectorBodies : IO Result := do
+  let name := "getMessage encodes each selector body through the get request leaf on its own stream"
+  let exchanges ← IO.mkRef ([] : List Client.Exchange)
+  let client : Client String :=
+    { host := scriptedHost exchanges (.ok (replyText getSuccessJson)) }
+  let first ← Client.getMessage client "ORDERS" { seq := some 7 }
+  let second ← Client.getMessage client "PAYMENTS" { last_by_subj := some "payments.settled" }
+  let recorded ← exchanges.get
+  let outcomesOk :=
+    (match first with | .ok message => message.seq == 42 | _ => false) &&
+      (match second with | .ok message => message.seq == 42 | _ => false)
+  let exchangesOk :=
+    match recorded with
+    | [firstExchange, secondExchange] =>
+      firstExchange.subject == "$JS.API.STREAM.MSG.GET.ORDERS" &&
+        String.fromUTF8? firstExchange.payload == some "{\"seq\":7}" &&
+        secondExchange.subject == "$JS.API.STREAM.MSG.GET.PAYMENTS" &&
+        String.fromUTF8? secondExchange.payload ==
+          some "{\"last_by_subj\":\"payments.settled\"}"
+    | _ => false
+  check name (outcomesOk && exchangesOk)
+    s!"outcomes ok {outcomesOk}, exchanges ok {exchangesOk}, \
+      recorded {recorded.length}"
+
+/-- An absent selector and a stream name that is not one subject token are
+refused with `.invalidRequest` before any exchange, while a valid request on the
+same counting host makes exactly one exchange in the same run. -/
+def getMessageInvalidSelector : IO Result := do
+  let name :=
+    "getMessage refuses an invalid selector or stream before any exchange while a valid call makes one"
+  let requests ← IO.mkRef 0
+  let host : Client.Host String :=
+    { request := fun _ => do
+        requests.modify (fun count => count + 1)
+        return .ok (.ok (replyText getSuccessJson)) }
+  let client : Client String := { host := host }
+  let absent ← Client.getMessage client "ORDERS" {}
+  let badStream ← Client.getMessage client "OR.DERS" { seq := some 7 }
+  let countAfterInvalid ← requests.get
+  let control ← Client.getMessage client "ORDERS" { seq := some 7 }
+  let countAfterControl ← requests.get
+  let invalidOk :=
+    (match absent with | .error (.invalidRequest _) => true | _ => false) &&
+      (match badStream with | .error (.invalidRequest _) => true | _ => false)
+  let controlOk :=
+    match control with
+    | .ok message => message.seq == 42
+    | _ => false
+  check name
+    (invalidOk && countAfterInvalid == 0 && controlOk && countAfterControl == 1)
+    s!"absent {describeGetResult absent}, bad stream {describeGetResult badStream}, \
+      invalid exchanges {countAfterInvalid}, control {describeGetResult control}, \
+      control exchanges {countAfterControl}"
+
+/-- The API error a missing message reports: `(404, 10037)`. -/
+private def noMessageError : ApiError :=
+  { code := 404, err_code := some 10037, description := some "no message found" }
+
+/-- The API error a missing stream reports: `(404, 10059)`. -/
+private def streamNotFoundError : ApiError :=
+  { code := 404, err_code := some 10059, description := some "stream not found" }
+
+/-- The API error a malformed request reports: `(400, 10003)`. -/
+private def badRequestError : ApiError :=
+  { code := 400, err_code := some 10003, description := some "bad request" }
+
+/-- A generic `system_response` failure: no responders. -/
+private def noRespondersError : ApiError :=
+  { code := 503, err_code := some 10039, description := some "no responders" }
+
+/-- An error envelope carrying `type` and the error object. -/
+private def errorResponseJson (type : String) (error : ApiError) : String :=
+  "{\"type\":\"" ++ type ++ "\",\"error\":" ++ Json.compress (Lean.toJson error) ++ "}"
+
+/-- The generic `system_response` type a pre-dispatch failure carries. -/
+private def systemType : String := "io.nats.jetstream.api.v1.system_response"
+
+/-- Run one canned error response through `getMessage` and check it maps to
+`.apiError` with the whole expected error in exactly one exchange. -/
+private def checkGetApiError (json : String) (expected : ApiError) : IO Bool := do
+  let (result, recorded) ← runGetMessage (.ok (replyText json))
+  pure <|
+    (match result with
+     | .error (.apiError error) => error == expected
+     | _ => false) &&
+      recorded.length == 1
+
+/-- A missing message `(404, 10037)`, a missing stream `(404, 10059)`, a
+malformed request `(400, 10003)` and a generic `system_response` failure each
+map to `.apiError` carrying the whole `ApiError` in one exchange, while a
+success response is returned in the same run. -/
+def getMessageApiErrors : IO Result := do
+  let name :=
+    "getMessage maps every get failure to apiError with the whole ApiError in one exchange"
+  let missingMessage ←
+    checkGetApiError (errorResponseJson getType noMessageError) noMessageError
+  let missingStream ←
+    checkGetApiError (errorResponseJson getType streamNotFoundError) streamNotFoundError
+  let badRequest ←
+    checkGetApiError (errorResponseJson systemType badRequestError) badRequestError
+  let generic ←
+    checkGetApiError (errorResponseJson systemType noRespondersError) noRespondersError
+  let (control, controlExchanges) ←
+    runGetMessage (.ok (replyText getSuccessJson))
+  let controlOk :=
+    (match control with | .ok message => message.seq == 42 | _ => false) &&
+      controlExchanges.length == 1
+  check name
+    (missingMessage && missingStream && badRequest && generic && controlOk)
+    s!"missing message {missingMessage}, missing stream {missingStream}, \
+      bad request {badRequest}, generic {generic}, control {controlOk} \
+      ({describeGetResult control})"
+
+/-- A non-JSON reply, a wrong success type, a missing message member and a
+non-UTF-8 reply are `.malformed`, while the same client returns a stored
+message from a valid reply in the same run. -/
+def getMessageMalformed : IO Result := do
+  let name :=
+    "getMessage reports non-JSON, wrongly typed and non-UTF-8 replies as malformed"
+  let (notJson, notJsonExchanges) ←
+    runGetMessage (.ok (replyText "not json"))
+  let (wrongType, wrongTypeExchanges) ←
+    runGetMessage (.ok (replyText
+      ("{\"type\":\"io.nats.jetstream.api.v1.stream_info_response\"," ++
+        "\"message\":{\"subject\":\"orders.created\",\"seq\":42," ++
+        "\"time\":\"2026-11-29T10:00:00Z\"}}")))
+  let (missingMessage, missingExchanges) ←
+    runGetMessage (.ok (replyText
+      ("{\"type\":\"" ++ getType ++ "\"}")))
+  let (notUtf8, notUtf8Exchanges) ←
+    runGetMessage (.ok (replyBytes (ByteArray.mk #[0xFF, 0xFE])))
+  let (control, controlExchanges) ←
+    runGetMessage (.ok (replyText getSuccessJson))
+  let malformedOk :=
+    (match notJson with | .error (.malformed _) => true | _ => false) &&
+      notJsonExchanges.length == 1 &&
+      (match wrongType with | .error (.malformed _) => true | _ => false) &&
+      wrongTypeExchanges.length == 1 &&
+      (match missingMessage with | .error (.malformed _) => true | _ => false) &&
+      missingExchanges.length == 1 &&
+      (match notUtf8 with | .error (.malformed _) => true | _ => false) &&
+      notUtf8Exchanges.length == 1
+  let controlOk :=
+    (match control with | .ok message => message.seq == 42 | _ => false) &&
+      controlExchanges.length == 1
+  check name (malformedOk && controlOk)
+    s!"not json {describeGetResult notJson}, wrong type {describeGetResult wrongType}, \
+      missing message {describeGetResult missingMessage}, \
+      not UTF-8 {describeGetResult notUtf8}, control {describeGetResult control}"
+
+/-- A settled request without an answer is `.request` and a transport failure
+is `.transport`, each in exactly one exchange, distinct from `.apiError`. -/
+def getMessageRequestAndTransport : IO Result := do
+  let name := "getMessage keeps a settled request error and a transport failure distinct"
+  let (requestResult, requestExchanges) ← runGetMessage (.error .timeout)
+  let transportExchanges ← IO.mkRef ([] : List Client.Exchange)
+  let transportClient : Client String :=
+    { host := transportHost transportExchanges "socket closed" }
+  let transportResult ←
+    Client.getMessage transportClient "ORDERS" { seq := some 7 }
+  let transportRecorded ← transportExchanges.get
+  let requestOk :=
+    (match requestResult with
+     | .error (.request .timeout) => true
+     | _ => false) &&
+      requestExchanges.length == 1
+  let transportOk :=
+    (match transportResult with
+     | .error (.transport "socket closed") => true
+     | _ => false) &&
+      transportRecorded.length == 1
+  check name (requestOk && transportOk)
+    s!"request {describeGetResult requestResult}, \
+      transport {describeGetResult transportResult}"
+
+/-! ## Stream-message delete -/
+
+/-- A server-shaped delete success. -/
+private def deleteSuccessJson : String :=
+  "{\"type\":\"" ++ deleteType ++ "\",\"success\":true,\"domain\":\"acc-eu\"}"
+
+/-- A server-shaped delete response reporting `success: false`. -/
+private def deleteFailedJson : String :=
+  "{\"type\":\"" ++ deleteType ++ "\",\"success\":false}"
+
+/-- `deleteMessage` sends one exchange on the exact delete subject with `seq`
+and `no_erase` only when it is true, and returns the response success. -/
+def deleteMessageSuccess : IO Result := do
+  let name :=
+    "deleteMessage sends one stream message delete exchange with seq and no_erase only when true"
+  let exchanges ← IO.mkRef ([] : List Client.Exchange)
+  let client : Client String :=
+    { host := scriptedHost exchanges (.ok (replyText deleteSuccessJson))
+      timeoutMs := 4321 }
+  let first ← Client.deleteMessage client "ORDERS" 42
+  let second ← Client.deleteMessage client "PAYMENTS" 9 true
+  let recorded ← exchanges.get
+  let outcomesOk :=
+    (match first with | .ok response => response.success | _ => false) &&
+      (match second with | .ok response => response.success | _ => false)
+  let exchangesOk :=
+    match recorded with
+    | [firstExchange, secondExchange] =>
+      firstExchange.subject == "$JS.API.STREAM.MSG.DELETE.ORDERS" &&
+        firstExchange.timeoutMs == 4321 &&
+        String.fromUTF8? firstExchange.payload == some "{\"seq\":42}" &&
+        secondExchange.subject == "$JS.API.STREAM.MSG.DELETE.PAYMENTS" &&
+        secondExchange.timeoutMs == 4321 &&
+        String.fromUTF8? secondExchange.payload ==
+          some "{\"no_erase\":true,\"seq\":9}"
+    | _ => false
+  check name (outcomesOk && exchangesOk)
+    s!"outcomes ok {outcomesOk} ({describeDeleteResult first}, \
+      {describeDeleteResult second}), exchanges ok {exchangesOk}, \
+      recorded {recorded.length}"
+
+/-- A stream name that is not one subject token is refused with
+`.invalidRequest` before any exchange, while a valid delete on the same
+counting host makes exactly one exchange in the same run. -/
+def deleteMessageInvalidRequest : IO Result := do
+  let name :=
+    "deleteMessage refuses a stream name that is not one subject token before any exchange"
+  let requests ← IO.mkRef 0
+  let host : Client.Host String :=
+    { request := fun _ => do
+        requests.modify (fun count => count + 1)
+        return .ok (.ok (replyText deleteSuccessJson)) }
+  let client : Client String := { host := host }
+  let badStream ← Client.deleteMessage client "OR.DERS" 42
+  let badWildcard ← Client.deleteMessage client "*" 7 true
+  let countAfterInvalid ← requests.get
+  let control ← Client.deleteMessage client "ORDERS" 42
+  let countAfterControl ← requests.get
+  let invalidOk :=
+    (match badStream with | .error (.invalidRequest _) => true | _ => false) &&
+      (match badWildcard with | .error (.invalidRequest _) => true | _ => false)
+  let controlOk :=
+    match control with
+    | .ok response => response.success
+    | _ => false
+  check name
+    (invalidOk && countAfterInvalid == 0 && controlOk && countAfterControl == 1)
+    s!"bad stream {describeDeleteResult badStream}, \
+      bad wildcard {describeDeleteResult badWildcard}, \
+      invalid exchanges {countAfterInvalid}, control {describeDeleteResult control}, \
+      control exchanges {countAfterControl}"
+
+/-- A delete response carrying `success: false` without an `error` member is
+`.notDeleted` naming the stream and sequence, never a successful deletion. -/
+def deleteMessageNotDeleted : IO Result := do
+  let name := "deleteMessage reports success false without an error as notDeleted naming stream and sequence"
+  let (result, recorded) ← runDeleteMessage (.ok (replyText deleteFailedJson)) "ORDERS" 42
+  let outcomeOk :=
+    match result with
+    | .error (.notDeleted message) =>
+      message.contains "success=false" &&
+        message.contains "ORDERS" &&
+        message.contains "42"
+    | _ => false
+  check name (outcomeOk && recorded.length == 1)
+    s!"outcome {describeDeleteResult result}, recorded {recorded.length}"
+
+/-- A missing sequence `(400, 10043)` naming the sequence, a missing stream
+`(404, 10059)`, a sealed stream `(400, 10109)` and a generic `system_response`
+failure each map to `.apiError` carrying the whole `ApiError` in one exchange,
+while a success response is returned in the same run. -/
+def deleteMessageApiErrors : IO Result := do
+  let name :=
+    "deleteMessage maps server refusals to apiError with the whole ApiError in one exchange"
+  let sequenceMissing : ApiError :=
+    { code := 400, err_code := some 10043, description := some "sequence 42 not found" }
+  let sealed : ApiError :=
+    { code := 400, err_code := some 10109, description := some "stream is sealed" }
+  let checkError (json : String) (expected : ApiError) : IO Bool := do
+    let (result, recorded) ← runDeleteMessage (.ok (replyText json)) "ORDERS" 42
+    pure <|
+      (match result with
+       | .error (.apiError error) => error == expected
+       | _ => false) &&
+        recorded.length == 1
+  let sequenceOk ← checkError (errorResponseJson deleteType sequenceMissing) sequenceMissing
+  let streamMissingOk ←
+    checkError (errorResponseJson deleteType streamNotFoundError) streamNotFoundError
+  let sealedOk ← checkError (errorResponseJson systemType sealed) sealed
+  let genericOk ← checkError (errorResponseJson systemType noRespondersError) noRespondersError
+  let (control, controlExchanges) ←
+    runDeleteMessage (.ok (replyText deleteSuccessJson))
+  let controlOk :=
+    (match control with | .ok response => response.success | _ => false) &&
+      controlExchanges.length == 1
+  check name
+    (sequenceOk && streamMissingOk && sealedOk && genericOk && controlOk)
+    s!"sequence missing {sequenceOk}, stream missing {streamMissingOk}, \
+      sealed {sealedOk}, generic {genericOk}, control {controlOk} \
+      ({describeDeleteResult control})"
+
+/-- A non-JSON reply, a wrong success type, a missing or non-boolean `success`
+and a non-UTF-8 reply are `.malformed`, while the same client returns a
+response from a valid reply in the same run. -/
+def deleteMessageMalformed : IO Result := do
+  let name :=
+    "deleteMessage reports non-JSON, wrongly typed and non-UTF-8 replies as malformed"
+  let (notJson, notJsonExchanges) ←
+    runDeleteMessage (.ok (replyText "not json"))
+  let (wrongType, wrongTypeExchanges) ←
+    runDeleteMessage (.ok (replyText
+      "{\"type\":\"io.nats.jetstream.api.v1.stream_msg_get_response\",\"success\":true}"))
+  let (missingSuccess, missingExchanges) ←
+    runDeleteMessage (.ok (replyText ("{\"type\":\"" ++ deleteType ++ "\"}")))
+  let (stringSuccess, stringExchanges) ←
+    runDeleteMessage (.ok (replyText
+      ("{\"type\":\"" ++ deleteType ++ "\",\"success\":\"yes\"}")))
+  let (notUtf8, notUtf8Exchanges) ←
+    runDeleteMessage (.ok (replyBytes (ByteArray.mk #[0xFF, 0xFE])))
+  let (control, controlExchanges) ←
+    runDeleteMessage (.ok (replyText deleteSuccessJson))
+  let malformedOk :=
+    (match notJson with | .error (.malformed _) => true | _ => false) &&
+      notJsonExchanges.length == 1 &&
+      (match wrongType with | .error (.malformed _) => true | _ => false) &&
+      wrongTypeExchanges.length == 1 &&
+      (match missingSuccess with | .error (.malformed _) => true | _ => false) &&
+      missingExchanges.length == 1 &&
+      (match stringSuccess with | .error (.malformed _) => true | _ => false) &&
+      stringExchanges.length == 1 &&
+      (match notUtf8 with | .error (.malformed _) => true | _ => false) &&
+      notUtf8Exchanges.length == 1
+  let controlOk :=
+    (match control with | .ok response => response.success | _ => false) &&
+      controlExchanges.length == 1
+  check name (malformedOk && controlOk)
+    s!"not json {describeDeleteResult notJson}, wrong type {describeDeleteResult wrongType}, \
+      missing success {describeDeleteResult missingSuccess}, \
+      string success {describeDeleteResult stringSuccess}, \
+      not UTF-8 {describeDeleteResult notUtf8}, control {describeDeleteResult control}"
+
+/-- A settled request without an answer is `.request` and a transport failure
+is `.transport`, each in exactly one exchange, distinct from `.apiError`. -/
+def deleteMessageRequestAndTransport : IO Result := do
+  let name := "deleteMessage keeps a settled request error and a transport failure distinct"
+  let (requestResult, requestExchanges) ← runDeleteMessage (.error .timeout)
+  let transportExchanges ← IO.mkRef ([] : List Client.Exchange)
+  let transportClient : Client String :=
+    { host := transportHost transportExchanges "socket closed" }
+  let transportResult ← Client.deleteMessage transportClient "ORDERS" 42
+  let transportRecorded ← transportExchanges.get
+  let requestOk :=
+    (match requestResult with
+     | .error (.request .timeout) => true
+     | _ => false) &&
+      requestExchanges.length == 1
+  let transportOk :=
+    (match transportResult with
+     | .error (.transport "socket closed") => true
+     | _ => false) &&
+      transportRecorded.length == 1
+  check name (requestOk && transportOk)
+    s!"request {describeDeleteResult requestResult}, \
+      transport {describeDeleteResult transportResult}"
+
+/-- Every administration client message-access check. -/
+def run : IO (List Result) := do
+  let getSuccess ← getMessageSuccess
+  let getBodies ← getMessageSelectorBodies
+  let getInvalid ← getMessageInvalidSelector
+  let getErrors ← getMessageApiErrors
+  let getMalformed ← getMessageMalformed
+  let getSeparation ← getMessageRequestAndTransport
+  let deleteSuccess ← deleteMessageSuccess
+  let deleteInvalid ← deleteMessageInvalidRequest
+  let deleteNotDeleted ← deleteMessageNotDeleted
+  let deleteErrors ← deleteMessageApiErrors
+  let deleteMalformed ← deleteMessageMalformed
+  let deleteSeparation ← deleteMessageRequestAndTransport
+  return [getSuccess, getBodies, getInvalid, getErrors, getMalformed,
+    getSeparation, deleteSuccess, deleteInvalid, deleteNotDeleted, deleteErrors,
+    deleteMalformed, deleteSeparation]
+
+end NatsTest.JetStream.Admin
