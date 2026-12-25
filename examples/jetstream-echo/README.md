@@ -11,7 +11,7 @@ worker is down and is delivered to it when it runs. The other worked JetStream
 examples build on different parts of the same base layer:
 `examples/jetstream-kv/` supplies the key-value bucket client and its ten
 live scenarios, and `examples/jetstream-object/` supplies the object-store
-client and its eight.
+client and its thirteen contracts (JO1–JO13).
 
 ## What the pair shows
 

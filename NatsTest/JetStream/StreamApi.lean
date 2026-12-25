@@ -6,12 +6,15 @@
   another operation or to a fixed name cannot pass.  The subject refusals are
   paired with the same constructors accepting a plain token in the same run.
 
-  The create request check binds the subject's stream to the configuration the
-  request encodes; the mismatch refusal is paired with the matching pair being
-  accepted in the same run.  The info request check asserts the exact
-  compressed body for an absent option set and for two different present
+  The create and update request checks bind the subject's stream to the
+  configuration the request encodes and round-trip every modeled member,
+  including mirror, sources, republish, the direct-access flags, metadata,
+  placement and compression; the mismatch refusal is paired with the matching
+  pair being accepted in the same run.  The info request check asserts the
+  exact compressed body for an absent option set and for two different present
   member sets, so an omitted member cannot be written as `null` and a present
-  member cannot be dropped.
+  member cannot be dropped.  A minimal response configuration decodes with the
+  server defaults for every new member.
 
   The response decodes are driven by literal server-shaped JSON whose members
   all carry distinct values, including a distinct stream state for the create
@@ -81,7 +84,29 @@ private def ordersConfig : StreamConfig :=
     discard := .new
     num_replicas := 3
     no_ack := true
-    duplicate_window := 30000000000 }
+    duplicate_window := 30000000000
+    allow_direct := true
+    mirror_direct := true
+    allow_msg_ttl := true
+    mirror := some
+      { name := "ORDERS_UPSTREAM"
+        filter_subject := some "orders.mirror"
+        opt_start_seq := some 21
+        opt_start_time := some "2026-11-29T10:00:00Z" }
+    sources :=
+      #[{ name := "ORDERS_ARCHIVE"
+          filter_subject := some "orders.archived"
+          opt_start_seq := some 22
+          opt_start_time := some "2026-11-29T10:00:01Z" }]
+    republish := some
+      { src := "orders.>"
+        dest := "republished.orders.>"
+        headers_only := true }
+    metadata := [("owner", "orders-team"), ("tier", "silver")]
+    placement := some
+      { cluster := "c1"
+        tags := #["az-a"] }
+    compression := .s2 }
 
 /-- A create request's subject names the stream the encoded configuration
 names. -/
@@ -111,6 +136,25 @@ def createRequestRefusals : IO Result :=
   let badSubject := (CreateRequest.make? "OR.DERS" { ordersConfig with name := "OR.DERS" }).isOk
   check name (!mismatched && matched && !badSubject)
     s!"mismatched {mismatched}, matched {matched}, bad subject {badSubject}"
+
+/-- An update request binds the subject's stream to the configuration it encodes
+and round-trips every modeled member, including the nested records. -/
+def updateRequest : IO Result :=
+  let name :=
+    "a stream update request binds the subject's stream to the configuration it encodes"
+  match UpdateRequest.make? "ORDERS" ordersConfig with
+  | .error message => check name false s!"build failed: {message}"
+  | .ok request =>
+    let body := UpdateRequest.body request
+    let bodyName := (body.getObjVal? "name").toOption
+    let reparsed := (StreamConfig.ofJson? body).toOption
+    check name
+      (request.subject == "$JS.API.STREAM.UPDATE.ORDERS" &&
+        bodyName == some (Json.str "ORDERS") &&
+        reparsed == some ordersConfig)
+      s!"subject {repr request.subject}, \
+        body name matches {bodyName == some (Json.str "ORDERS")}, \
+        reparsed to the configuration {reparsed == some ordersConfig}"
 
 /-- A stream info request writes only the members that are present; an absent
 option set is the empty object. -/
@@ -262,7 +306,25 @@ private def paymentsConfig : StreamConfig :=
     discard := .old
     num_replicas := 2
     no_ack := false
-    duplicate_window := 60000000000 }
+    duplicate_window := 60000000000
+    allow_direct := false
+    mirror_direct := false
+    allow_msg_ttl := false
+    mirror := some
+      { name := "PAYMENTS_SOURCE"
+        opt_start_seq := some 31 }
+    sources :=
+      #[{ name := "PAYMENTS_ARCHIVE"
+          filter_subject := some "payments.archived"
+          opt_start_time := some "2026-11-29T09:00:02Z" }]
+    republish := some
+      { src := "payments.>"
+        dest := "republished.payments.>"
+        headers_only := false }
+    metadata := [("owner", "payments-team")]
+    placement := some
+      { tags := #["az-b", "az-c"] }
+    compression := .none }
 
 /-- The state an info response reports; every field differs from the create
 response's state. -/
@@ -281,8 +343,8 @@ private def infoState : StreamState :=
     first_ts := "2026-11-29T09:00:03.000000005Z"
     last_ts := "2026-11-29T09:00:08.000000006Z" }
 
-/-- A server-shaped info response, with distinct paging values and `mirror`
-and `sources` members this layer does not model. -/
+/-- A server-shaped info response, with distinct paging values and top-level
+`mirror` and `sources` members this layer does not model. -/
 private def infoResponseJson : String :=
   "{\"type\":\"io.nats.jetstream.api.v1.stream_info_response\"," ++
   "\"config\":" ++ Json.compress (Lean.toJson paymentsConfig) ++ "," ++
@@ -309,6 +371,51 @@ def infoResponse : IO Result :=
   match InfoResult.ofJsonString? infoResponseJson with
   | .error message => check name false s!"decode failed: {message}"
   | .ok result => checkEq name infoExpected result
+
+/-- A configuration carrying only `name` as the server returns it. -/
+private def minimalConfig : StreamConfig :=
+  { name := "MINIMAL"
+    subjects := #["MINIMAL"]
+    retention := .limits
+    storage := .file
+    max_consumers := -1
+    max_msgs := -1
+    max_msgs_per_subject := -1
+    max_bytes := -1
+    max_age := 0
+    max_msg_size := -1
+    discard := .old
+    num_replicas := 1
+    no_ack := false
+    duplicate_window := 120000000000
+    allow_direct := false
+    mirror_direct := false
+    allow_msg_ttl := false
+    mirror := none
+    sources := #[]
+    republish := none
+    metadata := []
+    placement := none
+    compression := .none }
+
+/-- A minimal info response whose config carries only `name`. -/
+private def minimalInfoResponseJson : String :=
+  "{\"type\":\"io.nats.jetstream.api.v1.stream_info_response\"," ++
+  "\"config\":{\"name\":\"MINIMAL\"}," ++
+  "\"created\":\"2026-11-29T09:00:00Z\"," ++
+  "\"state\":{\"messages\":0,\"bytes\":0,\"first_seq\":0,\"last_seq\":0," ++
+  "\"consumer_count\":0,\"first_ts\":\"1970-01-01T00:00:00Z\"," ++
+  "\"last_ts\":\"1970-01-01T00:00:00Z\"}," ++
+  "\"ts\":\"2026-11-29T09:00:01Z\",\"total\":0,\"offset\":0,\"limit\":0}"
+
+/-- A response configuration that omits every new member decodes them at the
+server defaults through the info response decoder. -/
+def responseConfigDefaults : IO Result :=
+  let name := "an info response config omitting the new members decodes them at their server defaults"
+  match InfoResult.ofJsonString? minimalInfoResponseJson with
+  | .error message => check name false s!"decode failed: {message}"
+  | .ok (.error apiError) => check name false s!"API error: {repr apiError}"
+  | .ok (.ok response) => checkEq name minimalConfig response.config
 
 /-- A server-shaped delete response. -/
 private def deleteResponseJson : String :=
@@ -436,17 +543,20 @@ def run : IO (List Result) := do
   let subjectRefused ← subjectRefusals
   let create ← createRequest
   let createRefused ← createRequestRefusals
+  let update ← updateRequest
   let info ← infoRequest
   let delete ← deleteRequest
   let state ← streamState
   let createResult ← createResponse
   let createFlag ← createDidCreate
   let infoResult ← infoResponse
+  let defaults ← responseConfigDefaults
   let deleteResult ← deleteResponse
   let otherType ← wrongType
   let error ← errorResponses
   let badInput ← malformed
-  return [subject, subjectRefused, create, createRefused, info, delete, state,
-    createResult, createFlag, infoResult, deleteResult, otherType, error, badInput]
+  return [subject, subjectRefused, create, createRefused, update, info, delete, state,
+    createResult, createFlag, infoResult, defaults, deleteResult, otherType, error,
+    badInput]
 
 end NatsTest.JetStream.StreamApi

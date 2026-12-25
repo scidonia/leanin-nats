@@ -167,8 +167,10 @@ private def requestJson (client : Client transportError) (label subject : String
 /-- Create a stream and return the broker's stream-create response.
 
 The exchange is one `$JS.API.STREAM.CREATE.{stream}` request whose body is the
-complete configuration.  The configuration's `name` is the stream the request
-addresses, and a mismatch is refused before anything is sent. -/
+complete configuration, including the modeled mirror and sources, republish,
+direct-access flags, metadata, placement and compression members.  The
+configuration's `name` is the stream the request addresses, and a mismatch is
+refused before anything is sent. -/
 def createStream (client : Client transportError) (config : StreamConfig) :
     IO (Except (Error transportError) Api.Stream.StreamCreateResponse) := do
   match Api.Stream.CreateRequest.make? config.name config with
@@ -203,8 +205,10 @@ def infoStream (client : Client transportError) (stream : String)
 /-- Update a stream and return the description the server applied.
 
 The exchange is one `$JS.API.STREAM.UPDATE.{stream}` request carrying the
-complete configuration.  An update is a full configuration submission rather
-than a patch, so a server member outside this layer's `StreamConfig` is neither
+complete configuration, including the modeled mirror and sources, republish,
+direct-access flags, metadata, placement and compression members.  An update is
+a full configuration submission rather than a patch, so a server member outside
+this layer's `StreamConfig` — such as a description or alternates — is neither
 sent nor preserved: the configuration the caller passes becomes the stream's
 configuration. -/
 def updateStream (client : Client transportError) (config : StreamConfig) :

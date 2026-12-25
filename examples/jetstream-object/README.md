@@ -1,9 +1,10 @@
 # JetStream object store
 
 A client for a JetStream object store — one metadata message plus a sequence of
-content chunks — and the eight scenarios that state what its operations do,
-from a multi-chunk object's lifecycle against a real broker through link
-resolution, sealing, metadata updates and the bucket lifecycle.
+content chunks — and the thirteen scenarios that state what its operations do,
+from a multi-chunk object's lifecycle against a real broker through streamed
+transfer, object info, resumable uploads, digest verification, link resolution,
+sealing, metadata updates and the bucket lifecycle.
 
 An object is stored as an ordinary stream's messages, not by an API of its own.
 The pure values and the transport-neutral client are core modules; this example
@@ -21,22 +22,41 @@ supplies the socket.
   metadata document's `options.link` target and its user-metadata map, so a
   link's target and an object's annotations are readable without extending the
   core record (`:176`, `:224`).
-  `Nats.JetStream.Object.Chunk` owns the chunk subject, the chunking rule and
-  the content digest, and implements SHA-256 in Lean, because the core takes no
-  cryptography dependency (`Nats/JetStream/Object/Chunk.lean:34`, `:43-59`,
-  `:165-186`).
+  `Nats.JetStream.Object.Chunk` owns the chunk subject
+  (`Nats/JetStream/Object/Chunk.lean:43`), the chunking rule (`:52`, `:61`),
+  assembly (`:67`) and the content digest (`:332`), with a per-chunk digest in
+  the same wire form (`:337`). It frames arbitrary input pieces into chunks
+  without buffering more than one (`ChunkFramer`, `:79-143`), and implements
+  SHA-256 in Lean — round constants, block compression and one-shot digest —
+  with an incremental state (`Sha256.State`, `:233`; `init` `:242`,
+  `update` `:250`, `finalize` `:306`) so a reader or writer never holds the
+  whole object to hash it (`:148-328`). The core takes no cryptography
+  dependency.
+- **The transfer values.** `Nats.JetStream.Object.Transfer` holds the
+  streaming and resumable-upload seam and its pure rules, importing only
+  `Object`, `Object.Meta` and `Object.Chunk`: caller-supplied `Source` (`:41`)
+  and `Sink` (`:49`) callbacks, `UploadedChunk` (`:55`), `Upload` (`:66`),
+  `ResumePoint` (`:90`, `.index n` or `.digest d`), `ChunkInfo` (`:100`) and
+  `ObjectInfo` (`:114`), beside the pure helpers `validateUploadRecords`
+  (`:128`), `recordChunk` (`:159`), `deriveMeta` (`:185`), `planResume`
+  (`:204`) and `validateChunkInfo` (`:253`). No transport, message type or
+  broker lives there.
 - **The client.** `Nats.JetStream.Object.Client` is transport-neutral. Its
   `Broker` record is a `request`, a `publish`, an acknowledged `publishAck` and
-  a bounded `pullBatch` (`Nats/JetStream/Object/Client.lean:103`). The public
+  a bounded `pullBatch` (`Nats/JetStream/Object/Client.lean:104`). The public
   operations are written against that record: client construction and bucket
   lifecycle (`create`, `createBucket`, `bucketStatus`, `updateBucket`, `seal`,
-  `deleteBucket` at `:296`, `:393`, `:454`, `:520`, `:543`, `:559`), content
-  (`put`, `metadata`, `get`, `list`, `delete` at `:608`, `:733`, `:869`,
-  `:980`, `:1081`), links and annotation (`link`, `bucketLink`, `update` at
-  `:1163`, `:1184`, `:1213`), and the metadata watch (`watch`, `watchNext`,
-  `stopWatch` at `:1348`, `:1380`, `:1396`). The layer's failures are its own
-  typed `Error` (`:165-209`), and `Error.message` renders one in words naming
-  the state a caller can act on (`:222-260`).
+  `deleteBucket` at `:332`, `:429`, `:490`, `:556`, `:579`, `:595`), content
+  (`put`, `putFromSource`, `metadata`, `get`, `getToSink`, `resumeUpload`,
+  `info`, `list`, `delete` at `:644`, `:747`, `:863`, `:1019`, `:1071`,
+  `:1249`, `:1344`, `:1467`, `:1568`), links and annotation (`link`,
+  `bucketLink`, `update` at `:1650`, `:1671`, `:1700`), and the metadata watch
+  (`watch`, `watchNext`, `stopWatch` at `:1835`, `:1867`, `:1883`). The layer's
+  failures are its own typed `Error` (`:166-221`), including the streaming and
+  resume outcomes `source`, `sink` and `resumeRefused`, and `Error.message`
+  renders one in words naming the state a caller can act on (`:234-279`).
+  `PutOutcome` (`:291-297`) distinguishes a completed upload's metadata from an
+  incomplete `Upload` plus the error that stopped it.
 
 `JetStreamObjectTcp.lean` is the example's adapter and its default target. It
 supplies the `Broker` from an already-started `TransportBridge.Client`,
@@ -45,7 +65,7 @@ operations onto the seam (`:53-71`); it maps a request that produced no
 message — a deadline, no responder, or a close before the answer — to words
 rather than to an empty reply (`JetStreamObjectTcp.lean:31-40`), and builds the
 client through the core's factory, which validates the bucket as one subject
-token (`:77-79`; `Nats/JetStream/Object/Client.lean:290-302`). The adapter
+token (`:77-79`; `Nats/JetStream/Object/Client.lean:332-338`). The adapter
 sequences no object operation and classifies no broker error; both stay in the
 core client.
 
@@ -62,14 +82,98 @@ core client.
   character in the name cannot change the subject's shape.
 - Its chunks all live at `$O.<bucket>.C.<nuid>`, where `nuid` is the metadata's
   own identifier; their stream-sequence order is the object's byte order
-  (`Nats/JetStream/Object/Chunk.lean:34`).
+  (`Nats/JetStream/Object/Chunk.lean:43`).
 - A chunk holds at most 131072 bytes, and every chunk but the last is exactly
-  that size. The digest is one SHA-256 over the complete content, not a digest
-  per chunk, written as `SHA-256=` followed by the padded base64url of the 32
-  digest bytes. JO1 checks the chunk count and sizes separately and asserts that
-  the digest of the bytes assembled from broker-read chunks equals the `digest`
-  field returned by `put`
+  that size. The metadata digest is one SHA-256 over the complete content, not a
+  digest per chunk, written as `SHA-256=` followed by the padded base64url of
+  the 32 digest bytes; a per-chunk digest uses the same wire form
+  (`Nats/JetStream/Object/Chunk.lean:332`, `:337`). JO1 checks the chunk count
+  and sizes separately and asserts that the digest of the bytes assembled from
+  broker-read chunks equals the `digest` field returned by `put`
   (`examples/jetstream-object/tests/JO1-jetstream-object-operations.contract.md:34-45`).
+- The bucket sees no API of its own for streaming, object info or resuming an
+  upload. `putFromSource` and `getToSink` use the same chunk and metadata
+  subjects as `put` and `get`; `info` and `resumeUpload` read the chunks through
+  generic filtered `STREAM.INFO` and `STREAM.MSG.GET` (`next_by_subj`, at or
+  after the previous sequence), and the broker claims are scoped to the local
+  `nats-server` v2.15.3.
+
+## Streamed transfer
+
+`putFromSource` reads at most one chunk (`chunkSize`) per `Source.read` call,
+frames the pieces into the fixed 128 KiB chunks with `ChunkFramer` (holding at
+most one unfinished chunk), publishes each acknowledged chunk in order and
+records it in an `Upload`, hashes the pieces into a running `Sha256.State`, and
+publishes the rolled-up metadata last once the source reports end of input. An
+empty object name is `Error.invalidInput`; once the upload has started a source
+failure, a source response larger than the request, a refused chunk publication
+or a refused metadata publication returns `.incomplete upload error` carrying
+the acknowledged prefix. Nothing already stored is rolled back.
+
+`getToSink` follows object links exactly as `get` does, then reads the
+metadata's chunk count of stored chunks one at a time in stream sequence order
+and writes each to the caller's `Sink`, updating the running digest and byte
+count without ever assembling the object. After the last chunk it enforces the
+metadata's `size` and whole-object `digest`, reporting `Error.sizeMismatch` or
+`Error.digestMismatch` with the expected value first and the observed one
+second. A sink failure is `Error.sink`. The chunks already handed to the sink
+are not rolled back, so a failed download leaves whatever the sink accepted;
+JO13 observes this partial-write behavior on a corrupted object.
+
+## Object info
+
+`info` reads the latest metadata document without following links — a link or
+a deletion tombstone keeps its recorded document and normally lists no chunks —
+and then reads exactly the metadata's chunk count of messages on the chunk
+subject. It returns the `Meta.Document` beside ordered `ChunkInfo` entries, each
+carrying the chunk's zero-based `index`, stream `seq`, `subject`, byte `size`
+and per-chunk `digest`, and checks the listing against the document with
+`validateChunkInfo`: matching chunk count, subject, contiguous indices, strictly
+increasing sequences and the fixed chunk-size layout. A missing chunk is
+`Error.missingChunk`, a message on another subject is
+`Error.unexpectedChunkSubject`, a listing that disagrees with the document is
+`Error.malformed`, and an absent object name is `Error.missingObject`.
+
+## Resumable uploads and refusal
+
+An interrupted `putFromSource` returns an `Upload` recording the object's
+identity (bucket, name, `nuid`, description), the acknowledged byte total and
+one `UploadedChunk` per acknowledged chunk with its index, size and per-chunk
+digest. `resumeUpload` takes that upload, a `ResumePoint` and a continuation
+`Source` positioned at the first remaining byte:
+
+- `.index n` selects chunks `[0, n)` and continues at chunk `n`.
+- `.digest d` locates the unique recorded chunk with per-chunk digest `d` and
+  continues after it; an unknown or ambiguous digest is refused.
+
+The upload's bucket must equal the client's bucket, its name must be nonempty,
+and its chunk records must be contiguous, bounded and consistent (otherwise
+`Error.invalidInput` before any broker effect). With a zero continuation the
+client probes the chunk subject with `STREAM.MSG.GET` (`next_by_subj`): it
+proceeds only when no chunk is stored there, and refuses with
+`Error.resumeRefused`, publishing nothing, when a stored chunk exists rather
+than restarting from chunk 0. For a nonzero continuation the
+client asks the broker with a filtered `STREAM.INFO` for the message count on
+the upload's chunk subject, then reads exactly that many stored messages with
+`STREAM.MSG.GET` (`next_by_subj`), hashes them into a running SHA-256 state and
+verifies the stored prefix against the recorded chunks with `planResume` by
+index, size and per-chunk digest. A reply that does not expose the subject, a
+count that differs from the continuation, or any mismatch is
+`Error.resumeRefused`, and no chunk and no metadata is published on a refusal.
+The verified upload is trimmed to the prefix, and only the remaining chunks
+read from the continuation source are published on the same chunk subject
+before the metadata.
+
+The observed `nats-server` v2.15.3 has no dedicated object-store resume
+endpoint: resuming is this client-side verification over generic `STREAM.INFO`
+and `STREAM.MSG.GET` against the orphan chunk messages on
+`$O.<bucket>.C.<nuid>` that an interrupted upload leaves with no metadata. The
+refusal paths and completions are observed against the real broker in JO12 —
+missing-prefix refusal, stored-prefix-at-index-0 refusal with its index-1
+control, and the untouched-prefix control; the unsupported-response refusal (a
+reply that omits `state.subjects`) and its listed-prefix control run over a
+caller-supplied fake `Broker` and are client-seam observations, not broker
+claims.
 
 ## Reading through links
 
@@ -86,8 +190,8 @@ target with no metadata stays `Error.missingObject` while a target tombstone
 stays `Error.deletedObject`. Only stored content is returned, with its chunk
 count, byte count and whole-content digest enforced exactly as a direct read
 enforces them; a link's own metadata is never returned as the read's metadata.
-JO8 states this surface across three buckets, a bucket link and a two-link
-cycle.
+`getToSink` resolves links on the same terms. JO8 states this surface across
+three buckets, a bucket link and a two-link cycle.
 
 ## JO2's tested failure: the tombstone precedes a failed chunk purge
 
@@ -97,7 +201,7 @@ chunks may remain, and the failure is reported as the typed `Error.purgeFailed`
 naming the object, never as success. JO2 states this relation over a
 caller-supplied fake broker.
 
-## The eight scenarios
+## The thirteen scenarios
 
 | scenario | driver | fixture | what a passing run shows |
 | --- | --- | --- | --- |
@@ -109,15 +213,24 @@ caller-supplied fake broker.
 | JO6, seal refusal | `JetStreamObjectSealContract.lean` | the isolated real broker | `seal` succeeding and a later `put` returning exactly `Error.api` with status `400` and error code `some 10109`, the sealed-stream refusal, while the stored message count and last sequence are unchanged across it |
 | JO7, metadata update | `JetStreamObjectMetadataUpdateContract.lean` | the isolated real broker | `update` replacing the description and user-metadata map; the reread metadata reporting the supplied values while `nuid`, `size`, `chunks` and `digest` stay unchanged; and the bucket's message count and first sequence preserved with `last_seq` advanced by exactly one |
 | JO8, link get semantics | `JetStreamObjectLinkGetContract.lean` | the isolated real broker | `get` following a source-to-middle-to-target object-link chain across three buckets and returning the exact 96-byte target payload; a bucket link refused as `Error.linkObject` naming that link; and two mutually targeting links terminating in `Error.linkObject` rather than content or a hang |
+| JO9, streamed transfer | `JetStreamObjectStreamedTransferContract.lean` | the isolated real broker plus caller-supplied `Source` and `Sink` callbacks | `putFromSource` storing a 300 KiB object from a source yielding 4093-byte pieces (neither requested nor supplied more than 131072 bytes), the broker storing chunks of 131072, 131072 and 45056 bytes, and `getToSink` delivering the same blocks and whole digest while returning the stored metadata; sink controls refuse a corrupted block and an oversized block |
+| JO10, object info | `JetStreamObjectInfoContract.lean` | the isolated real broker plus a raw `STREAM.MSG.GET` observation | `info` returning the document public `metadata` returns beside three ordered `ChunkInfo` entries with indices 0–2, the object's chunk subject, strictly increasing sequences, sizes 131072, 131072 and 45056 and per-chunk digests matching `chunkify` of the payload; the first entry agrees with the broker's stored first chunk, and a missing name returns `Error.missingObject` |
+| JO11, resumable upload | `JetStreamObjectResumeContract.lean` | the isolated real broker plus deterministic failing and continuation `Source` values | in two buckets, a first `putFromSource` acknowledges one chunk and fails with `Error.source`, leaving one orphan chunk and no metadata; `resumeUpload` completes by `ResumePoint.index 1` and by the stored chunk's per-chunk digest, publishing only chunks 1 and 2 and the metadata, leaving exactly three chunks with the submitted bytes and digest, which public `get` returns |
+| JO12, resume refusal | `JetStreamObjectResumeRefusalContract.lean` | the isolated real broker for the missing-prefix, stored-prefix-at-index-0 and untouched-prefix cases, plus a caller-supplied fake `Broker` for the unsupported-response and listed-prefix cases | after a raw subject-filtered purge removes the stored prefix, `resumeUpload` returns `Error.resumeRefused` naming the stored chunk subject and publishes nothing; on a stored one-chunk prefix, `ResumePoint.index 0` returns `Error.resumeRefused` naming the subject with no publication and the stored chunk count unchanged, while `ResumePoint.index 1` on the same upload completes with 307200 bytes, 3 chunks and the submitted digest; an untouched prefix completes; a fake reply omitting `state.subjects` returns `Error.resumeRefused` with no captured publication, while a fake listing the subject completes without republishing chunk 0 |
+| JO13, digest mismatch | `JetStreamObjectDigestMismatchContract.lean` | the isolated real broker plus a wrapper around the real `Broker` that flips one byte of the second chunk before storage | `getToSink` on the corrupted object returns `Error.digestMismatch` with the metadata digest as expected and the corrupted stored digest as actual, after delivering the three stored blocks within the chunk bound; `get` returns the same typed mismatch; an uncorrupted control object succeeds through both reads |
 
-The fixtures differ on purpose, and so does what their runs establish. JO1 and
-JO3–JO8 are broker observations: their relations bind submitted input to the
-broker's own returns and stored messages, and their broker facts are scoped to
-`nats-server` v2.15.3 with JetStream enabled and a temporary store — not to
-another version, another configuration, or a cluster. JO2 observes the client's
-own failure path over the `Broker` seam: it is not a broker observation and
-makes no claim about a server. Each contract states its actor, boundary, given
-input and observable outcome.
+The fixtures differ on purpose, and so does what their runs establish. JO1,
+JO3–JO11 and JO13 are broker observations: their relations bind submitted input
+to the broker's own returns and stored messages, and their broker facts are
+scoped to `nats-server` v2.15.3 with JetStream enabled and a temporary store —
+not to another version, another configuration, or a cluster. JO12's three
+real-broker cases — missing-prefix refusal, stored-prefix-at-index-0 refusal
+with its index-1 control, and the untouched-prefix control — are broker
+observations, while its unsupported-response and listed-prefix-control cases
+observe the client's own seam over a caller-supplied fake `Broker`. JO2
+observes the client's own failure path over the `Broker`
+seam: it is not a broker observation and makes no claim about a server. Each
+contract states its actor, boundary, given input and observable outcome.
 
 Every driver asserts on typed results and decoded values; none reads printed
 output. The `PASS`/`FAIL` line reports the result and nothing more.
@@ -136,24 +249,29 @@ nix develop -c bash examples/jetstream-object/scripts/test.sh JO5
 nix develop -c bash examples/jetstream-object/scripts/test.sh JO6
 nix develop -c bash examples/jetstream-object/scripts/test.sh JO7
 nix develop -c bash examples/jetstream-object/scripts/test.sh JO8
+nix develop -c bash examples/jetstream-object/scripts/test.sh JO9
+nix develop -c bash examples/jetstream-object/scripts/test.sh JO10
+nix develop -c bash examples/jetstream-object/scripts/test.sh JO11
+nix develop -c bash examples/jetstream-object/scripts/test.sh JO12
+nix develop -c bash examples/jetstream-object/scripts/test.sh JO13
 ```
 
 `scripts/test.sh` selects the driver from its first argument, JO1 by default
-(`:79-125`), and builds the package first (`:147-150`). Every broker-backed driver
-— JO1 and JO3–JO8 — starts an isolated broker, takes its kernel-chosen port
+(`:126-197`), and builds the package first (`:219-222`). Every broker-backed
+driver — JO1, JO3–JO13 — starts an isolated broker, takes its kernel-chosen port
 from the readiness line, and passes that port to the driver as its first
-argument and in `NATS_JETSTREAM_OBJECT_PORT` (`:152-198`); JO2 starts no broker
-and takes no port (`:199-205`). The broker-backed paths build the selected
+argument and in `NATS_JETSTREAM_OBJECT_PORT` (`:224-270`); JO2 starts no broker
+and takes no port (`:271-277`). The broker-backed paths build the selected
 native driver and run `.lake/build/bin/<driver>` under a 120-second timeout;
 JO2 remains the core-only `lake env lean --run` path. The exit trap removes the
 broker process and the store directory on every path out, including an
-interrupted run (`:127-145`). An unknown selector exits 2, and an absent driver
-fails the run (`:121-124`, `:191-195`, `:200-203`), so a wrong selector cannot
+interrupted run (`:203-217`). An unknown selector exits 2, and an absent driver
+fails the run (`:193-196`, `:263-267`, `:272-275`), so a wrong selector cannot
 pass as a build-only success.
 
 A passing run prints one `PASS` line and exits `0`; a failure prints `FAIL` with
 the failed case and the observed values and exits `1`. The broker-backed runs
-print the broker's `--version` line first (`:155`).
+print the broker's `--version` line first (`:227`).
 
 To build only the adapter, change into the example's directory — it has no flake
 of its own — and select the repository's flake:
@@ -170,20 +288,22 @@ driver's first argument
 (`examples/jetstream-object/tests/JO1-jetstream-object-operations.contract.md:144-158`);
 JO2's takes no port
 (`examples/jetstream-object/tests/JO2-jetstream-object-purge-failure.contract.md:90-101`).
-JO3–JO8 each start through the same selector with their contract's own Running
+JO3–JO13 each start through the same selector with their contract's own Running
 section.
 
-The workspace gate runs JO1-JO8 as separate steps
-(`scripts/check.sh:186-200`) beside the JetStream KV example's ten
-(`scripts/check.sh:166-184`). Each selector runs through `scripts/test.sh`.
+The workspace gate runs JO1–JO13 as separate steps
+(`scripts/check.sh:194-218`) beside the JetStream KV example's ten
+(`scripts/check.sh:174-192`). Each selector runs through `scripts/test.sh`.
 
 ## See also
 
 - `tests/JO1-jetstream-object-operations.contract.md` through
-  `tests/JO8-jetstream-object-link-get.contract.md` for the eight contracts,
-  their fixtures and the observed-facts sections.
+  `tests/JO13-jetstream-object-digest-mismatch.contract.md` for the thirteen
+  contracts, their fixtures and the observed-facts sections.
 - `examples/jetstream-kv/README.md` for the sibling key-value bucket client and
   its ten live scenarios.
+- `Nats/JetStream/Object/Transfer.lean` for the streaming and resumable-upload
+  values and pure rules.
 - `Nats/JetStream/Object/Client.lean` for the exchange sequence of each
   operation, and `Nats/JetStream/Get.lean` for the shared message-get request and
   typed response the client reads metadata and chunks through.

@@ -93,7 +93,12 @@ private def workerConfig : ConsumerConfig :=
     deliver_subject := none
     deliver_group := none
     max_ack_pending := some 100
-    max_waiting := some 512 }
+    max_waiting := some 512
+    backoff := #[1000000000]
+    filter_subjects := #["orders.created", "orders.updated"]
+    max_batch := some 25
+    flow_control := true
+    idle_heartbeat := some 1000000000 }
 
 /-- A create request's subject names the consumer, its body names the stream the
 subject belongs to, and the body is exactly the `stream_name`, `config` and
@@ -263,7 +268,12 @@ private def auditorConfig : ConsumerConfig :=
     deliver_subject := some "audit.inbox"
     deliver_group := some "auditors"
     max_ack_pending := some 250
-    max_waiting := none }
+    max_waiting := none
+    backoff := #[500000000, 2000000000]
+    filter_subjects := #["payments.created"]
+    max_batch := some 10
+    flow_control := false
+    idle_heartbeat := some 2000000000 }
 
 /-- A server-shaped info response; the configuration, the two sequence
 positions and the four counters all carry values distinct from the create

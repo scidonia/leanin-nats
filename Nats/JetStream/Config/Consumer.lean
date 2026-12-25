@@ -12,31 +12,41 @@
 
   The `Option` members are overrides.  `none` means "no override", so it
   encodes by omitting the key, and an omitted or zero `max_deliver`,
-  `ack_wait`, `max_ack_pending` or `max_waiting` decodes as `none`, leaving the
-  server's contextual default in place (unlimited deliveries, a 30-second ack
-  wait for `all`/`explicit`, the stream limit or 1000 for an acknowledged
-  consumer subject to the server's own caps, and 512 waiting pulls for a pull
-  consumer).  A nonzero value, including the `-1` unlimited sentinel of
-  `max_deliver`, is kept as sent, so a decoded record never carries a zero
-  override.  A present `null` is a wrong-typed member and is refused; only an
-  absent key decodes as `none`.
+  `ack_wait`, `max_ack_pending`, `max_waiting`, `max_batch` or
+  `idle_heartbeat` decodes as `none`, leaving the server's contextual default
+  in place (unlimited deliveries, a 30-second ack wait for `all`/`explicit`,
+  the stream limit or 1000 for an acknowledged consumer subject to the
+  server's own caps, 512 waiting pulls for a pull consumer, and the server's
+  batch and heartbeat defaults).  A nonzero value, including the `-1`
+  unlimited sentinel of `max_deliver`, is kept as sent, so a decoded record
+  never carries a zero override.  A present `null` is a wrong-typed member and
+  is refused; only an absent key decodes as `none`.
+
+  The two array members default to empty and are omitted when empty: `backoff`
+  is a schedule of nonnegative nanosecond delays and `filter_subjects` is a
+  list of subject filters; a present `null`, a wrong-typed array or a
+  wrong-typed element is refused.  `flow_control` is the boolean flow-control
+  flag: an absent key decodes as `false` and it is written always, like the
+  policy members.  `idle_heartbeat` is the nanosecond heartbeat interval the
+  server requires alongside `flow_control: true`, with the same absent and
+  zero as `none` rule as the other durations.
 
   The three policy members are not optional in the record: an omitted
   `ack_policy` decodes as `"none"`, `deliver_policy` as `"all"`, and
   `replay_policy` as `"instant"`, which are the server's own defaults.  Each
-  policy value is one of the spellings this layer supports and not every value
-  the server accepts: the server's `flow_control` acknowledgement policy, its
-  `last_per_subject` delivery policy and its `undefined` compatibility spelling
-  for `"all"` are outside this model, as is the boolean `flow_control`
-  configuration key that shares the acknowledgement policy's spelling.  A
-  spelling outside the supported set is not a value of the policy, and the
-  `FromJson` instances this module defines reject it.
+  policy value is one of the spellings this layer supports: `flow_control` is
+  an acknowledgement policy whose acknowledgements settle like `all`, and
+  `last_per_subject` is a delivery policy.  The server's `undefined`
+  compatibility spelling for `"all"` remains outside this model.  A spelling
+  outside the supported set is not a value of the policy, and the `FromJson`
+  instances this module defines reject it.
 
-  Two policy values read differently than their names suggest.  `all`
-  acknowledgement is scoped to the consumer's sequence, not to a subject: it
-  settles the delivered message and every earlier message for that consumer.
-  `last` delivery starts at the last message of the stream, not at the last
-  message of each subject.
+  Two policy values read differently than their names suggest.  `all` and
+  `flow_control` acknowledgement are scoped to the consumer's sequence, not to
+  a subject: an acknowledgement settles the delivered message and every
+  earlier message for that consumer.  `last` delivery starts at the last
+  message of the stream, not at the last message of each subject;
+  `last_per_subject` starts at the last message of every subject.
 
   A consumer has two names and they are the same name when both are present:
   `name` is the ephemeral name and `durable_name` the durable one, and the
@@ -59,12 +69,13 @@ structure ConsumerConfig where
   name : Option String
   /-- The durable consumer's name, when it has one. -/
   durable_name : Option String
-  /-- How the consumer acknowledges deliveries.  `all` settles the delivered
-  message and every earlier message for that consumer — consumer-sequence
-  scoped, not per subject. -/
+  /-- How the consumer acknowledges deliveries.  `all` and `flow_control`
+  settle the delivered message and every earlier message for that consumer —
+  consumer-sequence scoped, not per subject. -/
   ack_policy : AckPolicy
   /-- Where the consumer starts in the stream.  `last` starts at the last
-  message of the stream, not at the last message of each subject. -/
+  message of the stream, not at the last message of each subject;
+  `last_per_subject` starts at the last message of every subject. -/
   deliver_policy : DeliverPolicy
   /-- The start sequence for `by_start_sequence`. -/
   opt_start_seq : Option Nat
@@ -88,6 +99,18 @@ structure ConsumerConfig where
   /-- The maximum waiting pull-request count; meaningful only for a pull
   consumer, one without `deliver_subject`. -/
   max_waiting : Option Int
+  /-- A redelivery backoff schedule in nanoseconds; empty omits the key. -/
+  backoff : Array Nat := #[]
+  /-- The subject filters this consumer draws from; empty omits the key. -/
+  filter_subjects : Array String := #[]
+  /-- The maximum number of messages a pull request may return; `none`
+  omits the key. -/
+  max_batch : Option Nat := none
+  /-- Whether the server sends flow-control messages to a push consumer;
+  written always. -/
+  flow_control : Bool := false
+  /-- The idle heartbeat interval in nanoseconds; `none` omits the key. -/
+  idle_heartbeat : Option Nat := none
   deriving Repr, DecidableEq, BEq
 
 /-! ## Policy JSON
@@ -159,6 +182,47 @@ private def asInt (key : String) (value : Json) : Except String Int :=
   | .ok integer => pure integer
   | .error _ => throw s!"consumer config member {key} must be an integer, got {value.compress}"
 
+/-- An array-of-strings member. -/
+private def asStrings (key : String) (value : Json) : Except String (Array String) :=
+  match value.getArr? with
+  | .ok elements => elements.mapM (asString key)
+  | .error _ =>
+    throw s!"consumer config member {key} must be an array, got {value.compress}"
+
+/-- An array-of-nats member: every element is a nonnegative integer. -/
+private def asNats (key : String) (value : Json) : Except String (Array Nat) :=
+  match value.getArr? with
+  | .ok elements => elements.mapM (asNat key)
+  | .error _ =>
+    throw s!"consumer config member {key} must be an array, got {value.compress}"
+
+/-- A boolean member. -/
+private def asBool (key : String) (value : Json) : Except String Bool :=
+  match value.getBool? with
+  | .ok boolean => pure boolean
+  | .error _ =>
+    throw s!"consumer config member {key} must be a boolean, got {value.compress}"
+
+/-- An array-of-strings member; absent is empty. -/
+private def stringsMember (json : Json) (key : String) :
+    Except String (Array String) :=
+  match json.getObjVal? key with
+  | .error _ => pure #[]
+  | .ok value => asStrings key value
+
+/-- An array-of-nats member; absent is empty. -/
+private def natsMember (json : Json) (key : String) : Except String (Array Nat) :=
+  match json.getObjVal? key with
+  | .error _ => pure #[]
+  | .ok value => asNats key value
+
+/-- A boolean member; absent decodes as `absent`. -/
+private def boolMember (json : Json) (key : String) (absent : Bool) :
+    Except String Bool :=
+  match json.getObjVal? key with
+  | .error _ => pure absent
+  | .ok value => asBool key value
+
 /-- A member decoded by its type's `FromJson` instance, with the key named in a
 failure. -/
 private def as [FromJson α] (key : String) (value : Json) : Except String α :=
@@ -218,7 +282,8 @@ private def checkNames (name durableName : Option String) : Except String Unit :
 
 No member is required.  The three policy members take the server's defaults
 when absent, every `Option` member decodes as its value or as `none` (with the
-four numeric limits treating absent and zero alike), and the two name members
+six numeric limits treating absent and zero alike), the two array members
+default to empty, `flow_control` defaults to `false`, and the two name members
 must match when both are present.  A member this module does not model is
 ignored. -/
 def ofJson? (json : Json) : Except String ConsumerConfig := do
@@ -240,6 +305,11 @@ def ofJson? (json : Json) : Except String ConsumerConfig := do
   let deliverGroup ← optionalString json "deliver_group"
   let maxAckPending ← zeroAsNoneInt json "max_ack_pending"
   let maxWaiting ← zeroAsNoneInt json "max_waiting"
+  let backoff ← natsMember json "backoff"
+  let filterSubjects ← stringsMember json "filter_subjects"
+  let maxBatch ← zeroAsNoneNat json "max_batch"
+  let flowControl ← boolMember json "flow_control" false
+  let idleHeartbeat ← zeroAsNoneNat json "idle_heartbeat"
   return {
     name := name
     durable_name := durableName
@@ -255,6 +325,11 @@ def ofJson? (json : Json) : Except String ConsumerConfig := do
     deliver_group := deliverGroup
     max_ack_pending := maxAckPending
     max_waiting := maxWaiting
+    backoff := backoff
+    filter_subjects := filterSubjects
+    max_batch := maxBatch
+    flow_control := flowControl
+    idle_heartbeat := idleHeartbeat
   }
 
 /-- Decode a configuration from a JSON document. -/
@@ -268,7 +343,8 @@ private def field (key : String) (value : Option Json) : List (String × Json) :
   | some json => [(key, json)]
 
 /-- Encode a configuration as a JSON object.  A `none` member is omitted, which
-is the wire form of "no override". -/
+is the wire form of "no override", and the two array members are omitted when
+empty.  `flow_control` is always written. -/
 def toJson (config : ConsumerConfig) : Json :=
   Json.mkObj <|
     field "name" (config.name.map Lean.toJson) ++
@@ -284,7 +360,13 @@ def toJson (config : ConsumerConfig) : Json :=
     field "deliver_subject" (config.deliver_subject.map Lean.toJson) ++
     field "deliver_group" (config.deliver_group.map Lean.toJson) ++
     field "max_ack_pending" (config.max_ack_pending.map Lean.toJson) ++
-    field "max_waiting" (config.max_waiting.map Lean.toJson)
+    field "max_waiting" (config.max_waiting.map Lean.toJson) ++
+    (if config.backoff.isEmpty then [] else [("backoff", Lean.toJson config.backoff)]) ++
+    (if config.filter_subjects.isEmpty then [] else
+      [("filter_subjects", Lean.toJson config.filter_subjects)]) ++
+    field "max_batch" (config.max_batch.map Lean.toJson) ++
+    [("flow_control", Lean.toJson config.flow_control)] ++
+    field "idle_heartbeat" (config.idle_heartbeat.map Lean.toJson)
 
 instance : ToJson ConsumerConfig := ⟨toJson⟩
 

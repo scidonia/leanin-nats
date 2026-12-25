@@ -53,3 +53,23 @@ moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 name = "jetstream-object-link-get-contract"
 root = "JetStreamObjectLinkGetContract"
 moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-object-streamed-transfer-contract"
+root = "JetStreamObjectStreamedTransferContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-object-digest-mismatch-contract"
+root = "JetStreamObjectDigestMismatchContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-object-info-contract"
+root = "JetStreamObjectInfoContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-object-resume-contract"
+root = "JetStreamObjectResumeContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-object-resume-refusal-contract"
+root = "JetStreamObjectResumeRefusalContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]

@@ -191,19 +191,25 @@ the terminal-malformed-work and failed-publication contracts by selector, each
 against an isolated `nats-server` v2.15.3 with JetStream enabled, and whose
 non-default `jetstream-echo-fault-server` refuses the first echo so the
 redelivery is observable; `examples/jetstream-kv/` supplies the LeanIn host for
-the core KV client and ten live contracts (KV1–KV10) over a bucket's writes, reads,
-deletes, purges, history, watches, key enumeration and bucket lifecycle, each
+the core KV client and thirteen live contracts (KV1–KV13) over a bucket's writes,
+reads, deletes, purges, history, watches, key enumeration and bucket lifecycle, each
 against an isolated `nats-server` v2.15.3 with JetStream enabled and a temporary
 store directory (`examples/jetstream-kv/README.md`); `examples/jetstream-object/`
-supplies the LeanIn adapter for the core object client and eight contracts: the
-multi-chunk lifecycle (JO1) and JO3–JO8 against an isolated `nats-server` v2.15.3
-with JetStream enabled and a temporary store, and a purge failure (JO2) over a
-caller-supplied fake broker, with no broker process and no port
+supplies the LeanIn adapter for the core object client and thirteen contracts:
+the multi-chunk lifecycle (JO1), JO3–JO11 and JO13 against an isolated
+`nats-server` v2.15.3 with JetStream enabled and a temporary store, a purge
+failure (JO2) over a caller-supplied fake broker with no broker process and no
+port, and a resume refusal (JO12) whose three broker cases — missing-prefix
+refusal, stored-prefix-at-index-0 refusal with its index-1 control, and the
+untouched-prefix control — run against the isolated broker while its two fake
+cases — unsupported-response refusal and listed-prefix control — run over a
+caller-supplied fake broker
 (`examples/jetstream-object/README.md`);
 `examples/jetstream-admin/` supplies the LeanIn host for the core administration
-client and three contracts (AD1–AD3) over a stream lifecycle, a consumer
-lifecycle and the list/names pages, each against an isolated `nats-server`
-v2.15.3 with JetStream enabled (`examples/jetstream-admin/README.md`);
+client and six contracts (AD1–AD6) over a stream lifecycle, a consumer
+lifecycle, the list/names pages, stream and consumer configuration breadth and
+direct get, each against an isolated `nats-server` v2.15.3 with JetStream
+enabled (`examples/jetstream-admin/README.md`);
 `examples/jetstream-service/` supplies the caller and the two workers that run
 the service binding's push and pull modes over the LeanIn transport, with four
 real-broker scenarios (JS1 push completion and acknowledgement, JS2 pull bounded
@@ -228,9 +234,12 @@ The three JetStream clients and the three runtime loops are core modules, and
 their adapters are the examples':
 `Nats.JetStream.Kv.Client` sequences each bucket operation as a bounded
 request/reply exchange or a bounded pull through its `Host` callbacks;
-`Nats.JetStream.Object.Client` sequences object operations over
-`Broker.request`, `Broker.publish`, the acknowledged `Broker.publishAck` and the
-bounded `Broker.pullBatch` (`Nats/JetStream/Object/Client.lean:103`), with
+`Nats.JetStream.Object.Client` sequences object operations — including the
+streamed `putFromSource` and `getToSink` over caller-supplied `Source` and `Sink`
+callbacks, `info` with its stored-chunk listing, and `resumeUpload` by stored
+chunk index or per-chunk digest — over `Broker.request`, `Broker.publish`, the
+acknowledged `Broker.publishAck` and the bounded `Broker.pullBatch`
+(`Nats/JetStream/Object/Client.lean:104`), with
 `publishAck` the path a metadata write uses because a sealed stream drops a
 no-reply publish; and `Nats.JetStream.Admin.Client` sequences the closed
 eleven-operation stream and consumer administration set through a `Host` of one
@@ -321,10 +330,13 @@ core, runs `nats-test`, and then runs `packages/auth/scripts/test.sh` (pure and
 live), the auth-nkey pure checks, flow contract and live script, the echo and
 JetStream echo builds, the JetStream echo's three live scenarios (the round
 trip, terminal malformed work, and a failed echo publication recovered by
-redelivery), the JetStream KV example's ten contracts (KV1–KV10), the object
-example's eight (JO1 and JO3–JO8 against an isolated broker, JO2 over a
-caller-supplied fake), the administration example's build and three contracts
-(AD1–AD3), the service example's build and four live scenarios (JS1 push
+redelivery), the JetStream KV example's thirteen contracts (KV1–KV13), the object
+example's thirteen (JO1, JO3–JO11 and JO13 against an isolated broker; JO2 over
+a caller-supplied fake; JO12's three broker cases — missing-prefix refusal,
+stored-prefix-at-index-0 refusal with its index-1 control, and the
+untouched-prefix control — and its two fake-`Broker` cases —
+unsupported-response refusal and listed-prefix control), the administration example's build and six contracts
+(AD1–AD6), the service example's build and four live scenarios (JS1 push
 completion and acknowledgement, JS2 pull bounded window, JS3 failed-handler
 redelivery, JS4 pull failure exit), the queue, push-window, service-micro and
 dead-letter examples' builds and their thirteen live steps (JQ1; PW1 and
