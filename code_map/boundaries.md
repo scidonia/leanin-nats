@@ -186,7 +186,7 @@ transport route calls them; their proofs and witnesses stand on their own.
 **The JetStream models.** Six gated results state three pure JetStream models. Four
 ([proof map](proofs.md#the-jetstream-model-results)) are the acknowledgement-pending
 bookkeeping
-(`Nats/JetStream/Consumer.lean:70`): every transition preserves the invariant that no
+(`Nats/JetStream/Consumer.lean:78`): every transition preserves the invariant that no
 two pending records share a stream sequence; an `explicit` acknowledgement leaves
 exactly the pre-state records whose sequence differs from the acknowledged one; an
 `all` acknowledgement leaves exactly those strictly later; and, under `explicit`, a
@@ -210,6 +210,28 @@ message are inputs, a redelivery is a value rather than a timer, and no result s
 server redelivered a message, accepted an acknowledgement, agreed with the pending
 count, or sent no more than the batch the caller asked for. `Submit` has no theorem:
 its classification, route correlation and retry identity are model-checked only.
+
+`Consumer.Delivery.ackSubject` is a subject text in the `Consumer` bookkeeping
+model and `Delivery.Pending.ackAddress` is an `AckAddress` in the `Delivery`
+engine; they are fields of two distinct models, and binding a delivered
+message's `reply` subject to an acknowledgement address is the runtime/parser
+boundary, not a theorem. The runtime push and pull loops
+(`Nats/JetStream/Runtime/Push.lean:256-262` and
+`Nats/JetStream/Runtime/Pull.lean:262-273`) read the delivered message's `reply`
+subject, parse its text with `AckAddress.parse?` (push, yielding an optional
+address) or `AckAddress.parse` (pull) (`Nats/JetStream/Ack/Protocol.lean:126`,
+scripted-checked in `NatsTest/JetStream/Ack.lean`), and pass the parsed
+`AckAddress` into `Delivery` when one is produced. No theorem says the reply
+subject of the publish request that stored the message reaches the consumer on
+the delivery. The correlation route is the payload or a second result stream:
+the payload route
+is taken by `examples/jetstream-echo/` (pull), `examples/jetstream-service/`
+(push and pull) and `examples/jetstream-dlq/` (push); `examples/jetstream-queue/`
+and `examples/jetstream-push-window/` use the delivered `reply` only as
+settlement address; `examples/jetstream-kv/` reads the stream sequence from the
+`$JS.ACK` reply subject its deliveries carry for a watch entry, while the
+watch's ephemeral consumer configures `ack_policy := .none`, so the watch
+publishes no acknowledgement.
 
 **The policy log.** Three further results, outside the default build, state the
 service delivery policy's pure dedupe log
@@ -746,6 +768,38 @@ runs are observations of that build and its temporary store. Their TLS
 contracts add chain and name refusals, a bounded handshake and a typed stream
 failure against that build, two test-controlled peers and fixture certificates;
 none of them says anything about another server version, a proxy or a trust store.
+
+No theorem in this repository bridges to a LeanIn axiom or states a LeanIn model
+result: the core package declares no LeanIn dependency, `Nats` and `NatsTest`
+import no LeanIn module, and the transport package's two private helper
+theorems state lookup and membership facts over this repository's handler lists;
+by inspection their statements and proofs mention no LeanIn declaration. They
+are not in the gate, so this is a source-level observation rather than an axiom
+audit. The transport package builds on LeanIn pinned at `v0.34.0`
+(`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`;
+`packages/transport-leanin/lakefile.lean:67`), and the four audited LeanIn model
+modules — `Cancel`, `Cell`, `OwnerLifetime` and `Ordering`, 128 source theorems
+checked by LeanIn's own explicit, compile-failing audit
+(`LeanIn/Test/AxiomAudit.lean:39-40,81-211`; `LeanIn/Test/axiom-audit.sh`) — are
+LeanIn's evidence, not ours. `Pool.Consistent` with its step laws, along with
+the `Multi` obligations, are outside that audit. The `#print axioms` lines in the
+pool and `Multi` model files are LeanIn's own printed reports, not the
+kernel-record `Lean.collectAxioms` check this repository's core gate uses
+(`Nats/Connection/Invariants.lean:65`); the pool block
+(`LeanIn/Model/Pool.lean:628-641`) omits `steal_conserves`, so this page claims
+no axiom reading for that law, and the `Multi` obligations' lines are
+`LeanIn/Model/Multi.lean:1834-1836`. D30 records the three obligations' printed
+`#print axioms` lines as exactly `[propext, Quot.sound]` (LeanIn's
+`docs/decisions.md:524`), and this repository does not import the audit module,
+run its wrapper, or re-check those lines. The multi-carrier pool→executor
+composition over LeanIn's P worker carriers (not the transport's four carriers
+`tcp`, `tls`, `ws` and `wss`) is LeanIn's named assumption D30, argued rather
+than proved and tracked at upstream `scidonia/leanin#114` (LeanIn's
+`docs/decisions.md:520-530`), and `Nats/JetStream/Runtime/Flow.lean`'s liveness
+bound in this tree is a runtime heartbeat-stall deadline
+(`:76-84,161-168`). Our transport contracts observe runtime behaviour against the
+pinned sources and a broker build; they do not prove executor liveness or a
+model-to-runtime composition.
 
 ## 6. Re-deriving this page
 

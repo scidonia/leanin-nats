@@ -793,19 +793,26 @@ and the administration client has no direct-get operation.
 
 ### `Nats.JetStream.Ack.Protocol` — acknowledgement subjects and bodies
 
-`AckAddress` (`:50`) is the seven fields an acknowledgement subject carries:
+`AckAddress` (`:54`) is the seven fields an acknowledgement subject carries:
 `stream`, `consumer`, `delivery`, `streamSeq`, `consumerSeq`, `timestamp` and
-`pending`. `AckAddress.parse` (`:122`) selects the ADR-37 form by token count: the
+`pending`. `AckAddress.parse` (`:126`) selects the ADR-37 form by token count: the
 v1 form is exactly nine tokens, the v2 form at least eleven, and ten is neither. In
 the v2 form the domain (`_` when absent), the account hash and any extension tokens
 after `pending` are opaque and unvalidated. The stream and consumer names must each
-be one subject token (`tokenField`, `:88`), and every numeric field is ASCII decimal
-only (`decimal?`, `:72`); the timestamp is Unix nanoseconds.
+be one subject token (`tokenField`, `:92`), and every numeric field is ASCII decimal
+only (`decimal?`, `:76`); the timestamp is Unix nanoseconds.
 
-`AckKind` (`:147`) is `ack`, `nak`, `nakWithDelay nanos`, `inProgress` or `term`, and
-`AckKind.body` (`:162`) writes its exact bytes: `+ACK`, `-NAK`,
-`-NAK {"delay": <decimal>}` with one space after the colon, `+WPI` and `+TERM`. The
-module imports `Nats.Subject` and `Nats.Wire` and carries no JSON.
+A delivered message's `reply` subject is its acknowledgement subject, not the
+reply subject of the publish request that stored the message: the
+acknowledgement body is published on the delivery's own `reply` subject.
+Application correlation travels in the payload or through a second result
+stream.
+
+`AckKind` (`:151`) is `ack`, `nak`, `nakWithDelay nanos`, `inProgress` or `term`, and
+`AckKind.body` (`:166`) writes its exact bytes: `+ACK`, `-NAK`,
+`-NAK {"delay": <decimal>}` with one space after the colon, `+WPI` and `+TERM`,
+where the JSON `delay` value is the nanosecond count `nakWithDelay` carries. The
+module imports only `Nats.Subject` and `Nats.Wire`, so it imports no JSON library.
 
 ### `Nats.JetStream.Ack` — the publish acknowledgement
 
@@ -820,20 +827,22 @@ ignored (`:11-16`).
 
 ### `Nats.JetStream.Consumer` — ack-pending and redelivery bookkeeping
 
-`Delivery` (`:29`) is a pending delivery's stream sequence, delivery count and
-acknowledgement subject; `State` (`:39`) is the pending list; `State.wellFormed`
-(`:46`) says no two pending records share a stream sequence; `Input` (`:51`) is a
-delivery arriving or an acknowledgement for a sequence; and `step` (`:70`) is the
+`Delivery` (`:37`) is a pending delivery's stream sequence, delivery count and
+acknowledgement subject; `State` (`:47`) is the pending list; `State.wellFormed`
+(`:54`) says no two pending records share a stream sequence; `Input` (`:59`) is a
+delivery arriving or an acknowledgement for a sequence; and `step` (`:78`) is the
 transition under an `AckPolicy`.
 
 Under `explicit`, `all` and `flow_control`, a delivery whose sequence is already
 pending refreshes that record in place — its count and acknowledgement subject
-change and its position does not — and a new sequence is appended (`:70-76`). An
+change and its position does not — and a new sequence is appended (`:78-84`). An
 acknowledgement under `explicit` removes exactly its own sequence; under `all` and
 `flow_control` it removes every pending sequence at or below the acknowledged one
-(`:84-93`). Under `none` the consumer keeps no bookkeeping, so either input leaves
-the state unchanged (`:78`). The model is pure and carries no proof field; its
-invariant is a statement about the states it produces (`:16-22`).
+(`:88-101`). Under `none` the consumer keeps no bookkeeping, so either input leaves
+the state unchanged (`:86`). The model is pure and carries no proof field; its
+invariant is a statement about the states it produces (`:26-28`). The `ackSubject` a pending record carries is the delivered
+message's `reply` subject as text, not the reply subject of the publish request
+that stored the message.
 
 ### `Nats.JetStream.Fetch` — a pull request and its typed outcomes
 
@@ -1071,22 +1080,25 @@ than a loop that never ends. The client stays outside `Nats.lean`'s imports, and
 ### `Nats.JetStream.Delivery` — the delivery and acknowledgement engine
 
 `Nats/JetStream/Delivery.lean` is one consumer's pending-delivery engine, pure
-except that every time it uses is an input. `Config` (`:75`) carries the
+except that every time it uses is an input. `Config` (`:80`) carries the
 acknowledgement policy, `ackWait`, `maxDeliver` and `maxAckPending`; `Pending`
-(`:93`) is a pending record's acknowledgement address and stored deadline;
-`State` (`:103`) is the pending list, the delivered
+(`:98`) is a pending record's acknowledgement address and stored deadline;
+`State` (`:108`) is the pending list, the delivered
 `deliveredSeqs` frontier and the cumulative `ackFloor`; `Event` is a take, a
-settlement or an expiry. `take` (`:219`) admits a delivery subject to the pending
-bound, and `step` (`:312`) is the transition: an acknowledgement settles by
+settlement or an expiry. `take` (`:224`) admits a delivery subject to the pending
+bound, and `step` (`:317`) is the transition: an acknowledgement settles by
 policy — `explicit` on its own sequence, `all` and `flow_control` through
-`ackAll` (`:251`) — a `term` settles without redelivery, max-deliver exhaustion
+`ackAll` (`:256`) — a `term` settles without redelivery, max-deliver exhaustion
 removes the record, and each settlement advances the floor over the ordered
 prefix of delivered sequences that are no longer pending. A negative
 acknowledgement, a working acknowledgement and an ordinary acknowledgement-wait
 expiry keep the record pending and model redelivery; `AckPolicy.none` keeps the
-no-op, and `AckPolicy.flowControl` settles like `all` (`:318`).
+no-op, and `AckPolicy.flowControl` settles like `all` (`:323`). The
+`ackAddress` `take` is given is the `AckAddress` parsed from the delivered
+message's `reply` subject, not the reply subject of the publish request that
+stored the message.
 
-`State.wellFormed` (`:121`) is the invariant the transition preserves: pending
+`State.wellFormed` (`:126`) is the invariant the transition preserves: pending
 stream sequences are distinct, a finite `maxAckPending` bounds the list, the
 frontier is strictly increasing and above the floor, every pending sequence is in
 the frontier, and a nonempty frontier's head is pending. The theorem

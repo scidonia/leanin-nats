@@ -15,6 +15,14 @@
   acknowledges on delivery, so it keeps no bookkeeping at all: a delivery or
   an acknowledgement under `none` leaves the state unchanged.
 
+  A delivered message's `reply` subject is its acknowledgement subject — the
+  `$JS.ACK` subject `AckAddress.parse` reads — not the reply subject of the
+  publish request that stored the message: the acknowledgement is published on
+  the delivery's own `reply` subject.  The `ackSubject` a
+  pending record carries is that delivered message's `reply` subject as text.
+  Application correlation therefore travels in the payload or through a second
+  result stream.
+
   The module is pure: it has no `IO`, and the state carries no proof field.  The
   transition is therefore a plain function, and `State.wellFormed` states the
   invariant about the values it produces rather than about a value it accepts.
