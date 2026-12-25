@@ -1020,8 +1020,11 @@ its hub on the hub's leafnode port, and a local client always speaks the ordinar
 client protocol to the server nearest to it.
 
 Deliberately out of this completion phase: **wss/TLS work**, which is tracked
-elsewhere; the NATS 2.11 features — consumer priority groups, consumer pause,
-per-message TTL and subject transforms — which no client surface here models; and
+elsewhere; the NATS 2.11 features — consumer priority groups, consumer pause
+and subject transforms — which no client surface here models
+(per-message TTL is modelled only as the KV bucket's `allowMsgTtl` create flag
+and the optional `Nats-TTL` on KV writes, not by the shared stream-configuration
+model); and
 the direct `STREAM.MSG.GET` API, which is distinct from the request/reply
 `STREAM.MSG.GET` that `Object.Client.get` already uses to read metadata and
 chunks. The completion phase also makes no theorem claim about the new clients:

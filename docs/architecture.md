@@ -961,8 +961,10 @@ isolated `nats-server` v2.15.3 with JetStream enabled — observations of that
 build, not delivery guarantees. JSB1 and JSB2 are focused library-caller
 scenarios, not gate steps. Nothing here
 measures an event rate. The completion phase deliberately leaves **wss/TLS** to
-its own work, the NATS 2.11 features — consumer priority groups, consumer pause,
-per-message TTL and subject transforms — unmodelled, and the direct
+its own work, the NATS 2.11 features — consumer priority groups, consumer pause
+and subject transforms — unmodelled (per-message TTL is modelled only as the KV
+bucket's `allow_msg_ttl` create flag and the optional `Nats-TTL` on KV writes,
+not as a shared stream-configuration field), and the direct
 `STREAM.MSG.GET` API out of scope; that direct get is not the request/reply
 `STREAM.MSG.GET` `Object.Client.get` already uses for metadata and chunks.
 Reasoning about JetStream delivery therefore remains conditional:

@@ -101,8 +101,9 @@ here run the adapter against a local broker that `scripts/test.sh` starts.
   `$JS.API.STREAM.CREATE.KV_<bucket>` request carries the stream name, the
   `$KV.<bucket>.>` filter, limits retention, the requested storage,
   `max_msgs_per_subject` from the bucket's history, the maximum age, `new`
-  discard, and the server's `allow_rollup_hdrs` from the bucket's rollup
-  setting. History must be at least one; a zero-history request is rejected
+  discard, the server's `allow_rollup_hdrs` from the bucket's rollup setting,
+  and the bucket's `allow_msg_ttl` flag. History must be at least one; a
+  zero-history request is rejected
   before an exchange.
 - **Keys enumerates live names from a bounded message read.** `keys` creates a
   caller-named ephemeral consumer filtered to `$KV.<bucket>.>`, reads its

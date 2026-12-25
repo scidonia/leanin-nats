@@ -655,8 +655,10 @@ The core library does not provide these, and no theorem is about them:
   JetStream delivery remains conditional, and the value and model modules run no
   exchange of their own.
 - **NATS 2.11 administration features and direct get.** Consumer priority groups,
-  consumer pause, per-message TTL and subject transforms are not modelled by any
-  client here. The direct `STREAM.MSG.GET` API is also out of scope; it is not the
+  consumer pause and subject transforms are not modelled by any client here
+  (per-message TTL is modelled only as the KV bucket's `allow_msg_ttl` create flag
+  and the optional `Nats-TTL` on KV writes). The direct `STREAM.MSG.GET` API is
+  also out of scope; it is not the
   request/reply `STREAM.MSG.GET` that `Object.Client.get` uses to read metadata and
   chunks (`Nats/JetStream/Object/Client.lean:869`). `wss://` and TLS work is tracked
   outside this completion phase. No event rate is measured anywhere in this tree.
