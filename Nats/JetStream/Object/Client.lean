@@ -71,6 +71,7 @@ import Nats.Subject
 import Nats.JetStream.Object
 import Nats.JetStream.Object.Meta
 import Nats.JetStream.Object.Chunk
+import Nats.JetStream.Object.Transfer
 import Nats.JetStream.Get
 import Nats.JetStream.Fetch
 import Nats.JetStream.Ack
@@ -206,6 +207,17 @@ inductive Error where
   | watchConsumerDeleted
   /-- A watch pull ended on a status this watch cannot continue, in words. -/
   | watchStatus (description : String)
+  /-- The caller-supplied byte source failed while supplying an object's
+  content, or returned more bytes than it was asked for. -/
+  | source (message : String)
+  /-- The caller-supplied byte sink failed while consuming an object's
+  content. -/
+  | sink (message : String)
+  /-- The upload cannot be resumed: the server does not expose the stored
+  chunk prefix, or the stored prefix does not match the recorded chunks or the
+  selected resume point.  No chunk or metadata has been published by this
+  call. -/
+  | resumeRefused (detail : String)
   deriving Repr, BEq, DecidableEq
 
 /-- A JetStream API error in words: its status pair and its description. -/
@@ -257,8 +269,32 @@ def Error.message : Error → String
       metadata change"
   | .watchStatus description =>
     s!"the watch pull ended on a status it cannot continue: {description}"
+  | .source message =>
+    s!"the caller-supplied byte source failed while supplying the object's \
+      content: {message}"
+  | .sink message =>
+    s!"the caller-supplied byte sink failed while consuming the object's \
+      content: {message}"
+  | .resumeRefused detail =>
+    s!"the upload cannot resume: {detail}"
 
 instance : ToString Error := ⟨Error.message⟩
+
+/-- The outcome of a streamed object upload.
+
+An invalid-input precondition (an empty object name) is returned as
+[`Error`] rather than as a `PutOutcome`.  Once the upload has started, a source
+failure, a source response larger than the requested chunk, a chunk
+publication the stream refused, or a metadata publication that failed returns
+`.incomplete upload error`, where `upload` records every chunk the stream
+acknowledged, possibly none. -/
+inductive PutOutcome where
+  /-- Every chunk and the metadata were acknowledged by the stream. -/
+  | complete (metadata : Meta)
+  /-- The upload stopped before its metadata was stored; `upload` records the
+  acknowledged chunks and `error` says what stopped it. -/
+  | incomplete (upload : Upload) (error : Error)
+  deriving Repr, BEq, DecidableEq
 
 /-! ## Names -/
 
@@ -627,6 +663,100 @@ def put (client : Client) (name : String) (data : ByteArray)
     | .error error => return .error error
     | .ok () => return .ok objectMeta
 
+/-- Publish each framed chunk in order on `chunkSubject`, recording every
+chunk the stream acknowledges into `upload`.  A failure returns the upload as
+it stood before the refused chunk together with the error. -/
+private def publishRecorded (client : Client) (chunkSubject : String)
+    (upload : Upload) : List ByteArray →
+    IO (Except (Upload × Error) Upload)
+  | [] => pure (.ok upload)
+  | chunk :: rest => do
+    match ← publishAcked client "chunk publish" chunkSubject chunk with
+    | .error error => pure (.error (upload, error))
+    | .ok () =>
+      match recordChunk upload upload.chunks.size chunk with
+      | .error message =>
+        pure (.error (upload, .malformed "chunk record" message))
+      | .ok recorded => publishRecorded client chunkSubject recorded rest
+
+/-- Publish the metadata of a completed upload and report the outcome.
+
+The whole-object digest is finalized from the running SHA-256 state, so the
+state must already include every chunk in `upload`.  A metadata publication
+the stream refuses is `.incomplete upload error`; an acknowledged publication
+is `.complete objectMeta`. -/
+private def publishUploadMeta (client : Client) (name : String)
+    (state : Sha256.State) (upload : Upload) : IO (Except Error PutOutcome) := do
+  let wholeDigest :=
+    "SHA-256=" ++ base64UrlEncode (Sha256.finalize state)
+  let objectMeta := deriveMeta upload wholeDigest
+  match ← publishAcked client "metadata publish"
+      (metaSubjectFor client.bucket name)
+      (Meta.toJson objectMeta).compress.toUTF8 (some rollupBlock) with
+  | .error error => return .ok (.incomplete upload error)
+  | .ok () => return .ok (.complete objectMeta)
+
+/-- The upload loop of [`putFromSource`].
+
+The framer holds at most one chunk and the SHA-256 state holds one partial
+hash block, so the working memory is bounded by one chunk.  Each source
+request asks for at most `chunkSize` bytes; a response larger than that is
+[`Error.source`]. -/
+private partial def putFromSourceLoop (client : Client) (name : String)
+    (source : Source) (chunkSubject : String) (framer : ChunkFramer.State)
+    (state : Sha256.State) (upload : Upload) :
+    IO (Except Error PutOutcome) := do
+  match ← source.read chunkSize with
+  | .error message => return .ok (.incomplete upload (.source message))
+  | .ok piece =>
+    if piece.size > chunkSize then
+      return .ok (.incomplete upload
+        (.source s!"the source returned {piece.size} bytes after being asked \
+          for at most {chunkSize}"))
+    else if piece.size == 0 then
+      let tail := ChunkFramer.finish framer
+      match ← publishRecorded client chunkSubject upload tail with
+      | .error (failed, error) => return .ok (.incomplete failed error)
+      | .ok recorded => publishUploadMeta client name state recorded
+    else
+      let state := Sha256.update state piece
+      let (emitted, nextFramer) := ChunkFramer.push framer piece
+      match ← publishRecorded client chunkSubject upload emitted with
+      | .error (failed, error) => return .ok (.incomplete failed error)
+      | .ok updated =>
+        putFromSourceLoop client name source chunkSubject nextFramer state updated
+
+/-- Store the content `source` yields as an object named `name`.
+
+The content is read at most `chunkSize` bytes at a time, framed into the
+fixed 128 KiB chunks and published in order on `$O.<bucket>.C.<nuid>` under a
+fresh chunk-group identifier, each waiting for the stream's acknowledgement
+and recorded as an acknowledged chunk.  The metadata is published last on
+`$O.<bucket>.M.<name>` with `Nats-Rollup: sub`, carrying the byte count, the
+chunk count and the whole-content digest computed incrementally over every
+source piece.  Only one chunk is held at a time.
+
+An empty name has no metadata subject and is refused as
+[`Error.invalidInput`].  Once the upload has started, the result is always
+`.ok`: a source failure (including a response larger than requested), a
+refused chunk publication, or a refused metadata publication stops the upload
+and returns `.incomplete upload error`, where `upload` records every chunk the
+stream acknowledged and nothing already stored is rolled back.  When every
+chunk and the metadata are acknowledged the result is `.complete objectMeta`
+and `objectMeta` carries the derived metadata. -/
+def putFromSource (client : Client) (name : String) (source : Source)
+    (description : String := "") : IO (Except Error PutOutcome) := do
+  if name.isEmpty then
+    return .error (.invalidInput "an object name must be nonempty")
+  let nuid ← freshNuid client
+  let upload : Upload :=
+    { bucket := client.bucket
+      name := name
+      nuid := nuid
+      description := description }
+  putFromSourceLoop client name source (chunkSubjectFor client.bucket nuid)
+    ChunkFramer.init Sha256.init upload
+
 /-! ## Reading metadata -/
 
 /-- The stored metadata document as the raw member map the broker returned and
@@ -748,68 +878,78 @@ structure StoredObject where
   data : ByteArray
   deriving Repr, BEq, DecidableEq
 
-/-- Read exactly `remaining` chunks, starting at or after `lastSeq + 1` when a
-chunk was already read.
+/-- Read the next chunk message on `chunkSubject`, starting at or after
+`lastSeq + 1` when a chunk was already read.
 
 The first read carries no `seq`, so `next_by_subj` selects the first chunk; each
 later read passes the previous sequence plus one, because the observed server
-treats `seq` as at-or-after.  Each selected message must be published on the
+treats `seq` as at-or-after.  The selected message must be published on the
 chunk subject, and a missing message is [`Error.missingChunk`] rather than an
 empty object. -/
+private def readChunkMessage (client : Client) (chunkSubject : String)
+    (lastSeq : Option UInt64) :
+    IO (Except Error Get.StoredMessage) := do
+  let selector : Get.GetSelector :=
+    { next_by_subj := some chunkSubject
+      seq := lastSeq.map (fun seq => seq + 1) }
+  match Get.GetRequest.make? (streamName client.bucket) selector with
+  | .error message => pure (.error (.invalidInput message))
+  | .ok request =>
+    match request.body? with
+    | .error message => pure (.error (.invalidInput message))
+    | .ok body =>
+      match ← requestJson client "STREAM.MSG.GET" request.subject body with
+      | .error error => pure (.error error)
+      | .ok message =>
+        match responseJson "STREAM.MSG.GET" message with
+        | .error error => pure (.error error)
+        | .ok json =>
+          match Get.GetResponse.ofJson? json with
+          | .error message =>
+            pure (.error (.malformed "STREAM.MSG.GET" message))
+          | .ok (.noMessageFound _) =>
+            pure (.error (.missingChunk chunkSubject))
+          | .ok (.streamNotFound apiError) =>
+            pure (.error (.api "STREAM.MSG.GET" apiError))
+          | .ok (.badRequest apiError) =>
+            pure (.error (.api "STREAM.MSG.GET" apiError))
+          | .ok (.apiError apiError) =>
+            pure (.error (.api "STREAM.MSG.GET" apiError))
+          | .ok (.success stored) =>
+            if stored.subject != chunkSubject then
+              pure (.error (.unexpectedChunkSubject chunkSubject stored.subject))
+            else
+              pure (.ok stored)
+
+/-- Read exactly `remaining` chunks, starting at or after `lastSeq + 1` when a
+chunk was already read. -/
 private def readChunksFrom (client : Client) (chunkSubject : String)
     (lastSeq : Option UInt64) (acc : Array ByteArray) :
     Nat → IO (Except Error (Array ByteArray))
   | 0 => pure (.ok acc)
   | remaining + 1 => do
-    let selector : Get.GetSelector :=
-      { next_by_subj := some chunkSubject
-        seq := lastSeq.map (fun seq => seq + 1) }
-    match Get.GetRequest.make? (streamName client.bucket) selector with
-    | .error message => pure (.error (.invalidInput message))
-    | .ok request =>
-      match request.body? with
-      | .error message => pure (.error (.invalidInput message))
-      | .ok body =>
-        match ← requestJson client "STREAM.MSG.GET" request.subject body with
-        | .error error => pure (.error error)
-        | .ok message =>
-          match responseJson "STREAM.MSG.GET" message with
-          | .error error => pure (.error error)
-          | .ok json =>
-            match Get.GetResponse.ofJson? json with
-            | .error message =>
-              pure (.error (.malformed "STREAM.MSG.GET" message))
-            | .ok (.noMessageFound _) =>
-              pure (.error (.missingChunk chunkSubject))
-            | .ok (.streamNotFound apiError) =>
-              pure (.error (.api "STREAM.MSG.GET" apiError))
-            | .ok (.badRequest apiError) =>
-              pure (.error (.api "STREAM.MSG.GET" apiError))
-            | .ok (.apiError apiError) =>
-              pure (.error (.api "STREAM.MSG.GET" apiError))
-            | .ok (.success stored) =>
-              if stored.subject != chunkSubject then
-                pure (.error (.unexpectedChunkSubject chunkSubject stored.subject))
-              else
-                readChunksFrom client chunkSubject (some stored.seq)
-                  (acc.push stored.data) remaining
+    match ← readChunkMessage client chunkSubject lastSeq with
+    | .error error => pure (.error error)
+    | .ok stored =>
+      readChunksFrom client chunkSubject (some stored.seq)
+        (acc.push stored.data) remaining
 
-/-- Resolve `name` in `client`'s bucket to stored content, following object
-links and refusing a bucket link or a repeated object.
+/-- Resolve `name` in `client`'s bucket to the client and metadata of the
+stored content it names, following object links and refusing a bucket link or
+a repeated object.
 
 `visited` holds the `(bucket, name)` pairs this path has already read, so a
 chain that returns to one of them is [`Error.linkObject`] naming the repeated
 object instead of an unbounded traversal.  An object link is followed by
 building the target bucket's client through [`create`] over the same broker
-and request deadline; a bucket link names no target object and is
-[`Error.linkObject`] for its own name.  A target with no metadata stays
-[`Error.missingObject`], and a target tombstone stays
-[`Error.deletedObject`].
-
-For stored content, the metadata's chunk count, subject, `size` and `digest`
-are enforced exactly as they are by [`get`]. -/
-private partial def getFollowing (client : Client) (name : String)
-    (visited : List (String × String)) : IO (Except Error StoredObject) := do
+and request deadline; the returned client is the target bucket's, so a caller
+reads its chunks from the bucket that stores them.  A bucket link names no
+target object and is [`Error.linkObject`] for its own name.  A target with no
+metadata stays [`Error.missingObject`], and a target tombstone stays
+[`Error.deletedObject`]. -/
+private partial def resolveContentMeta (client : Client) (name : String)
+    (visited : List (String × String)) :
+    IO (Except Error (Client × Meta)) := do
   if visited.contains (client.bucket, name) then
     return .error (.linkObject name)
   match ← readLatestDocument client (metaSubjectFor client.bucket name) with
@@ -820,21 +960,7 @@ private partial def getFollowing (client : Client) (name : String)
       return .error (.deletedObject name)
     else
       match document.link with
-      | none =>
-        let objectMeta := document.objectMeta
-        let chunkSubject := objectMeta.chunkSubject
-        match ← readChunksFrom client chunkSubject none #[] objectMeta.chunks with
-        | .error error => return .error error
-        | .ok chunks =>
-          let data := assemble chunks.toList
-          if data.size != objectMeta.size then
-            return .error (.sizeMismatch objectMeta.size data.size)
-          else
-            let actual := digest data
-            if actual != objectMeta.digest then
-              return .error (.digestMismatch objectMeta.digest actual)
-            else
-              return .ok { metadata := objectMeta, data := data }
+      | none => return .ok (client, document.objectMeta)
       | some link =>
         match link.name with
         | none => return .error (.linkObject name)
@@ -842,7 +968,31 @@ private partial def getFollowing (client : Client) (name : String)
           match ← create client.broker link.bucket client.timeoutMs with
           | .error error => return .error error
           | .ok target =>
-            getFollowing target targetName ((client.bucket, name) :: visited)
+            resolveContentMeta target targetName ((client.bucket, name) :: visited)
+
+/-- Resolve `name` to stored content, following object links, and assemble the
+content from its chunks.
+
+For stored content, the metadata's chunk count, subject, `size` and `digest`
+are enforced exactly as they are by [`get`]. -/
+private partial def getFollowing (client : Client) (name : String)
+    (visited : List (String × String)) : IO (Except Error StoredObject) := do
+  match ← resolveContentMeta client name visited with
+  | .error error => return .error error
+  | .ok (target, objectMeta) =>
+    let chunkSubject := objectMeta.chunkSubject
+    match ← readChunksFrom target chunkSubject none #[] objectMeta.chunks with
+    | .error error => return .error error
+    | .ok chunks =>
+      let data := assemble chunks.toList
+      if data.size != objectMeta.size then
+        return .error (.sizeMismatch objectMeta.size data.size)
+      else
+        let actual := digest data
+        if actual != objectMeta.digest then
+          return .error (.digestMismatch objectMeta.digest actual)
+        else
+          return .ok { metadata := objectMeta, data := data }
 
 /-- Read the object named `name` back byte for byte, following object links to
 their stored content.
@@ -868,6 +1018,343 @@ returned.  A link's own metadata is never returned as the read's metadata.
 The metadata's `modified` is `none`: this layer reads no message timestamp. -/
 def get (client : Client) (name : String) : IO (Except Error StoredObject) :=
   getFollowing client name []
+
+/-- Stream exactly `remaining` stored chunks to `sink`, one chunk at a time,
+hashing each as it arrives and finally enforcing the metadata's `size` and
+whole-object `digest`.
+
+Each chunk is read with the same `next_by_subj` and at-or-after sequence rule
+as [`get`], so the chunks arrive in stream sequence order.  A chunk is never
+held together with another: the state carries only the running hash and the
+byte count, so the whole object is never assembled.  A sink failure is
+[`Error.sink`]; a byte-count difference is [`Error.sizeMismatch`] and a digest
+difference is [`Error.digestMismatch`], both reported with the expected value
+first and the observed one second. -/
+private partial def streamChunksToSink (client : Client) (objectMeta : Meta)
+    (sink : Sink) (remaining : Nat) (lastSeq : Option UInt64)
+    (state : Sha256.State) (total : Nat) : IO (Except Error Unit) := do
+  match remaining with
+  | 0 =>
+    if total != objectMeta.size then
+      return .error (.sizeMismatch objectMeta.size total)
+    else
+      let actual := "SHA-256=" ++ base64UrlEncode (Sha256.finalize state)
+      if actual != objectMeta.digest then
+        return .error (.digestMismatch objectMeta.digest actual)
+      else
+        return .ok ()
+  | more + 1 => do
+    let chunkSubject := objectMeta.chunkSubject
+    match ← readChunkMessage client chunkSubject lastSeq with
+    | .error error => return .error error
+    | .ok stored =>
+      let state := Sha256.update state stored.data
+      let total := total + stored.data.size
+      match ← sink.write stored.data with
+      | .error message => return .error (.sink message)
+      | .ok () =>
+        streamChunksToSink client objectMeta sink more (some stored.seq) state total
+
+/-- Read the object named `name` to `sink` chunk by chunk, following object
+links to their stored content.
+
+Link resolution, missing and deleted objects, bucket-link refusals and cycle
+detection are exactly those of [`get`], and the returned metadata is the
+resolved target's metadata, never a link's own.  For stored content the
+metadata's `chunks` count chunk messages are read one at a time in sequence
+order on the metadata's chunk subject and each is written to `sink`; an empty
+object writes nothing.  The running digest and byte count are then checked
+against the metadata, so a wrong size is [`Error.sizeMismatch`] and a wrong
+digest is [`Error.digestMismatch`].  A failure reported by `sink` is
+[`Error.sink`]; the chunks already written are not rolled back, so a failed
+call leaves whatever `sink` accepted. -/
+def getToSink (client : Client) (name : String) (sink : Sink) :
+    IO (Except Error Meta) := do
+  match ← resolveContentMeta client name [] with
+  | .error error => return .error error
+  | .ok (target, objectMeta) =>
+    match ← streamChunksToSink target objectMeta sink objectMeta.chunks none
+        Sha256.init 0 with
+    | .error error => return .error error
+    | .ok () => return .ok objectMeta
+
+/-! ## Resume -/
+
+/-- Select the continuation index a resume point names in `upload`.
+
+`.index n` continues at `n` when `0 ≤ n ≤ upload.chunks.size`.  `.digest d`
+locates the unique recorded chunk whose per-chunk digest is `d` and continues
+at the index after it.  An index beyond the records, an unknown digest and a
+digest matching more than one recorded chunk are [`Error.resumeRefused`]. -/
+private def resumeContinuation (upload : Upload) (point : ResumePoint) :
+    Except Error Nat := do
+  match point with
+  | .index n =>
+    if n > upload.chunks.size then
+      throw (.resumeRefused s!"resume index {n} is beyond the \
+        {upload.chunks.size} recorded chunks")
+    else
+      pure n
+  | .digest expectedDigest =>
+    let matchingIndices := (List.range upload.chunks.size).filter fun index =>
+      upload.chunks[index]!.digest == expectedDigest
+    match matchingIndices with
+    | [] =>
+      throw (.resumeRefused s!"no recorded chunk has digest {expectedDigest}")
+    | [index] => pure (index + 1)
+    | _ =>
+      throw (.resumeRefused s!"digest {expectedDigest} matches more than one \
+        recorded chunk")
+
+/-- Ask the broker for the stored message count of `chunkSubject` through a
+filtered `STREAM.INFO`.
+
+The raw `state.subjects` member is read because the shared decoder discards
+the subject breakdown.  A response with an `error` member, a missing or
+non-object `state` or `state.subjects`, a chunk subject absent from the
+listing, or a non-numeric count is [`Error.resumeRefused`] naming the stored
+prefix; any transport, API or malformed reply during this verification is
+mapped to [`Error.resumeRefused`] as well. -/
+private def storedChunkCount (client : Client) (chunkSubject : String) :
+    IO (Except Error Nat) := do
+  match Api.Stream.InfoRequest.make? (streamName client.bucket)
+      (some ({ subjects_filter := some chunkSubject } :
+        Api.Stream.StreamInfoRequest)) with
+  | .error message =>
+    pure (.error (.resumeRefused s!"the stored chunk subject {chunkSubject} \
+      cannot be queried: {message}"))
+  | .ok request =>
+    let body := Api.Stream.InfoRequest.body request
+    match ← requestJson client "STREAM.INFO" request.subject body with
+    | .error error =>
+      pure (.error (.resumeRefused s!"the STREAM.INFO query of the stored \
+        chunk subject {chunkSubject} failed: {Error.message error}"))
+    | .ok message =>
+      match responseJson "STREAM.INFO" message with
+      | .error error =>
+        pure (.error (.resumeRefused s!"the STREAM.INFO reply for the stored \
+          chunk subject {chunkSubject} was malformed: {Error.message error}"))
+      | .ok json =>
+        match json.getObjVal? "error" with
+        | .ok errorJson =>
+          match (fromJson? errorJson : Except String ApiError) with
+          | .ok apiError =>
+            pure (.error (.resumeRefused s!"the server refused the STREAM.INFO \
+              query of the stored chunk subject {chunkSubject}: \
+              {apiErrorText apiError}"))
+          | .error message =>
+            pure (.error (.resumeRefused s!"the STREAM.INFO reply for the stored \
+              chunk subject {chunkSubject} carried a malformed error: {message}"))
+        | .error _ =>
+          match json.getObjVal? "state" with
+          | .error _ =>
+            pure (.error (.resumeRefused s!"the STREAM.INFO reply has no state \
+              member, so the stored chunk subject {chunkSubject} is not exposed"))
+          | .ok state =>
+            match state.getObjVal? "subjects" with
+            | .error _ =>
+              pure (.error (.resumeRefused s!"the STREAM.INFO reply has no \
+                state.subjects member, so the stored chunk subject \
+                {chunkSubject} is not exposed"))
+            | .ok subjects =>
+              match subjects.getObj? with
+              | .error _ =>
+                pure (.error (.resumeRefused s!"the STREAM.INFO reply's \
+                  state.subjects is not an object (got {subjects.compress}), so \
+                  the stored chunk subject {chunkSubject} is not exposed"))
+              | .ok _ =>
+                match subjects.getObjVal? chunkSubject with
+                | .error _ =>
+                  pure (.error (.resumeRefused s!"the STREAM.INFO reply does \
+                    not list the stored chunk subject {chunkSubject}, so the \
+                    stored prefix is unavailable"))
+                | .ok countJson =>
+                  match countJson.getNat? with
+                  | .error _ =>
+                    pure (.error (.resumeRefused s!"the STREAM.INFO reply does \
+                      not report a numeric message count for the stored chunk \
+                      subject {chunkSubject}: got {countJson.compress}"))
+                  | .ok count => pure (.ok count)
+
+/-- Read exactly `remaining` stored chunk messages on `chunkSubject`, starting
+at or after `lastSeq + 1` when a chunk was already read, recording each
+message's position, byte size and per-chunk digest and feeding its bytes into
+`state`.
+
+The chunks are read one at a time with `next_by_subj` and the at-or-after
+sequence rule, so the prefix is hashed without re-reading it and without
+holding more than one stored chunk.  Any read, API or shape failure is mapped
+to [`Error.resumeRefused`] naming the stored prefix. -/
+private partial def readStoredPrefix (client : Client) (chunkSubject : String)
+    (lastSeq : Option UInt64) (acc : Array UploadedChunk) (state : Sha256.State) :
+    Nat → IO (Except Error (Array UploadedChunk × Sha256.State))
+  | 0 => pure (.ok (acc, state))
+  | remaining + 1 => do
+    match ← readChunkMessage client chunkSubject lastSeq with
+    | .error error =>
+      pure (.error (.resumeRefused s!"the stored chunk prefix on \
+        {chunkSubject} could not be read: {Error.message error}"))
+    | .ok stored =>
+      let chunk : UploadedChunk :=
+        { index := acc.size
+          size := stored.data.size
+          digest := chunkDigest stored.data }
+      let state := Sha256.update state stored.data
+      readStoredPrefix client chunkSubject (some stored.seq)
+        (acc.push chunk) state remaining
+
+/-- Resume an interrupted upload from its stored chunk prefix.
+
+`upload` records the object's identity and the chunks already acknowledged by
+an earlier [`putFromSource`] or [`resumeUpload`].  `upload.bucket` must equal
+the client's bucket, `upload.name` must be nonempty, and the upload's records
+must be contiguous and consistent; otherwise the result is
+[`Error.invalidInput`] before any broker effect.
+
+`point` selects the prefix to verify: `.index n` selects chunks `[0, n)` and
+`.digest d` selects the recorded chunk with digest `d` and its predecessors.
+An index beyond the records, an unknown digest and an ambiguous digest are
+[`Error.resumeRefused`].  When the selected continuation is zero, the client
+probes `upload.chunkSubject` with `STREAM.MSG.GET` (`next_by_subj`): a missing
+chunk means the stored prefix is empty and the resume proceeds, while any
+stored chunk is [`Error.resumeRefused`] because the broker holds a prefix the
+point selects as empty, so the client refuses rather than restarting from
+chunk 0.  When the selected continuation is nonzero, the client asks the
+broker with a filtered `STREAM.INFO` for the message count on
+`upload.chunkSubject`, refuses when the reply does not expose that subject or
+reports a different count, then reads exactly that many stored chunk messages
+with `STREAM.MSG.GET` (`next_by_subj`, at or after the previous sequence),
+hashes their bytes into a running SHA-256 state, and verifies the stored
+prefix against the recorded chunks through [`planResume`] by index, size and
+per-chunk digest.  A server that does not list or retain the stored prefix, a
+prefix shorter or longer than the resume point selects, a stored chunk where
+the point selects an empty prefix, or any digest, size or index mismatch is
+[`Error.resumeRefused`] with a detail naming the stored prefix; no chunk and no
+metadata is published on any refusal.  The server has no object-store resume
+endpoint: resuming is this client-side verification over generic `STREAM.INFO`
+and `STREAM.MSG.GET`.
+
+After verification the working upload is trimmed to the verified prefix, so a
+resume never skips an unverified recorded chunk.  `source` must be positioned
+at the first remaining byte — chunk boundary `continuation * chunkSize` —
+because the remaining bytes are always read through the bounded framer from
+that point and published on the same chunk subject before the metadata.  When
+`source` yields no remaining bytes, the upload loop reaches end of input
+immediately and publishes the metadata from the verified upload and prefix
+hash.  A source or broker failure after resume progress returns `.ok
+(.incomplete updatedUpload error)` with the verified prefix and the chunks
+acknowledged so far; a metadata publication refusal returns `.ok (.incomplete
+verifiedUpload error)`, and success returns `.ok (.complete objectMeta)`.  At
+most one chunk is held at a time. -/
+def resumeUpload (client : Client) (upload : Upload) (point : ResumePoint)
+    (source : Source) : IO (Except Error PutOutcome) := do
+  if upload.bucket != client.bucket then
+    return .error (.invalidInput s!"upload bucket {reprStr upload.bucket} does \
+      not match the client's bucket {reprStr client.bucket}")
+  if upload.name.isEmpty then
+    return .error (.invalidInput "an object name must be nonempty")
+  match validateUploadRecords upload with
+  | .error message => return .error (.invalidInput message)
+  | .ok () =>
+    let chunkSubject := upload.chunkSubject
+    let continuation ←
+      match resumeContinuation upload point with
+      | .error error => return .error error
+      | .ok continuation => pure continuation
+    let prefixResult ←
+      if continuation == 0 then
+        match ← readChunkMessage client chunkSubject none with
+        | .error (.missingChunk _) =>
+          pure (.ok ((#[] : Array UploadedChunk), Sha256.init))
+        | .error error =>
+          pure (.error (.resumeRefused s!"the stored chunk prefix on \
+            {chunkSubject} could not be verified: {Error.message error}"))
+        | .ok _ =>
+          pure (.error (.resumeRefused s!"the broker holds stored chunks on \
+            {chunkSubject}, but the resume point selects an empty prefix; \
+            refusing rather than restarting from chunk 0"))
+      else
+        match ← storedChunkCount client chunkSubject with
+        | .error error => pure (.error error)
+        | .ok storedCount =>
+          if storedCount != continuation then
+            pure (.error (.resumeRefused s!"the broker reports {storedCount} \
+              stored messages on {chunkSubject}, but the resume point selects \
+              a prefix of {continuation} chunks; refusing rather than \
+              continuing from an unverified prefix"))
+          else
+            readStoredPrefix client chunkSubject none #[] Sha256.init
+              continuation
+    match prefixResult with
+    | .error error => return .error error
+    | .ok (storedChunks, state) =>
+      match planResume upload point storedChunks with
+      | .error message => return .error (.resumeRefused message)
+      | .ok verifiedContinuation =>
+        let verifiedChunks :=
+          (upload.chunks.toList.take verifiedContinuation).toArray
+        let verifiedSize :=
+          verifiedChunks.foldl (fun total chunk => total + chunk.size) 0
+        let verifiedUpload : Upload :=
+          { upload with chunks := verifiedChunks, size := verifiedSize }
+        putFromSourceLoop client upload.name source chunkSubject
+          ChunkFramer.init state verifiedUpload
+
+/-! ## Info -/
+
+/-- Read exactly `remaining` chunk messages on `chunkSubject`, starting at or
+after `lastSeq + 1` when a chunk was already read, recording each chunk's
+index, stream sequence, subject, byte size and per-chunk digest.
+
+Only one chunk payload is held at a time: each chunk is hashed and recorded
+before the next is read, and the content is never assembled.  `readChunkMessage`
+applies the `next_by_subj` at-or-after rule and rejects a missing chunk or a
+message on another subject. -/
+private partial def readChunkInfos (client : Client) (chunkSubject : String)
+    (lastSeq : Option UInt64) (acc : Array ChunkInfo) :
+    Nat → IO (Except Error (Array ChunkInfo))
+  | 0 => pure (.ok acc)
+  | remaining + 1 => do
+    match ← readChunkMessage client chunkSubject lastSeq with
+    | .error error => pure (.error error)
+    | .ok stored =>
+      let info : ChunkInfo :=
+        { index := acc.size
+          seq := stored.seq.toNat
+          subject := stored.subject
+          size := stored.data.size
+          digest := chunkDigest stored.data }
+      readChunkInfos client chunkSubject (some stored.seq) (acc.push info) remaining
+
+/-- Read the object named `name`'s latest metadata document and its stored
+chunk listing.
+
+The latest metadata document is returned as stored, without following links:
+a link or deletion tombstone keeps its recorded metadata and normally has no
+chunks, so no chunk is read for it.  For an object whose metadata records
+`chunks` chunks, exactly that many chunk messages are read on the metadata's
+chunk subject in stream sequence order, each recorded with its index, stream
+sequence, subject, byte size and per-chunk digest.  The listing is then checked
+against the metadata by `validateChunkInfo`: a missing chunk is
+[`Error.missingChunk`], a message on another subject is
+[`Error.unexpectedChunkSubject`], and a listing that does not match the
+metadata's chunk count, subject, sequences or size layout is
+[`Error.malformed`] under `STREAM.MSG.GET`.  No metadata at all is
+[`Error.missingObject`] naming `name`. -/
+def info (client : Client) (name : String) :
+    IO (Except Error ObjectInfo) := do
+  match ← readLatestDocument client (metaSubjectFor client.bucket name) with
+  | .error error => return .error error
+  | .ok none => return .error (.missingObject name)
+  | .ok (some document) =>
+    let objectMeta := document.objectMeta
+    match ← readChunkInfos client objectMeta.chunkSubject none #[]
+        objectMeta.chunks with
+    | .error error => return .error error
+    | .ok chunks =>
+      match validateChunkInfo document chunks with
+      | .error message => return .error (.malformed "STREAM.MSG.GET" message)
+      | .ok () => return .ok { document := document, chunks := chunks }
 
 /-! ## List -/
 

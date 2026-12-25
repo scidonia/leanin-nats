@@ -252,23 +252,23 @@ the theorem state the property a reader had in mind.
 
 ## 2. What is checked
 
-472 checks are registered across nine groups and run by `nats-test`
+477 checks are registered across nine groups and run by `nats-test`
 (`NatsTest/Main.lean:22-32`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
 (`NatsTest/Info.lean:113`), 66 credentials (`NatsTest/Auth.lean:694`), 81 machine
 (`NatsTest/Connection.lean:1090`), 65 client-model checks
 (`NatsTest/Client.lean:17-24`) — 19 headers, 3 inbound, 5 subject, 6 queue, 8 request
-and 24 session — 28 recovery checks (`NatsTest/Recovery.lean:194`) — 176 JetStream
+and 24 session — 28 recovery checks (`NatsTest/Recovery.lean:194`) — 181 JetStream
 checks (`NatsTest/JetStream.lean:7-47`) — 14 stream config, 9 consumer config, 14
 acknowledgement, 14 stream administration, 12 consumer
 administration, 11 consumer transitions, 13 pull request and status, 7 fetch
-receive, 6 message get, 7 KV, 9 object, 13 delivery, 6 submit, 9 runtime push, 10
+receive, 6 message get, 7 KV, 14 object, 13 delivery, 6 submit, 9 runtime push, 10
 runtime flow, 19 runtime pull and 3 service binding — 2 JWT handshake checks
 (`NatsTest/JwtHandshake.lean:98`) and 9 service checks (`NatsTest/Service.lean:369`).
 Each drives a public function with literal bytes, JSON or a scripted state and
 asserts on the exact value or the ordered effects; none opens a socket, reads a
 file or consults a wall clock, and the runtime checks use check-supplied operations,
 fakes and clocks rather than a broker. The per-group entries above are their
-measured counts and total 472, matching the runner's tally of 472 checks in nine
+measured counts and total 477, matching the runner's tally of 477 checks in nine
 groups, including the `NatsTest.Recovery` group's 28 checks.
 
 The service model now has its own group. `NatsTest/Service.lean` drives the pure
@@ -587,13 +587,17 @@ The core library does not provide these, and no theorem is about them:
   consumer's acknowledgement-pending bookkeeping, the pure delivery engine, the
   pure submit model, the pull request with its typed
   statuses, the receive machine that counts one batch, and the message-get,
-  key-value and object-store models. The runtime modules `Runtime/Push.lean`,
+  key-value and object-store models — the object store's `Chunk` leaf adds the
+  streaming chunk framer, incremental SHA-256 and per-chunk digest, and its
+  `Transfer` leaf adds the `Source`/`Sink` seam and the pure upload-record,
+  resume-selection and chunk-info rules. The runtime modules `Runtime/Push.lean`,
   `Flow.lean` and `Pull.lean` are transport-neutral IO loops over caller-supplied
   operations; they name no concrete transport, and `Nats.lean` does not import
   them. The three clients — `Kv.Client`, `Object.Client` and `Admin.Client` —
   sequence an operation into caller-supplied callbacks and import no transport;
   the object client's `Broker` seam is a request, a publish, an acknowledged
-  `publishAck` and a bounded `pullBatch`, and the administration client's `Host`
+  `publishAck` and a bounded `pullBatch` (with its streaming `Source`/`Sink`
+  callbacks beside it), and the administration client's `Host`
   is one bounded request/reply exchange per request, with a listing's pages
   aggregated from the server-reported `offset + limit`. The runtime's checks drive scripted operations and fakes rather
   than a broker, and no theorem establishes its IO completion or settlement;
@@ -624,8 +628,13 @@ The core library does not provide these, and no theorem is about them:
   tree are the example contracts: the echo example's three real-broker scenarios
   (the round trip, terminal malformed work, and a failed echo publication
   recovered by redelivery), the KV example's ten bucket contracts (KV1–KV10),
-  the object example's eight contracts (JO1 and JO3–JO8 against a broker; JO2
-  over a caller-supplied fake), the administration example's three contracts
+  the object example's thirteen contracts (JO1, JO3–JO11 and JO13 against a
+  broker; JO2 over a caller-supplied fake; JO12's three broker cases —
+  missing-prefix refusal, stored-prefix-at-index-0 refusal with its index-1
+  control, and the untouched-prefix control — and its two fake-`Broker` cases —
+  unsupported-response refusal and listed-prefix control; object resume over generic
+  filtered `STREAM.INFO` and `STREAM.MSG.GET` since the observed server has no
+  dedicated object-store resume endpoint), the administration example's three contracts
   (AD1–AD3), the service example's four scenarios (JS1 push completion and
   acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4
   pull failure exit), the queue example's JQ1 (a grouped
@@ -654,8 +663,9 @@ The core library does not provide these, and no theorem is about them:
 - **NATS 2.11 administration features and direct get.** Consumer priority groups,
   consumer pause, per-message TTL and subject transforms are not modelled by any
   client here. The direct `STREAM.MSG.GET` API is also out of scope; it is not the
-  request/reply `STREAM.MSG.GET` that `Object.Client.get` uses to read metadata and
-  chunks (`Nats/JetStream/Object/Client.lean:869`). `wss://` and TLS work is tracked
+  request/reply `STREAM.MSG.GET` that `Object.Client` uses to read metadata and
+  chunks (in `get`, `getToSink`, `info` and `resumeUpload`;
+  `Nats/JetStream/Object/Client.lean:889`, `:1019`). `wss://` and TLS work is tracked
   outside this completion phase. No event rate is measured anywhere in this tree.
 - **Leafnode.** The leafnode protocol is a server-to-server link, not a client
   transport, so it is not on the client's route at all (`README.md`, "Roadmap";
@@ -744,11 +754,11 @@ none of them says anything about another server version, a proxy or a trust stor
   (`Nats/JetStream/Invariants/Delivery.lean:947-948`), so the four-file count names
   it once while a build reports it twice. The
   check counts come from `nix develop -c lake build nats-test` followed by
-  `nix develop -c .lake/build/bin/nats-test`, whose tally is `472 checks passed`; the
-  JetStream subtotal of 176 is the number the seventeen run modules under
+  `nix develop -c .lake/build/bin/nats-test`, whose tally is `477 checks passed`; the
+  JetStream subtotal of 181 is the number the seventeen run modules under
   `NatsTest/JetStream/` register (eighteen imports including the compile-only
   `Umbrellas`) — the original eleven contribute 14, 9, 14, 14, 12, 11, 13, 7, 6, 7
-  and 9, `Delivery`, `Submit`, `RuntimePush`, `RuntimeFlow` and `RuntimePull`
+  and 14, `Delivery`, `Submit`, `RuntimePush`, `RuntimeFlow` and `RuntimePull`
   contribute 13, 6, 9, 10 and 19, and `Service` contributes 3 — and it matches the
   contiguous JetStream block of that run's output.
 - Rows in section 3 are re-checked by searching for the identifier's declaration and for

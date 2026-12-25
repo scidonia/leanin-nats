@@ -3,8 +3,8 @@
 # the optional packages' checks, the leanin-nats-transport package's drivers and
 # selectors, the auth-nkey pure, flow and live checks, and every example
 # package's build and live scenarios: echo; jetstream-echo (JE1–JE3); the ten
-# JetStream KV scenarios (KV1–KV10); the eight JetStream object scenarios
-# (JO1–JO8); the JetStream administration scenarios (AD1–AD3); the JetStream
+# JetStream KV scenarios (KV1–KV10); the thirteen JetStream object scenarios
+# (JO1–JO13); the JetStream administration scenarios (AD1–AD3); the JetStream
 # service scenarios (JS1–JS4); the queue scenario (JQ1); the push-window
 # scenarios (PW1 and PW1-CAP); the service-micro scenarios (SM1–SM7); and the
 # dead-letter scenarios (JDP1–JDP3). In the slow set it runs the
@@ -206,6 +206,16 @@ live "examples/jetstream-object: seal succeeds and a later put is refused as sea
 live "examples/jetstream-object: metadata update replaces description and user metadata (JO7)" bash examples/jetstream-object/scripts/test.sh JO7
 
 live "examples/jetstream-object: link get follows a chain and refuses bucket and cyclic links (JO8)" bash examples/jetstream-object/scripts/test.sh JO8
+
+live "examples/jetstream-object: streamed put from a source and get to a sink with chunk-bounded callbacks (JO9)" bash examples/jetstream-object/scripts/test.sh JO9
+
+live "examples/jetstream-object: object info lists stored chunks and digest, refusing a missing object (JO10)" bash examples/jetstream-object/scripts/test.sh JO10
+
+live "examples/jetstream-object: resumable upload resumes by index and per-chunk digest without duplicating the prefix (JO11)" bash examples/jetstream-object/scripts/test.sh JO11
+
+live "examples/jetstream-object: resume refuses missing, unexposed or index-0-conflicting stored prefixes with available-prefix controls (JO12)" bash examples/jetstream-object/scripts/test.sh JO12
+
+live "examples/jetstream-object: corrupted stored chunk refused as a typed digest mismatch with a control (JO13)" bash examples/jetstream-object/scripts/test.sh JO13
 
 step "examples/jetstream-admin: build"
 (cd examples/jetstream-admin && lake build)
