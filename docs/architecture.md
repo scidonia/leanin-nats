@@ -56,8 +56,10 @@ the delivery engine, the publish-acknowledgement and submit model, a pull
 request with its typed statuses, the receive machine that counts one batch, and
 the message-get, key-value and object-store models are values and functions,
 with no `IO` and no transport.
-The three transport-neutral clients — `Kv.Client` for enumeration, history, the
-bucket lifecycle and watches; `Object.Client` for content, links, sealing, bucket
+The three transport-neutral clients — `Kv.Client` for TTL writes, enumeration,
+key revisions, history, the bucket lifecycle and status, bucket purge, key
+existence and key, pattern and bucket watches; `Object.Client` for content,
+links, sealing, bucket
 lifecycle and the metadata watch; and `Admin.Client` for the closed eleven-operation
 stream and consumer administration set over the `Api.Stream`/`Api.Consumer`
 request shapes — sequence an operation into parameters and hand them to
@@ -868,16 +870,18 @@ by scripted checks.
 create/info/update/delete and consumer create/info/delete subjects with their
 request bodies and typed responses, plus the `STREAM.LIST`/`STREAM.NAMES` and
 `CONSUMER.LIST`/`CONSUMER.NAMES` requests and page responses, and their
-configuration imports put the configuration records in the closure too. `Kv` is the key-value mapping: the key
-grammar and the bucket's stream settings in `Kv.Key` and `Kv.Bucket`, and the
-header block each put, create, update, delete or purge publishes. `Object` holds
+configuration imports put the configuration records in the closure too. `Kv` is the key-value mapping: the key and wildcard-filter grammar in `Kv.Key`, the bucket's stream
+settings and `BucketStatus` in `Kv.Bucket`, the bucket-purge
+request/response model in `Kv.Purge`, and the header block each put, create,
+update, delete or purge publishes, including an optional `Nats-TTL`. `Object` holds
 an object's metadata record, the fixed 128 KiB chunk boundary and the digest
 encoding, and it imports nothing. Outside the root import graph sit the object's
 `Meta` and `Chunk` leaves, the three runtime loops, and the three clients:
-`Kv.Client` sequences bucket create, info, update and delete, the mutations, get,
-history, keys enumeration and the watch through a `Host` of bounded
+`Kv.Client` sequences bucket create, info/status, update, purge and delete, the
+mutations with their optional TTL, get and key existence, history, keys and key
+revisions, and the key, pattern and bucket watches through a `Host` of bounded
 request/reply exchanges and bounded pulls, and it drives `Kv.Watch`'s pure watch
-model; `Object.Client` sequences bucket lifecycle, content, links, sealing,
+and key-state model; `Object.Client` sequences bucket lifecycle, content, links, sealing,
 metadata update and the metadata watch through a `Broker` of a request, a
 publish, an acknowledged `publishAck` and a bounded `pullBatch`;
 `Admin.Client` sequences the closed eleven-operation stream and consumer
@@ -942,7 +946,7 @@ dedicated adapter-package broker contract. Flow has no broker contract for its
 external control signal. The exchanges
 observed in the tree are the examples' contract runs:
 `examples/jetstream-echo/`'s three real-broker scenarios, the JetStream KV
-example's ten bucket contracts (KV1–KV10), the object example's eight contracts
+example's thirteen bucket contracts (KV1–KV13), the object example's eight contracts
 (JO3–JO8 and JO1 against a broker; JO2 over a caller-supplied fake), the
 administration example's three stream and consumer contracts (AD1–AD3), the
 service example's four real-broker scenarios (JS1 push completion and
@@ -1027,8 +1031,8 @@ whole, and the workspace gate runs the live steps in the table below.
 | wire, `INFO` and credentials | byte strings, no socket |
 | the machine | scripted byte sequences and effects, no socket and no broker |
 | the pure client model | commands, scripted server bytes, literal deadlines and effects, no socket and no broker; `Nats.Client.Recovery`'s retry, wait, bounded-writer and replay-order decisions are checked the same way, as total functions of configuration and counts (`NatsTest/Recovery.lean`) |
-| the JetStream base layer and runtime | literal JSON, acknowledgement subjects, header blocks, scripted consumer states, scripted fetch receive events, scripted delivery-engine transitions, scripted submit classification and route states, and the three runtime loops over scripted operations and fakes, no socket and no broker (`NatsTest/JetStream/`); the KV, object and administration clients are not driven by this group — the example packages' contracts carry them against a broker or a caller-supplied fake. `Submit` is model-only and the runtime checks do not establish IO completion or settlement |
-| the JetStream KV example | ten contracts (KV1–KV10), each against an isolated `nats-server` v2.15.3 with JetStream enabled and a temporary store directory (`examples/jetstream-kv/scripts/test.sh`, run by `scripts/check.sh` as ten steps): the bucket's returned stream settings and a put's acknowledgement sequence; create-if-absent accepted then refused as the typed conflict; compare-and-update accepted then refused on a stale revision; a bucket watch delivering put, delete and purge in broker order; a key watch filtering another key's publish; history returning a key's revisions and its delete marker; a purge removing older revisions while history keeps its marker; a two-connection live watch over a bucket and a key, ending on a sentinel; keys enumeration excluding delete and purge markers, preserving dotted suffixes, and restoring a key after a later put; and the bucket lifecycle — paged info with per-key counts, history and max-age update, the observed v2.15.3 storage refusal leaving config and data unchanged, and delete. Observations of that build, not delivery guarantees |
+| the JetStream base layer and runtime | literal JSON, acknowledgement subjects, header blocks, scripted consumer states, scripted fetch receive events, scripted delivery-engine transitions, scripted submit classification and route states, and the three runtime loops over scripted operations and fakes, no socket and no broker (`NatsTest/JetStream/`); the KV client's TTL encoding, wildcard-filter grammar, bucket-purge request/response classification, bucket-status projection, key-revision fold and key-existence mapping are checked in this group over deterministic fake hosts, while its live outcomes and the object and administration clients are carried by the example packages' contracts against a broker or a caller-supplied fake. `Submit` is model-only and the runtime checks do not establish IO completion or settlement |
+| the JetStream KV example | thirteen contracts (KV1–KV13), each against an isolated `nats-server` v2.15.3 with JetStream enabled and a temporary store directory (`examples/jetstream-kv/scripts/test.sh`, run by `scripts/check.sh` as thirteen steps): the bucket's returned stream settings and a put's acknowledgement sequence; create-if-absent accepted then refused as the typed conflict; compare-and-update accepted then refused on a stale revision; a bucket watch delivering put, delete and purge in broker order; a key watch filtering another key's publish; history returning a key's revisions and its delete marker; a purge removing older revisions while history keeps its marker; a two-connection live watch over a bucket and a key, ending on a sentinel; keys enumeration excluding delete and purge markers, preserving dotted suffixes, and restoring a key after a later put; and the bucket lifecycle — paged info with per-key counts, history and max-age update, the observed v2.15.3 storage refusal leaving config and data unchanged, and delete; per-entry TTL with the `allow_msg_ttl` permission, immediate read and expiry to no-message while a control key survives; wildcard pattern watches `a.*` and `a.>` matching their keys in stream order and excluding siblings; and bucket purge returning the stored count, erasing both marker kinds while keeping the stream, config and consumer, and leaving keys reading as never written. Observations of that build, not delivery guarantees |
 | the JetStream object example | eight contracts in `examples/jetstream-object/scripts/test.sh`, run by `scripts/check.sh` as eight steps. JO1 stores a 300 KiB object as chunks of 131072, 131072 and 45056 bytes, reads it back with its digest, lists it before deletion and nothing after, and deletes it — chunks removed and metadata tombstoned — against an isolated `nats-server` v2.15.3, with pre-delete controls for both absence detectors. JO3–JO8 also run against that broker: the metadata watch delivering put and delete entries, bucket status/update/delete, object and bucket links, the sealed-bucket put refusal, metadata update preserving chunks and digest, and link-chain get with bucket-link and cycle refusals. JO2 returns the typed purge failure when a delete's chunk purge fails after the tombstone is published, over a caller-supplied fake broker rather than a broker |
 | the JetStream administration example | three contracts (AD1–AD3) in `examples/jetstream-admin/scripts/test.sh`, run by `scripts/check.sh` as three steps plus the build. AD1 creates, inspects, updates and deletes a stream; AD2 creates, inspects and deletes a consumer; AD3 pages the stream and consumer lists and names and confirms a deleted object disappears. Each runs against an isolated `nats-server` v2.15.3 with JetStream enabled and a temporary store. Observations of that build, not delivery guarantees |
 | the JetStream service example | four real-broker scenarios in `examples/jetstream-service/scripts/test.sh`, run by `scripts/check.sh` as four gate steps — JS1 push completion and acknowledgement, JS2 the pull worker's bounded window, JS3 a failed-handler redelivery after a refused result publication, and JS4 the pull server's failure exit — plus JSB1 and JSB2, focused library-caller scenarios that are not gate steps: JSB1 checks the binding's result-before-`+ACK` order for push and pull and its `.term` path, and JSB2 checks the grouped `SUB` and the bounded handler concurrency. Each real-broker run uses an isolated `nats-server` v2.15.3 with JetStream enabled and a temporary store, and JS4 additionally kills its broker with `SIGKILL`. Observations of that build, not delivery guarantees |
@@ -1049,7 +1053,7 @@ websocket listener), and the dispatch driver's `ar` (6), `ha` (5), `hc` (2), `hb
 `reconnect-controls`, the service's `wildcard`, `overlap`, `c2`, `service-without-hp4`, `wconn`, `topology`,
 `handler-publish`, `handler-await` and `handler-http` (`C14`–`C16` in `tests/L4-machine-handler.contract.md`), and the
 focused dispatch selectors are run directly rather than by either gate); this selector summary is partial, and
-`scripts/check.sh:74-124,269-289` carries the gate-driven list; observations of that build and those peers |
+`scripts/check.sh:74-124,275-295` carries the gate-driven list; observations of that build and those peers |
 
 M7 of `packages/transport-leanin/tests/L0-pin-migration.contract.md` pins the
 three sc-http-lean requirements (`http`, `«transport-leanin»` and

@@ -80,11 +80,14 @@ and their witnesses:
   statuses, and the pure receive machine that counts one fetch's batch. Beside
   those values sit the three merged modules: `Nats.JetStream.Get` (the
   `STREAM.MSG.GET` selector, request body and typed response),
-  `Nats.JetStream.Kv` (the key grammar, the bucket mapping and the header block
-  each mutation carries, beside the transport-neutral `Kv.Client` — bucket
-  create, info, update and delete, the put/create-if-absent/compare-and-update/
-  delete/purge mutations, get, history, keys enumeration, and the watch — and
-  the pure `Kv.Watch` model), and `Nats.JetStream.Object` (the metadata record,
+  `Nats.JetStream.Kv` (the key and wildcard-filter grammar, the bucket mapping
+  with `allow_msg_ttl`, the bucket-purge request/response model and the header
+  block each mutation carries, including an optional `Nats-TTL`, beside the
+  transport-neutral `Kv.Client` — bucket create, info/status, update, purge and
+  delete, the put/create-if-absent/compare-and-update/delete/purge mutations,
+  get and key existence, history, keys and key revisions, and the key, pattern
+  and bucket watch — and the pure `Kv.Watch` model with its key state), and
+  `Nats.JetStream.Object` (the metadata record,
   chunk layout and digest, beside `Object.Meta`, `Object.Chunk` and the
   transport-neutral `Object.Client` — bucket create, status, update, seal and
   delete, put, get, list and delete, object and bucket links, metadata update,
@@ -389,7 +392,7 @@ The core observes no broker; the listed broker evidence is limited to a local
 `nats-server` v2.15.3. The JetStream exchanges observed here are
 `examples/jetstream-echo/`'s three real-broker scenarios (the round trip,
 terminal malformed work, and a failed echo publication recovered by redelivery),
-`examples/jetstream-kv/`'s ten bucket contracts (KV1–KV10),
+`examples/jetstream-kv/`'s thirteen bucket contracts (KV1–KV13),
 `examples/jetstream-object/`'s eight object contracts (JO1 and JO3–JO8 against a
 broker; JO2 over a caller-supplied fake), `examples/jetstream-admin/`'s three
 administration contracts (AD1–AD3), and
@@ -431,8 +434,8 @@ contract and lifecycle results, fifteen the wildcard-routing model's, eight the
 message-ownership results of the receive and hand-over path, six the carrier-TLS
 handshake results, four the wildcard-cover results, four the JetStream consumer
 model's, one the fetch receiver's batch bound, and one the delivery engine's
-pending-set invariant and exact-settlement rule — and `nats-test` runs 472
-checks, 176 of them in the JetStream group. The six JetStream names are registered at
+pending-set invariant and exact-settlement rule — and `nats-test` runs 485
+checks, 189 of them in the JetStream group. The six JetStream names are registered at
 `Nats/JetStream/Invariants.lean:21-27`; the delivery theorem also has an audit
 beside its own model (`Nats/JetStream/Invariants/Delivery.lean:947-948`), so a
 build reports it twice while the 164 counts it once. None of the six uses
@@ -441,7 +444,7 @@ the default `Nats` build, so a broken proof fails `lake build`.
 The test library and the test executable are default targets, so `lake build`
 also compiles the checks, but it does not run them: a check whose assertion
 fails is reported when `nats-test` runs, which `scripts/packages-build.sh` and
-`nix flake check` make it do. Those 472 checks cover the protocol, the machine,
+`nix flake check` make it do. Those 485 checks cover the protocol, the machine,
 the client model (including the 19 header checks with the builder and merge
 helpers), the recovery policy, the auth handshake and the service model,
 and the JetStream group's seventeen run modules (eighteen imports including the
@@ -453,9 +456,9 @@ blocks and payloads, and each audited service result also has a witness beside i
 The KV, object and administration clients are not among them: their LeanIn
 bridges are built and exercised by the example packages' contracts, which run
 against a broker or a caller-supplied fake.
-The 472 and 176 figures are the rebuilt runner's tally
+The 485 and 189 figures are the rebuilt runner's tally
 (`nix develop -c lake build nats-test`, then
-`nix develop -c .lake/build/bin/nats-test`: `472 checks passed`), and the
+`nix develop -c .lake/build/bin/nats-test`: `485 checks passed`), and the
 JetStream subtotal is the sum of that group's seventeen check modules; the 164
 names are counted from the four `#assert_core_axioms` registration files rather
 than read from a build summary, and `code_map/boundaries.md` prints the counting
@@ -496,7 +499,7 @@ drivers and default selectors, `packages/auth/scripts/test.sh` (pure and live),
 the auth-nkey pure checks, flow contract and live script, the echo and JetStream
 echo builds, the JetStream echo's three live scenarios — the round trip,
 terminal malformed work, and a failed echo publication recovered by redelivery
-— the JetStream KV example's ten contracts (KV1–KV10), the object example's
+— the JetStream KV example's thirteen contracts (KV1–KV13), the object example's
 eight (JO1 and JO3–JO8 against an isolated broker, JO2 over a caller-supplied
 fake), the administration example's build and three contracts (AD1–AD3), the
 service example's build and four live scenarios (JS1 push completion and
@@ -604,7 +607,7 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 | `docs/architecture.md` | the layering: pure protocol core, protocol machine, pure client model, one package per dependency boundary |
 | `examples/echo/` | a runnable echo service and client: a complete service — its contract, handler and proof — served over the LeanIn transport |
 | `examples/jetstream-echo/` | a runnable worker and client over a JetStream stream and durable pull consumer: the client submits work with its reply inbox in the payload, the worker echoes there and acknowledges the delivery. Its `scripts/test.sh` runs the round trip by default and the terminal-malformed-work and failed-publication contracts by selector, each against an isolated `nats-server` v2.15.3 with JetStream enabled; its non-default `jetstream-echo-fault-server` is the same worker with a first echo publication that fails, so the redelivery is observable |
-| `examples/jetstream-kv/` | the LeanIn host for the core KV client and ten live contracts: put/get/delete, create-if-absent, compare-and-update, the bucket and key watches in order, history, purge with its marker, a two-connection live watch, keys enumeration, and bucket info/update/storage-refusal/delete. Its `scripts/test.sh` runs one scenario per selector (KV1–KV10), each against an isolated `nats-server` v2.15.3 with JetStream enabled; see `examples/jetstream-kv/README.md` |
+| `examples/jetstream-kv/` | the LeanIn host for the core KV client and thirteen live contracts: put/get/delete, create-if-absent, compare-and-update, the bucket and key watches in order, history, key purge with its marker, a two-connection live watch, keys enumeration, bucket info/update/storage-refusal/delete, per-entry TTL, wildcard pattern watches, and bucket purge with its tombstone policy. Its `scripts/test.sh` runs one scenario per selector (KV1–KV13), each against an isolated `nats-server` v2.15.3 with JetStream enabled; see `examples/jetstream-kv/README.md` |
 | `examples/jetstream-object/` | the LeanIn adapter for the core object client and eight contracts: the multi-chunk lifecycle (JO1), a delete whose chunk purge fails after the tombstone (JO2, over a caller-supplied fake), the metadata watch (JO3), bucket lifecycle (JO4), links (JO5), seal refusal (JO6), metadata update (JO7), and link-chain get with bucket-link and cycle refusals (JO8). Its `scripts/test.sh` runs one contract per selector; see `examples/jetstream-object/README.md` |
 | `examples/jetstream-admin/` | the LeanIn host for the transport-neutral administration client and three contracts: stream create/info/update/delete (AD1), consumer create/info/delete (AD2), and the stream/consumer list and names pages (AD3), each against an isolated `nats-server` v2.15.3 with JetStream enabled; see `examples/jetstream-admin/README.md` |
 | `examples/jetstream-service/` | a caller, two workers and the service binding over one JetStream stream and two durable consumers: the push server runs `Nats.JetStream.Service`'s push mode over `Runtime.Push`, the pull server runs its pull mode over the completion-paced `Nats.JetStream.Runtime.Pull`, and the binding publishes the handler's result before that delivery's settlement, while the caller submits with `Nats.JetStream.Submit` over the LeanIn submit adapter. Its `scripts/test.sh` runs one real-broker scenario per gate selector (JS1 push completion and acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4 pull failure exit), each against an isolated `nats-server` v2.15.3 with JetStream enabled, except that JS4 kills its broker with `SIGKILL`; JSB1 (binding result-before-settlement) and JSB2 (grouped and bounded push) are focused library-caller scenarios and not gate steps; see `examples/jetstream-service/README.md` |
@@ -948,7 +951,7 @@ the later ones build on the earlier ones.
    and ported, TLS7 is ported to the service driver, and TLS8/9 are ported with
    the `.transport` nested-cause category rename. The repository's
    `scripts/check.sh` builds its five contract drivers and runs a partial
-   selector list (full list: `scripts/check.sh:74-124,269-289`), keeping those
+   selector list (full list: `scripts/check.sh:74-124,275-295`), keeping those
    TLS and `wss://` selectors in the slow set. The channel driver's WebSocket
    adapter contracts are `ws3` and the eight `ws18`–`ws25` contracts (focused,
    run by name; `ws23`, `ws24` and `ws25` stay outside the default gate counts)
@@ -998,7 +1001,7 @@ concrete transport. The listed broker evidence is limited to a local
 exchanges observed
 are `examples/jetstream-echo/`'s three real-broker scenarios (the round trip,
 terminal malformed work, and a failed echo publication recovered by redelivery),
-`examples/jetstream-kv/`'s ten bucket contracts (KV1–KV10),
+`examples/jetstream-kv/`'s thirteen bucket contracts (KV1–KV13),
 `examples/jetstream-object/`'s eight object contracts (JO1 and JO3–JO8 against a
 broker; JO2 over a caller-supplied fake), `examples/jetstream-admin/`'s three
 administration contracts (AD1–AD3), and
