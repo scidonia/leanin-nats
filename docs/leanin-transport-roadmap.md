@@ -3,11 +3,11 @@
 > **Historical record.** This page records the package's roadmap and decisions
 > as they were written; it is not a current-state description. The repository
 > now pins LeanIn v0.34.0 at `49e73fd50da0d53ab2f9dbf07b659b24ef84397d` and
-> `sc-http-lean` v0.28.0 at `bf55551a257b6e5f16b24fe1b19098efdf725bb9`, with
-> the directly required `sc_tls` v0.8.0 at
-> `766d720d0cc55416b634772b192f807265c2e6c2`; the package's own `Tls.lean`
+> `sc-http-lean` v0.29.0 at `b3e08795ea06af0ec02ef3d3d0487270b57b829f`, with
+> the directly required `sc_tls` v0.9.0 at
+> `d6496a88f9a08288b9fb418a40144095175deb86`; the package's own `Tls.lean`
 > drives that session's OpenSSL bridge, and its current adopted-versus-preserved
-> accounting is in `packages/transport-leanin/README.md`. The earlier pins (`v0.9.2` at
+> accounting is in `packages/transport-leanin/README.md`. The pin moves are compile-cone source-compatible with no source migration; sc-http-lean v0.29.0's H2 non-retaining client streaming (#240, `retainBody := false`), adaptive HTTPS `.negotiate` ALPN backend (#241) and server-side TLS (#238, `packages/http-server-leanin`), and sc_tls v0.9.0's `Tls.Server` server-mode record session, are available and not adopted, deferred migrations. The earlier pins (`v0.9.2` at
 > `10f532be87525381cd681fff1012ebaab7b8757b`, `v0.9.1`, `b365502`, `be15e0f`,
 > `a8e1252`) and the `leanintls` wording below are the earlier record.
 > Current interface,
@@ -23,7 +23,7 @@
 > entries below are kept as history. The current WebSocket connection layer is
 > sc-http-lean's `WebSocketLeanin` (`packages/websocket-leanin` over
 > `packages/transport-leanin`) at pinned rev
-> `bf55551a257b6e5f16b24fe1b19098efdf725bb9`; it owns the dial through
+> `b3e08795ea06af0ec02ef3d3d0487270b57b829f`; it owns the dial through
 > `TransportLeanin`, the HTTP Upgrade, the RFC 6455 frame/message pump and the
 > Socket-pattern view, with its contracts in `Http/WebSocket/*`,
 > `packages/websocket-leanin/check/*` and `tests/websocket/*`. The package's thin

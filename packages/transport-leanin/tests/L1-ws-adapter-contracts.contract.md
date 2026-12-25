@@ -79,7 +79,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   length; the peer's parsed binary frames number exactly four, all FIN-set
   binary frames, carry a total payload equal to the sum of the four buffers,
   and each caller buffer appears in exactly one parsed frame's payload.
-- **Why:** the pinned `WebSocketLeanin` v0.28.0 client admits writes through one
+- **Why:** the pinned `WebSocketLeanin` v0.29.0 client admits writes through one
   per-connection send mailbox and an ordered serialized write slot; the adapter
   routes every `write`, `sendBinary` and `flush` through that one mailbox and
   holds its write-operation lock across the whole of each operation (enqueue
@@ -116,7 +116,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   adapter default leaves its `Config.closeTimeout` at `none` (preserving the
   unbounded wait while exposing the field for callers to configure a bounded
   budget) and adds no local timer beyond the existing close exchange.
-- **Why:** pinned `WebSocketLeanin` v0.28.0 still refuses close admission with
+- **Why:** pinned `WebSocketLeanin` v0.29.0 still refuses close admission with
   `.busy` while a read is active, so starting a close while a read is parked
   must stop that read and wait for its settlement before writing the Close
   frame; the adapter default leaves `Config.closeTimeout` at `none` while

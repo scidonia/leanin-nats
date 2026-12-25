@@ -3,28 +3,30 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    # The `sc-http-lean` v0.28.0 release commit (bf55551a, the merge commit the
-    # annotated tag `d686161ad1564aa7f8488767d2a46011c7b78417` dereferences to)
-    # supplies the root `http` package and the sibling `«transport-leanin»` and
-    # `«websocket-leanin»` sub-packages that carry the WebSocket connection
+    # The `sc-http-lean` v0.29.0 release commit (b3e08795, the peeled commit
+    # the annotated tag `8d976b36ebe74de3d1b070fb1168aefa09baea40` dereferences
+    # to) supplies the root `http` package and the sibling `«transport-leanin»`
+    # and `«websocket-leanin»` sub-packages that carry the WebSocket connection
     # layer (`WebSocketLeanin`) over the LeanIn carrier. It is a plain source
     # tree (no flake) so the sandbox check can place the whole tree at the path
     # Lake is told to use, without a network fetch.
     sc-http-lean = {
-      url = "github:scidonia/sc-http-lean/bf55551a257b6e5f16b24fe1b19098efdf725bb9";
+      url = "github:scidonia/sc-http-lean/b3e08795ea06af0ec02ef3d3d0487270b57b829f";
       flake = false;
     };
     # The verified TLS session the LeanIn carrier uses: the shared `sc_tls`
-    # v0.8.0 at the commit the tag dereferences to. A plain source tree (no
-    # flake), so the offline check can place it at each root's override path.
-    sc-tls-lean-v08 = {
-      url = "github:scidonia/sc-tls-lean/766d720d0cc55416b634772b192f807265c2e6c2";
+    # v0.9.0 at the peeled commit the annotated tag
+    # `784ccd30a9c99d6d81b90dce89d148e4ee5d7503` dereferences to. A plain
+    # source tree (no flake), so the offline check can place it at each root's
+    # override path.
+    sc-tls-lean-v09 = {
+      url = "github:scidonia/sc-tls-lean/d6496a88f9a08288b9fb418a40144095175deb86";
       flake = false;
     };
     # The LeanIn runtime, pinned to the v0.34.0 release commit. LeanIn v0.34.0
     # declares no `sc_tls` dependency of its own; `packages/transport-leanin`
-    # therefore declares `sc_tls` v0.8.0 directly, at the revision
-    # `sc-tls-lean-v08` above names. LeanIn v0.34.0 splits its core into the
+    # therefore declares `sc_tls` v0.9.0 directly, at the revision
+    # `sc-tls-lean-v09` above names. LeanIn v0.34.0 splits its core into the
     # package-relative `leanin-core` package, which resolves as an inherited
     # path package under the staged `leanin` tree. This root-flake input is a
     # separate declaration from the package's Lake dependency, and its revision
@@ -38,7 +40,7 @@
   };
 
   outputs =
-    { self, nixpkgs, sc-http-lean, sc-tls-lean-v08, leanin }:
+    { self, nixpkgs, sc-http-lean, sc-tls-lean-v09, leanin }:
     let
       lib = nixpkgs.lib;
       # aarch64-linux is deliberately absent: nixpkgs builds Lean from source
@@ -52,7 +54,7 @@
       # `lean-toolchain` names the same version, so a `lake` invocation inside
       # the shell never has to fetch a toolchain of its own. The core has no
       # Lake dependencies; `packages/transport-leanin` declares the shared
-      # `sc_tls` v0.8.0 session, whose OpenSSL bridge this shell's compiler and
+      # `sc_tls` v0.9.0 session, whose OpenSSL bridge this shell's compiler and
       # OpenSSL build, and also declares `http`, `«transport-leanin»`,
       # `«websocket-leanin»` (the three packages of the pinned `sc-http-lean`
       # tree) and `leanin` as git dependencies: outside Nix, a `lake`
@@ -157,7 +159,7 @@
                    "$leanin_packages/leanin" "$leanin_packages/sc_tls"
             cp -r ${sc-http-lean} "$leanin_packages/sc-http-lean"
             cp -r ${leanin} "$leanin_packages/leanin"
-            cp -r ${sc-tls-lean-v08} "$leanin_packages/sc_tls"
+            cp -r ${sc-tls-lean-v09} "$leanin_packages/sc_tls"
             chmod -R u+w "$leanin_packages/sc-http-lean" \
                          "$leanin_packages/leanin" "$leanin_packages/sc_tls"
             cat > src/packages/transport-leanin/.lake/package-overrides.json <<'EOF'
@@ -218,7 +220,7 @@
                      "$root/.lake/packages/leanin" "$root/.lake/packages/sc_tls"
               cp -r ${sc-http-lean} "$root/.lake/packages/sc-http-lean"
               cp -r ${leanin} "$root/.lake/packages/leanin"
-              cp -r ${sc-tls-lean-v08} "$root/.lake/packages/sc_tls"
+              cp -r ${sc-tls-lean-v09} "$root/.lake/packages/sc_tls"
               chmod -R u+w "$root/.lake/packages/sc-http-lean" \
                            "$root/.lake/packages/leanin" \
                            "$root/.lake/packages/sc_tls"

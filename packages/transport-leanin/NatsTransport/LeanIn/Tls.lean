@@ -25,7 +25,7 @@ that arrived after it on the same read, before any TLS byte is produced. That ke
 one connection — the greeting is read from the handle the handshake then uses. `start`, `readPreface` and
 `readPrefaceUntil` are the unchanged `LeanIn.Net.Tcp.PinnedClient` wrappers over `PinnedClient.transport`.
 
-This module is the package's whole TLS boundary. It drives `sc_tls` v0.8.0 directly; nothing here imports or
+This module is the package's whole TLS boundary. It drives `sc_tls` v0.9.0 directly; nothing here imports or
 re-exports the LeanIn TLS adapter. `Tls.Session` keeps its public API and session behavior; `Tls.Handshake` is
 available from the package and not adopted by this module.
 

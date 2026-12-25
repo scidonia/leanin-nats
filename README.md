@@ -232,9 +232,9 @@ loop and `closeLock` then `writeLock` for close/abort, reads through
 orders close stop-read → await settlement → `Socket.close`, and refuses text
 frames on the binary route as non-fatal `.protocol`. The
 direct-TLS route's decisions are the package's `Tls.lean` over the directly
-required `sc_tls` v0.8.0 session's OpenSSL bridge, and `wss://` passes its
+required `sc_tls` v0.9.0 session's OpenSSL bridge, and `wss://` passes its
 `caFile` into `WebSocketLeanin`/`TransportLeanin`, which drives the same shared
-`sc_tls` v0.8.0 session; no carrier keeps a second OpenSSL bridge.
+`sc_tls` v0.9.0 session; no carrier keeps a second OpenSSL bridge.
 Each NATS-using worker owns one connection: `Connection.startOn` starts it on
 that worker's executor (`tcp`/`tls` through `Runtime.connectPinned`, `ws`/`wss`
 through the worker-lane compiled owner/reader machines with a pinned
@@ -538,12 +538,16 @@ source (including the new ws/wss anchors and the old bridge setup's absence).
 The former `hoff-source` and `cleanup-fault` dispatch selectors are not part of the driver.
 The dependency contract `packages/transport-leanin/tests/L0-pin-migration.contract.md`
 M7 pins the three sc-http-lean requirements (at rev
-`bf55551a257b6e5f16b24fe1b19098efdf725bb9`, resolving the v0.28.0 release;
+`b3e08795ea06af0ec02ef3d3d0487270b57b829f`, resolving the v0.29.0 release;
 `flake.lock` node read-back holds `narHash`
-`sha256-4GKDoPuUzmyiqP5mpG/qNJYfFQETGcMAftVpjo8JNWI=` and `lastModified`
-`1798102434`, the three Lake requirements carry that rev as `rev`/`inputRev`,
+`sha256-7aCe5oUtkRWTzvbo6P0Ay10dWgZiLVqSNXF4OmvgKgM=` and `lastModified`
+`1798153503`, the three Lake requirements carry that rev as `rev`/`inputRev`,
 and the package and eleven example manifests inherit the same three entries)
-plus `leanin` and `sc_tls`, the
+plus `leanin` and `sc_tls` (v0.9.0 at
+`d6496a88f9a08288b9fb418a40144095175deb86`; `flake.lock` node read-back
+`narHash` `sha256-oKPMT2TZASCy22XdjVZKJT50BmMJaFegE943k+SwqGA=` and
+`lastModified` `1798128037`), the renamed flake input and staging
+`sc-tls-lean-v09`, the
 package and eleven example manifests, both `flake.nix` `package-overrides.json`
 blocks and the `stage_leanin_deps` destinations; M2–M5 retain their selector
 accounting and the focused `ws3`/`ws18`–`ws25` selectors (`ws23`, `ws24` and
@@ -579,7 +583,7 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 
 | Path | Contents |
 | --- | --- |
-| `flake.nix`, `flake.lock` | Lean 4.35.0 from nixpkgs, a C compiler, OpenSSL for the auth-nkey signer bridge and the directly required `sc_tls` v0.8.0 OpenSSL bridge, libuv for LeanIn's `netuv`, `nats-server` and `natscli` for the transport broker checks and the live auth checks, and the three pinned source inputs — `sc-http-lean` v0.28.0 at `bf55551a257b6e5f16b24fe1b19098efdf725bb9` (`flake.lock` `narHash` `sha256-4GKDoPuUzmyiqP5mpG/qNJYfFQETGcMAftVpjo8JNWI=`, `lastModified` `1798102434`), the `sc-tls-lean-v08` source (`sc_tls` v0.8.0 at `766d720d0cc55416b634772b192f807265c2e6c2`) and `leanin` v0.34.0 at `49e73fd50da0d53ab2f9dbf07b659b24ef84397d` |
+| `flake.nix`, `flake.lock` | Lean 4.35.0 from nixpkgs, a C compiler, OpenSSL for the auth-nkey signer bridge and the directly required `sc_tls` v0.9.0 OpenSSL bridge, libuv for LeanIn's `netuv`, `nats-server` and `natscli` for the transport broker checks and the live auth checks, and the three pinned source inputs — `sc-http-lean` v0.29.0 at `b3e08795ea06af0ec02ef3d3d0487270b57b829f` (`flake.lock` `narHash` `sha256-7aCe5oUtkRWTzvbo6P0Ay10dWgZiLVqSNXF4OmvgKgM=`, `lastModified` `1798153503`), the `sc-tls-lean-v09` source (`sc_tls` v0.9.0 at `d6496a88f9a08288b9fb418a40144095175deb86`; `flake.lock` `narHash` `sha256-oKPMT2TZASCy22XdjVZKJT50BmMJaFegE943k+SwqGA=`, `lastModified` `1798128037`) and `leanin` v0.34.0 at `49e73fd50da0d53ab2f9dbf07b659b24ef84397d` |
 | `lakefile.toml` | package `leanin-nats`: library `Nats`, test library `NatsTest`, executable `nats-test` |
 | `Nats/Wire.lean` | the protocol's byte format: `ClientCommand` encoding, the reference `ServerMessage` decoder, the view decoder and the grown receive buffer |
 | `Nats/Info.lean` | the `INFO` options object: nonce, payload limit, protocol generation, and the flags a client refuses to ignore |
@@ -595,7 +599,7 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 | `Nats/Service/` | the responder side: the contract, the handler whose `respond` work is `IO` and returns its answer with its proof, the pure responder session with its state invariants and total transition, the service gate blocks, and `Micro` — the ADR-32 discovery surface `$SRV.PING`/`INFO`/`STATS` with its endpoint counters, outside `Nats.lean` and with no gated result |
 | `Nats/Service/Runtime.lean` | the transport-neutral responder runtime: the explicit transport operations and serving loops for a transport that supplies them; no package currently imports it, and it is not imported by `Nats.lean` |
 | `NatsTest/` | the checks and their harness; `NatsTest/Main.lean` is the executable's entry point |
-| `packages/` | one Lake package per dependency boundary: `auth` (token/user-password), `auth-nkey` (NKey, seeded JWT and bearer JWT via OpenSSL), and `leanin-nats-transport` — the transport boundary, carrying all four schemes over LeanIn v0.34.0's pinned TCP carrier (with its core inherited as the `leanin-core` package), its own `Tls.lean` over the directly required `sc_tls` v0.8.0 session's OpenSSL bridge, and sc-http-lean v0.28.0's `WebSocketLeanin` (`http`, `«transport-leanin»` and `«websocket-leanin»` sub-package requirements at `bf55551a…`) for the WebSocket dial, Upgrade, RFC 6455 pump and Socket view; its two libraries set `precompileModules := true` for LeanIn's `@[extern]` opaques and carry umbrella root modules for the lib-level dynlib plugin initializers precompiled consumers load; see `packages/README.md` |
+| `packages/` | one Lake package per dependency boundary: `auth` (token/user-password), `auth-nkey` (NKey, seeded JWT and bearer JWT via OpenSSL), and `leanin-nats-transport` — the transport boundary, carrying all four schemes over LeanIn v0.34.0's pinned TCP carrier (with its core inherited as the `leanin-core` package), its own `Tls.lean` over the directly required `sc_tls` v0.9.0 session's OpenSSL bridge, and sc-http-lean v0.29.0's `WebSocketLeanin` (`http`, `«transport-leanin»` and `«websocket-leanin»` sub-package requirements at `b3e08795…`) for the WebSocket dial, Upgrade, RFC 6455 pump and Socket view; its two libraries set `precompileModules := true` for LeanIn's `@[extern]` opaques and carry umbrella root modules for the lib-level dynlib plugin initializers precompiled consumers load; see `packages/README.md` |
 | `code_map/` | the module, proof and boundary maps for the code in the tree |
 | `docs/architecture.md` | the layering: pure protocol core, protocol machine, pure client model, one package per dependency boundary |
 | `examples/echo/` | a runnable echo service and client: a complete service — its contract, handler and proof — served over the LeanIn transport |
@@ -827,7 +831,7 @@ the later ones build on the earlier ones.
    `noResponders` on the server's status-503 header, and a request a live
    subscriber receives but does not answer still settles as `timeout`. The
    direct-TLS route reads the server's plaintext `INFO` first, upgrades the same
-   socket through the package's `Tls.lean` over the shared `sc_tls` v0.8.0
+   socket through the package's `Tls.lean` over the shared `sc_tls` v0.9.0
    session, and only then sends `CONNECT` with `tls_required:true`. The client
    retries an established loss and replays retained subscriptions before the
    publications it accepted while offline, bounded by its reconnect
@@ -859,17 +863,20 @@ the later ones build on the earlier ones.
    supplying only a carrier, plus verified direct `tls://`, are all carried by
    `packages/transport-leanin`. It builds over LeanIn's TCP carrier, pinned to
    the `v0.34.0` release (`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`), with its
-   own `Tls.lean` over the directly required `sc_tls` v0.8.0 session for direct
+   own `Tls.lean` over the directly required `sc_tls` v0.9.0 session for direct
    `tls://`, and `wss://` passes its `caFile` to sc-http-lean's
-   `TransportLeanin`, which drives the same shared `sc_tls` v0.8.0 session; its
+   `TransportLeanin`, which drives the same shared `sc_tls` v0.9.0 session
+   (`flake.lock` reads back `narHash`
+   `sha256-oKPMT2TZASCy22XdjVZKJT50BmMJaFegE943k+SwqGA=`, `lastModified`
+   `1798128037`); its
    WebSocket connection layer is sc-http-lean
-   v0.28.0's `WebSocketLeanin` (`packages/websocket-leanin` over
+   v0.29.0's `WebSocketLeanin` (`packages/websocket-leanin` over
    `packages/transport-leanin`), required at rev
-   `bf55551a257b6e5f16b24fe1b19098efdf725bb9` together with the root `http`
+   `b3e08795ea06af0ec02ef3d3d0487270b57b829f` together with the root `http`
    package as `http`, `«transport-leanin»` and `«websocket-leanin»`
    (`flake.lock` reads back `narHash`
-   `sha256-4GKDoPuUzmyiqP5mpG/qNJYfFQETGcMAftVpjo8JNWI=`, `lastModified`
-   `1798102434`; the three Lake requirements and the package and eleven
+   `sha256-7aCe5oUtkRWTzvbo6P0Ay10dWgZiLVqSNXF4OmvgKgM=`, `lastModified`
+   `1798153503`; the three Lake requirements and the package and eleven
    example manifests carry the same rev/inputRev). Its two
    libraries set `precompileModules := true` because LeanIn's module files carry
    `@[extern]` opaques resolved only through precompilation, and their umbrella
@@ -888,7 +895,7 @@ the later ones build on the earlier ones.
    The adapter's `Channel` reads stay message-level while its writes use the
    view, and the engine's `ws`/`wss` channel uses the view for reads; mixing the
    adapter's message-level and view reads is unsupported because the view's
-   retained suffix is not drained by `recv`/`recv?`. Pinned v0.28.0 supplies
+   retained suffix is not drained by `recv`/`recv?`. Pinned v0.29.0 supplies
    write admission, close fencing and `Config.closeTimeout` plus the
    `Http.WebSocket.Session` core and W3's additive client surface: the adapter
    adopts one send mailbox per connection (`openMailbox`, `offer`,
@@ -914,7 +921,17 @@ the later ones build on the earlier ones.
    constructor, close-after-local-close TLS truncation is treated as
    peer-terminated release, and an observed peer Close or abrupt view end is
    ordinary end of stream for NATS reconnect while malformed frames stay
-   protocol failures. The WebSocket RFC 6455 contracts belong to sc-http-lean
+   protocol failures. Both pin moves are compile-cone source-compatible with no
+   source migration and no compatibility shim: `WebSocketLeanin` and
+   `TransportLeanin.Config`/`Error` are unchanged, as is the client
+   `Tls.Session`/`Tls.Config`/`Tls.Error`/`Tls.Handshake` API. Available and
+   not adopted, deferred migrations: sc-http-lean v0.29.0's H2 non-retaining
+   client streaming (#240, `TransportLeanin` client streaming with
+   `retainBody := false`), adaptive HTTPS `.negotiate` ALPN backend (#241) and
+   server-side TLS (#238, `packages/http-server-leanin`), and sc_tls v0.9.0's
+   `Tls.Server` server-mode record session (`AlpnPolicy`, `Config`, `Error`,
+   opaque `Context`/`Session` and their operations, re-exported by `Tls`).
+   The WebSocket RFC 6455 contracts belong to sc-http-lean
    (`Http/WebSocket/*`, `packages/websocket-leanin/check/*`,
    `tests/websocket/*`); the NATS-visible adapter contracts are `ws1`, `ws2`,
    `ws4`, `ws18`–`ws25` (`ws23`/`ws24`/`ws25` focused non-default), `wsf`,

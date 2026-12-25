@@ -98,7 +98,7 @@ later public read that claims it resumes the same send before reading another
 frame.
 
 Trust, certificate verification and the host-name decision are the package
-TLS adapter's over `sc_tls` v0.8.0: this module passes the endpoint's host and
+TLS adapter's over `sc_tls` v0.9.0: this module passes the endpoint's host and
 the adapter's `Config` through unchanged and adds no policy of its own. There is
 no setting that skips verification.
 
