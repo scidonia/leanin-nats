@@ -25,6 +25,13 @@
   stream-name grammar to `KV_<bucket>` and its subject-token grammar to the
   bucket token in `$KV.<bucket>.>`.  This model maps the name and leaves that
   naming decision to the caller.
+
+  A bucket's `BucketInfo` is the bounded paged `STREAM.INFO` read, and
+  `BucketInfo.status` projects it into a `BucketStatus`: the stream's message
+  count, byte count and last sequence, its configured history depth
+  (`max_msgs_per_subject`, preserving the `-1` unlimited sentinel) and the
+  per-subject counts.  The projection performs no exchange, and the underlying
+  info remains a sequence of exchanges rather than an atomic snapshot.
 -/
 import Nats.JetStream.Api.Stream
 import Nats.JetStream.Types
@@ -95,15 +102,56 @@ carrying the number of messages the stream holds for it, in page order and
 within each page in the order the parsed object exposes.  A stream with no
 matching subjects has an empty array.
 
-The two members are not an atomic snapshot: `stream` describes the first page's
-exchange while `subjects` spans later exchanges, so a concurrent write, delete
-or retention eviction can change the counts between them. -/
+  The two members are not an atomic snapshot: `stream` describes the first page's
+  exchange while `subjects` spans later exchanges, so a concurrent write, delete
+  or retention eviction can change the counts between them. -/
 structure BucketInfo where
   /-- The first filtered page's shared typed stream-info response. -/
   stream : Api.Stream.StreamInfoResponse
   /-- The messages held per subject across the filtered pages; empty when none. -/
   subjects : Array (String × Nat)
   deriving Repr, DecidableEq, BEq
+
+/-- A bucket's status: the message totals, configured history depth, last stream
+sequence and per-key message counts.
+
+`history` is the server's `max_msgs_per_subject` as a signed `Int`, so the
+server's `-1` unlimited sentinel is preserved rather than wrapped into `Nat`.
+`subjects` is the per-subject message breakdown across the filtered
+`STREAM.INFO` pages, in page order. -/
+structure BucketStatus where
+  /-- How many messages the stream holds. -/
+  messages : Nat
+  /-- How many bytes those messages occupy. -/
+  bytes : Nat
+  /-- The revisions kept per key's subject: `max_msgs_per_subject`, with `-1`
+  meaning unlimited. -/
+  history : Int
+  /-- The stream sequence of the last stored message. -/
+  lastSeq : Nat
+  /-- The messages held per subject; empty when none. -/
+  subjects : Array (String × Nat)
+  deriving Repr, DecidableEq, BEq
+
+namespace BucketInfo
+
+/-- Project a bucket description into its status.
+
+Each status field is read from the matching member of `info`: `messages`,
+`bytes` and `lastSeq` from the stream's state, `history` from the stream's
+configured `max_msgs_per_subject` (preserving its signed value, including the
+`-1` unlimited sentinel), and `subjects` from the accumulated per-subject
+counts.  This is a projection over the one `BucketInfo` value; it performs no
+exchange, and the underlying info remains a bounded sequence of filtered,
+offset-paged reads that is not an atomic snapshot. -/
+def status (info : BucketInfo) : BucketStatus :=
+  { messages := info.stream.state.messages
+    bytes := info.stream.state.bytes
+    history := info.stream.config.max_msgs_per_subject
+    lastSeq := info.stream.state.last_seq
+    subjects := info.subjects }
+
+end BucketInfo
 
 namespace BucketConfig
 

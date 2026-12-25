@@ -19,11 +19,16 @@
   does not invent one.
 
   `Handle` is the consumer a watch owns: the stream, the consumer's name, the
-  target and the stream sequence the consumer starts at.  The module is pure —
+  target and the stream sequence the consumer starts at.  The module also holds
+  the pure key reduction and key-state fold a bucket enumeration shares: an
+  entry's delivered subject is reduced to its key against a bucket, and a
+  delivery-order fold records each key's latest `(revision, kind)` so live key
+  names and live revisions are projections of that state.  The module is pure —
   it holds no IO and imports no client and no transport — so a client
   classifies a delivery into these values and a caller reads them without a
   socket.
 -/
+import Std.Data.HashMap
 import Nats.Headers
 import Nats.JetStream.Kv
 
@@ -123,6 +128,81 @@ structure Entry where
   /-- The operation the entry reports. -/
   kind : Kind
   deriving Repr, BEq
+
+namespace Entry
+
+/-- The key a delivered bucket subject names.
+
+The bucket's `$KV.<bucket>.` prefix is removed and the remainder must be a KV
+key, so a dotted key keeps its suffix unchanged.  A subject outside the
+bucket's filter and a suffix the key grammar refuses are malformed deliveries
+rather than key names. -/
+def key? (entry : Entry) (bucket : String) : Except String String := do
+  let bucketPrefix := Key.subjectPrefix bucket
+  if !entry.subject.startsWith bucketPrefix then
+    throw s!"a delivered subject {repr entry.subject} is outside the bucket's \
+      {repr (Key.subjectFilter bucket)} filter"
+  let key := (entry.subject.drop bucketPrefix.length).toString
+  if !Key.valid key then
+    throw s!"a delivered subject {repr entry.subject} carries {repr key} after \
+      {repr bucketPrefix}, which is not a valid KV key: a key is nonempty, uses only \
+      ASCII letters, digits, '-', '_', '=', '.' and '/', does not begin or end \
+      with '.', and does not contain two adjacent periods"
+  pure key
+
+end Entry
+
+/-! ## Key state -/
+
+/-- A key's latest retained operation in delivery order.
+
+`revision` is the stream sequence of that operation, so a live key's latest put
+sequence is its revision, and `kind` is whether the latest operation was a put,
+a delete or a purge.  A key is live only when its latest operation is a put. -/
+structure KeyState where
+  /-- The stream sequence of the key's latest retained operation. -/
+  revision : Nat
+  /-- The kind of the key's latest retained operation. -/
+  kind : Kind
+  deriving Repr, DecidableEq, BEq
+
+namespace KeyState
+
+/-- The latest retained operation per key, keyed by the key's name. -/
+abbrev Map := Std.HashMap String KeyState
+
+/-- Record one delivery as a key's latest retained operation, replacing the
+key's earlier state.  Deliveries arrive in stream sequence order, so the later
+delivery's `(revision, kind)` is the key's latest. -/
+def step (state : Map) (key : String) (revision : Nat) (kind : Kind) : Map :=
+  state.insert key { revision := revision, kind := kind }
+
+/-- Record one delivered entry under its bucket key, refusing a subject that
+does not name a valid key of the bucket. -/
+def add (bucket : String) (state : Map) (entry : Entry) : Except String Map := do
+  let key ← entry.key? bucket
+  pure (step state key entry.streamSeq entry.kind)
+
+/-- Fold entries in delivery order into the per-key latest state.  A later
+delivery for the same key replaces the earlier state, a delete or purge leaves
+the key non-live, and a later put restores it with the later revision.  A
+malformed subject ends the fold with the reduction's refusal. -/
+def fold (bucket : String) (entries : List Entry) : Except String Map :=
+  entries.foldlM (fun state entry => add bucket state entry) ∅
+
+/-- The live key names, in map order (not promised).  A key is live exactly when
+its latest retained operation is a put. -/
+def liveKeys (state : Map) : List String :=
+  state.toList.filterMap fun entry =>
+    if entry.2.kind == .put then some entry.1 else none
+
+/-- The live keys with their latest put stream sequence, in map order (not
+promised).  A key is live exactly when its latest retained operation is a put. -/
+def liveRevisions (state : Map) : List (String × Nat) :=
+  state.toList.filterMap fun entry =>
+    if entry.2.kind == .put then some (entry.1, entry.2.revision) else none
+
+end KeyState
 
 /-! ## The consumer a watch owns -/
 

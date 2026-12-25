@@ -29,6 +29,10 @@
   * a read is `$JS.API.STREAM.MSG.GET.KV_<bucket>` with `last_by_subj` set to
     the key's subject, and the response's message or its terminal API error
     decides the outcome;
+  * a key-existence check is that same single read: a stored value is `true`,
+    and the server's no-message answer or a stored delete/purge marker is
+    `false`, while every other `GetError` is propagated unchanged rather than
+    guessed into absence;
   * a purge is a publish carrying `KV-Operation: PURGE` and `Nats-Rollup: sub`,
     so the stream keeps only the purge marker under the key;
   * a bucket purge is one `$JS.API.STREAM.PURGE.KV_<bucket>` request carrying
@@ -44,6 +48,9 @@
     single-message pull per message, and reports each subject's latest retained
     operation: a delete or purge marker leaves the key out, and a later put
     makes it live again;
+  * a key-revision read is that same bounded enumeration and liveness rule,
+    folding each delivery's key and `(streamSeq, kind)` in delivery order and
+    reporting one `(key, latest put stream sequence)` per live key;
   * a watch reads one key, a key pattern, or the whole bucket from a
     caller-chosen stream sequence through a caller-named ephemeral pull
     consumer, one bounded pull per entry.  The stream sequence is the delivered
@@ -63,11 +70,13 @@
   pull.  The client owns the sequencing and the classification; a transport
   adapter owns the socket and the connection lifecycle.
 
-  Every write, read, bucket create, bucket delete, bucket purge and consumer
-  administration request is exactly one host exchange; a bucket info is a bounded sequence of
-  filtered, offset-paged info requests, and a bucket update is one info read
-  followed by one update request.  There is no retry, no other implicit read
-  before a write, and no fallback route.  A history is a bounded sequence of
+  Every write, read, key-existence check, bucket create, bucket delete, bucket
+  purge and consumer administration request is exactly one host exchange; a
+  bucket info is a bounded sequence of filtered, offset-paged info requests, a
+  bucket status is that read projected through `BucketInfo.status`, and a
+  bucket update is one info read followed by one update request.  There is no
+  retry, no other implicit read before a write, and no fallback route.  A
+  history is a bounded sequence of
   consumer administration requests plus single-message no-wait pulls, one per
   retained revision; a watch is a bounded sequence of single-message pulls,
   one per `watchNext`, after its consumer is created.
@@ -79,7 +88,6 @@
   rather than being guessed into a missing key or a conflict.
 -/
 import Lean.Data.Json
-import Std.Data.HashMap
 import Nats.Headers
 import Nats.Request
 import Nats.JetStream.Api.Consumer
@@ -774,6 +782,23 @@ def get (client : Client transportError) (bucket key : String) :
         | .ok (.apiError error) => return .error (.apiError error)
         | .ok (.success stored) => return classifyStored stored
 
+/-- Whether a key currently holds a value.
+
+This is the single `STREAM.MSG.GET` read `get` performs, classified for
+existence: a stored value is `.ok true`; a never-written key's `(404, 10037)`
+no-message answer and a stored `KV-Operation: DEL` or `PURGE` marker are both
+`.ok false`, because neither is a live value and `keys` omits them; and every
+other `GetError` — an invalid key or bucket, a malformed reply, a missing
+stream, a bad request, another API error, a request failure or a transport
+failure — is propagated unchanged rather than guessed into absence.  There is
+no second exchange and no retry. -/
+def keyExists (client : Client transportError) (bucket key : String) :
+    IO (Except (GetError transportError) Bool) := do
+  match ← get client bucket key with
+  | .ok _ => return .ok true
+  | .error (.missing _) => return .ok false
+  | .error error => return .error error
+
 /-! ## Bucket administration -/
 
 /-- The `$JS.API.STREAM.UPDATE.{stream}` subject.
@@ -1035,6 +1060,23 @@ def bucketInfo (client : Client transportError) (bucket : String) :
     match ← collectSubjectPages client stream filter subjects first subjects with
     | .error error => return .error error
     | .ok all => return .ok { stream := first, subjects := all }
+
+/-- Read a bucket's status: message totals, history depth, last sequence and
+per-key counts.
+
+The reads are exactly `bucketInfo`'s bounded sequence of filtered, offset-paged
+`$JS.API.STREAM.INFO.KV_<bucket>` requests, projected through
+`BucketInfo.status`; this adds no exchange sequence and returns the same
+`BucketInfoError` cases.  `messages`, `bytes` and `lastSeq` come from the
+stream state, `history` is the server's configured `max_msgs_per_subject`
+(preserving `-1` for unlimited), and `subjects` is the per-subject message
+breakdown accumulated across the pages.  The result is not an atomic snapshot
+for the same reason `bucketInfo` is not: the pages are separate exchanges. -/
+def bucketStatus (client : Client transportError) (bucket : String) :
+    IO (Except (BucketInfoError transportError) BucketStatus) := do
+  match ← bucketInfo client bucket with
+  | .error error => return .error error
+  | .ok info => return .ok info.status
 
 /-- Update a bucket's stream settings and confirm the server applied them.
 
@@ -1462,62 +1504,35 @@ def history (client : Client transportError) (bucket key consumer : String) :
 
 /-! ## Keys -/
 
-/-- The key a delivered bucket subject names.
-
-The bucket's `$KV.<bucket>.` prefix is removed and the remainder must be a KV
-key, so a dotted key keeps its suffix unchanged.  A subject outside the
-bucket's filter and a suffix the key grammar refuses are malformed deliveries
-rather than key names. -/
-private def keyName? (bucket subject : String) : Except String String := do
-  let bucketPrefix := Key.subjectPrefix bucket
-  if !subject.startsWith bucketPrefix then
-    throw s!"a delivered subject {repr subject} is outside the bucket's \
-      {repr (Key.subjectFilter bucket)} filter"
-  let key := (subject.drop bucketPrefix.length).toString
-  if !Key.valid key then
-    throw s!"a delivered subject {repr subject} carries {repr key} after \
-      {repr bucketPrefix}, which is not a valid KV key: a key is nonempty, uses only \
-      ASCII letters, digits, '-', '_', '=', '.' and '/', does not begin or end \
-      with '.', and does not contain two adjacent periods"
-  pure key
-
-/-- The live key names among the latest operations a keys read recorded.
-
-The map holds each key's latest retained operation: the consumer delivers in
-stream sequence order, so a later delivery for the same key overwrites the
-earlier kind, and the map holds one entry per key rather than every retained
-revision.  Only a key whose latest kind is a put is live. -/
-private def liveKeys (kinds : Std.HashMap String Watch.Kind) : List String :=
-  kinds.toList.filterMap (fun entry =>
-    if entry.2 == .put then some entry.1 else none)
-
-/-- Read `remaining` more entries, folding each delivery's kind into `kinds`.
+/-- Read `remaining` more entries, folding each delivery's key and
+`(streamSeq, kind)` into `state`.
 
 The consumer's `num_pending` from the info response is the bound: at most that
 many single-message no-wait pulls are made, and `received` counts the deliveries
 so far.  A pull that delivered no message before the bound was reached ends the
 read as `incomplete`, so an enumeration is never silently short.  Each
-delivery's subject is reduced to its key before its operation is inserted, so
-the map holds one entry per key rather than every retained revision, and a
-subject outside the bucket's filter or a suffix the key grammar refuses ends
-the read as `read` rather than being dropped.  The consumer delivers in stream
-sequence order, so inserting each delivery's operation under its key leaves
-that key's latest retained operation in the map. -/
+delivery's subject is reduced to its key before its latest state entry is
+recorded, so the map holds one entry per key rather than every retained
+revision, and a subject outside the bucket's filter or a suffix the key grammar
+refuses ends the read as `read` rather than being dropped.  The consumer
+delivers in stream sequence order, so recording each delivery under its key
+leaves that key's latest `(streamSeq, kind)` in the map.
+-/
 private partial def readKeys (client : Client transportError)
     (bucket stream consumer : String) (expected : Nat) :
-    Nat → Nat → Std.HashMap String Watch.Kind →
-    IO (Except (KeysError transportError) (Std.HashMap String Watch.Kind))
-  | 0, _, kinds => pure (.ok kinds)
-  | remaining + 1, received, kinds => do
+    Nat → Nat → Watch.KeyState.Map →
+    IO (Except (KeysError transportError) Watch.KeyState.Map)
+  | 0, _, state => pure (.ok state)
+  | remaining + 1, received, state => do
     match ← pull client stream consumer { batch := 1, no_wait := true } with
     | .error error => pure (.error (.read error))
     | .ok none => pure (.error (.incomplete expected received))
     | .ok (some entry) =>
-      match keyName? bucket entry.subject with
+      match entry.key? bucket with
       | .error message => pure (.error (.read (.malformed message)))
       | .ok key =>
         readKeys client bucket stream consumer expected remaining (received + 1)
-          (kinds.insert key entry.kind)
+          (Watch.KeyState.step state key entry.streamSeq entry.kind)
 
 /-- Delete the keys consumer after a failure and report what happened.
 
@@ -1533,25 +1548,26 @@ private def finishKeys (client : Client transportError) (stream consumer : Strin
   | .error error => return .error (.cleanup error)
   | .ok () => return .error failure
 
-/-- List a bucket's live key names.
+/-- Read the bucket's latest-operation state through one bounded enumeration.
 
-The exchange sequence is one `CONSUMER.CREATE` for the caller's named ephemeral
-pull consumer filtered to the bucket's `$KV.<bucket>.>`, one `CONSUMER.INFO`,
-up to `num_pending` no-wait single-message pulls, and one `CONSUMER.DELETE`.
-The info response's `num_pending` bounds the read count: at most that many
-single-message pulls are made.  It is not an atomic snapshot.  A concurrent
-write can change what the consumer's pending set holds, including a per-subject
-retention eviction that drops a revision before it is delivered, so concurrent
-writes are outside this operation's guarantee.
+This is the shared exchange sequence of `keys` and `keyRevisions`: one
+`CONSUMER.CREATE` for the caller's named ephemeral pull consumer filtered to
+the bucket's `$KV.<bucket>.>`, one `CONSUMER.INFO`, up to `num_pending`
+no-wait single-message pulls, and one `CONSUMER.DELETE`.  The info response's
+`num_pending` bounds the read count: at most that many single-message pulls are
+made.  It is not an atomic snapshot.  A concurrent write can change what the
+consumer's pending set holds, including a per-subject retention eviction that
+drops a revision before it is delivered, so concurrent writes are outside this
+enumeration's guarantee.
 
-Each subject's latest retained operation decides whether the key is live: a
-`KV-Operation: DEL` tombstone and a `PURGE` marker both leave the key out, and a
-put under the same subject after either marker is a later sequence and makes
-the key live again.  A bucket purge removes every retained message under the
-bucket, markers included, so a purged bucket has no keys.  The names are unique and their order is not promised.  The
-bucket prefix is removed and the rest is the key, so a dotted key keeps its
-suffix unchanged; a delivered subject outside the bucket's filter or carrying a
-suffix the key grammar refuses is `KeysError.read`.
+Each subject's latest retained operation is recorded in the folded key state: a
+`KV-Operation: DEL` tombstone and a `PURGE` marker both leave the key non-live,
+and a put under the same subject after either marker is a later sequence and
+makes the key live again with that put's sequence.  A bucket purge removes every
+retained message under the bucket, markers included, so a purged bucket has no
+keys.  The bucket prefix is removed and the rest is the key, so a dotted key
+keeps its suffix unchanged; a delivered subject outside the bucket's filter or
+carrying a suffix the key grammar refuses is `KeysError.read`.
 
 A client-supplied consumer name is required: the administration API addresses
 named consumers and this client has no name generator or mutable identity
@@ -1561,8 +1577,8 @@ consumer is deleted after every successful creation, so a failed info read, a
 failed pull or an unreadable delivery does not leave it behind; a cleanup
 delete failure is `KeysError.cleanup` and is reported instead of the failure
 that preceded it. -/
-def keys (client : Client transportError) (bucket consumer : String) :
-    IO (Except (KeysError transportError) (List String)) := do
+private def keysConsumerState (client : Client transportError) (bucket consumer : String) :
+    IO (Except (KeysError transportError) Watch.KeyState.Map) := do
   let stream := streamName bucket
   match ← createConsumer client stream consumer
       (consumerConfig consumer (Key.subjectFilter bucket) .all none) with
@@ -1573,10 +1589,47 @@ def keys (client : Client transportError) (bucket consumer : String) :
     | .ok info =>
       match ← readKeys client bucket stream consumer info.num_pending info.num_pending 0 ∅ with
       | .error error => finishKeys client stream consumer error
-      | .ok kinds =>
+      | .ok state =>
         match ← deleteConsumer client stream consumer with
         | .error error => return .error (.cleanup error)
-        | .ok () => return .ok (liveKeys kinds)
+        | .ok () => return .ok state
+
+/-- List a bucket's live key names.
+
+The enumeration is `keysConsumerState`'s bounded read and liveness rule: each
+subject's latest retained operation decides whether the key is live, a
+`KV-Operation: DEL` tombstone and a `PURGE` marker both leave the key out, and a
+later put makes it live again.  The names are unique, the bucket prefix is
+removed so a dotted key keeps its suffix, and their order is not promised; a
+delivered subject outside the bucket's filter or carrying a suffix the key
+grammar refuses is `KeysError.read`.  A failed read still deletes the consumer,
+and a cleanup delete failure is `KeysError.cleanup` instead of the preceding
+failure. -/
+def keys (client : Client transportError) (bucket consumer : String) :
+    IO (Except (KeysError transportError) (List String)) := do
+  match ← keysConsumerState client bucket consumer with
+  | .error error => return .error error
+  | .ok state => return .ok (Watch.KeyState.liveKeys state)
+
+/-- List each live key with its latest put stream sequence.
+
+This is the same bounded enumeration and liveness rule as `keys`
+(`keysConsumerState`): one `CONSUMER.CREATE` filtered to `$KV.<bucket>.>`, one
+`CONSUMER.INFO`, up to `num_pending` no-wait single-message pulls, and one
+`CONSUMER.DELETE`, with the same error outcomes and cleanup ordering.  Each
+delivery's key and `(streamSeq, kind)` are folded in delivery order, so the
+returned pair for a live key is `(key, stream sequence of its latest put)`.
+Exactly one pair is returned per live key, in no promised order; a key whose
+latest retained operation is a delete or purge marker is omitted, and a later
+put restores it with the later sequence.  Dotted keys keep their suffix, and a
+malformed delivered subject is `KeysError.read`.  The read is bounded by
+`num_pending` and is not an atomic snapshot, so concurrent writes are outside
+its guarantee. -/
+def keyRevisions (client : Client transportError) (bucket consumer : String) :
+    IO (Except (KeysError transportError) (List (String × Nat))) := do
+  match ← keysConsumerState client bucket consumer with
+  | .error error => return .error error
+  | .ok state => return .ok (Watch.KeyState.liveRevisions state)
 
 /-! ## Watches -/
 

@@ -39,8 +39,18 @@
   `Client.Host String` values: the invalid-name refusal makes zero exchanges,
   the successful purge makes exactly one exchange carrying the exact subject,
   body, no header block and the client deadline and returns the server's
-  count, and `notPurged`, `apiError`, `malformed`, `request` and `transport`
-  each stay their own typed outcome.
+  count, and `notPurged`, `apiError`, `malformed`,   `request` and `transport` each stay their own typed outcome.
+
+  The derived-reading checks bind `BucketInfo.status` field by field to the
+  info's stream state, stream config (including the `-1` history sentinel) and
+  accumulated subjects; drive `Entry.key?` over valid and malformed bucket
+  subjects; fold a delivery sequence through `Watch.KeyState` to check
+  same-key revisions, delete and purge omission, restoration by a later put,
+  dotted keys and live key/revision projections; drive `Client.keyExists` over
+  deterministic fake hosts for a stored value, a no-message answer, delete and
+  purge markers, and every propagated `GetError`; and run `Client.keyRevisions`
+  and `Client.keys` over a scripted fake host to pin the shared one-consumer
+  create/info/pulls/delete sequence, its cleanup-wins ordering and its result.
 -/
 import Nats.JetStream.Kv
 import Nats.JetStream.Kv.Client
@@ -761,6 +771,566 @@ def purgeBucketClient : IO Result := do
       ({describePurgeBucketResult requestResult}), transport {transportOk} \
       ({describePurgeBucketResult transportResult})"
 
+/-! ## Derived readings: bucket status, key reduction, key revisions and key existence -/
+
+/-- Two lists hold the same elements, for the unordered projections. -/
+private def sameElements [BEq α] (expected actual : List α) : Bool :=
+  expected.length == actual.length &&
+    expected.all fun element => actual.any fun other => other == element
+
+/-- A stream configuration with the given name, per-subject history and storage
+backing; the remaining settings carry distinct values so a misread field is
+visible. -/
+private def statusStreamConfig (name : String) (history : Int)
+    (storage : StoragePolicy) : StreamConfig :=
+  { name := name
+    subjects := #[s!"$KV.{name}.>"]
+    retention := .limits
+    storage := storage
+    max_consumers := -1
+    max_msgs := -1
+    max_msgs_per_subject := history
+    max_bytes := -1
+    max_age := 30000000000
+    max_msg_size := -1
+    discard := .new
+    num_replicas := 1
+    no_ack := false
+    duplicate_window := 60000000000 }
+
+/-- A stream state with every field distinct. -/
+private def statusState (messages bytes firstSeq lastSeq consumers : Nat) :
+    Api.Stream.StreamState :=
+  { messages := messages
+    bytes := bytes
+    first_seq := firstSeq
+    last_seq := lastSeq
+    consumer_count := consumers
+    first_ts := "2026-12-25T00:00:01.000000001Z"
+    last_ts := "2026-12-25T00:00:02.000000002Z" }
+
+/-- A bucket info whose stream and subjects carry the given values. -/
+private def statusInfo (name : String) (history : Int) (messages bytes firstSeq
+    lastSeq : Nat) (subjects : Array (String × Nat)) : BucketInfo :=
+  { stream :=
+      { config := statusStreamConfig name history (.memory)
+        created := "2026-12-25T00:00:00Z"
+        state := statusState messages bytes firstSeq lastSeq 2
+        ts := "2026-12-25T00:00:03Z"
+        total := Int.ofNat subjects.size
+        offset := 0
+        limit := 100000 }
+    subjects := subjects }
+
+/-- `BucketInfo.status` binds each field to its own source in the info:
+`messages`, `bytes` and `lastSeq` from the stream state, `history` from the
+configured `max_msgs_per_subject` preserving `-1`, and `subjects` from the
+accumulated per-subject counts, for two infos whose fields differ. -/
+def bucketStatusProjection : IO Result :=
+  let name :=
+    "BucketInfo.status projects messages, bytes, history, lastSeq and subjects from their sources"
+  let subjects : Array (String × Nat) :=
+    #[("$KV.orders.a", 2), ("$KV.orders.a.b", 1), ("$KV.orders.c", 3)]
+  let info := statusInfo "orders" 5 23 8192 7 30 subjects
+  let status := info.status
+  let unlimited := statusInfo "events" (-1) 0 0 0 0 #[]
+  let unlimitedStatus := unlimited.status
+  let sourceBound :=
+    status.messages == info.stream.state.messages &&
+      status.bytes == info.stream.state.bytes &&
+      status.history == info.stream.config.max_msgs_per_subject &&
+      status.lastSeq == info.stream.state.last_seq &&
+      status.subjects == info.subjects
+  check name
+    (sourceBound &&
+      status.messages == 23 && status.bytes == 8192 &&
+      status.history == 5 && status.lastSeq == 30 &&
+      status.subjects == subjects &&
+      status.lastSeq != info.stream.state.first_seq &&
+      unlimitedStatus.messages == 0 && unlimitedStatus.bytes == 0 &&
+      unlimitedStatus.history == -1 &&
+      unlimitedStatus.history == unlimited.stream.config.max_msgs_per_subject &&
+      unlimitedStatus.lastSeq == 0 && unlimitedStatus.subjects.isEmpty &&
+      status != unlimitedStatus)
+    s!"status {repr status}, state {repr info.stream.state}, \
+      config history {repr info.stream.config.max_msgs_per_subject}, \
+      unlimited {repr unlimitedStatus}"
+
+/-- One delivered entry for the pure reductions. -/
+private def kvEntry (seq : Nat) (subject : String)
+    (kind : Watch.Kind := .put) : Watch.Entry :=
+  { streamSeq := seq
+    subject := subject
+    payload := ByteArray.empty
+    headers := none
+    kind := kind }
+
+/-- `Entry.key?` strips the bucket's `$KV.<bucket>.` prefix and keeps a dotted
+key's suffix, while a subject outside the bucket's filter and a suffix the key
+grammar refuses are refused with a message naming the fault. -/
+def entryKeyReduction : IO Result :=
+  let name :=
+    "a delivered entry reduces to its bucket key and refuses malformed or foreign subjects"
+  let accepted : List (String × String × String) :=
+    [ ("orders", "$KV.orders.a", "a")
+    , ("orders", "$KV.orders.a.b", "a.b")
+    , ("orders", "$KV.orders.a/b", "a/b")
+    , ("orders", "$KV.orders.A0-x_y=z", "A0-x_y=z")
+    , ("events", "$KV.events.k.1", "k.1") ]
+  let acceptanceFailures := accepted.filterMap fun (bucket, subject, expected) =>
+    match (kvEntry 1 subject).key? bucket with
+    | .ok actual =>
+      if actual == expected then none
+      else some s!"{repr subject} in {bucket} -> {repr actual}, expected {repr expected}"
+    | .error message => some s!"{repr subject} in {bucket} refused: {message}"
+  let refused : List (String × String × String) :=
+    [ ("orders", "$KV.orders.", "not a valid KV key")
+    , ("orders", "$KV.orders.a..b", "not a valid KV key")
+    , ("orders", "$KV.orders.a.*", "not a valid KV key")
+    , ("orders", "$KV.orders.a.>", "not a valid KV key")
+    , ("orders", "$KV.orders", "outside the bucket's")
+    , ("orders", "$KV.ordersx.a", "outside the bucket's")
+    , ("orders", "$KV.other.a", "outside the bucket's")
+    , ("orders", "orders.a", "outside the bucket's")
+    , ("events", "$KV.orders.a", "outside the bucket's") ]
+  let rejectionFailures := refused.filterMap fun (bucket, subject, phrase) =>
+    match (kvEntry 1 subject).key? bucket with
+    | .error message =>
+      if message.contains phrase then none
+      else some s!"{repr subject} in {bucket} refused without {repr phrase}: {message}"
+    | .ok actual => some s!"{repr subject} in {bucket} accepted as {repr actual}"
+  check name (acceptanceFailures.isEmpty && rejectionFailures.isEmpty)
+    s!"acceptance failures {repr acceptanceFailures}, \
+      rejection failures {repr rejectionFailures}"
+
+/-- The key-state fold records each key's latest `(revision, kind)` in delivery
+order: a later put replaces an earlier revision, delete and purge markers leave
+the key out, a later put restores it with the later sequence, a dotted key
+keeps its suffix, and live names and revisions are the same live set. -/
+def keyStateFold : IO Result :=
+  let name :=
+    "the key-state fold keeps each key's latest operation and projects live keys and revisions"
+  let entries : List Watch.Entry :=
+    [ kvEntry 1 "$KV.orders.a" .put
+    , kvEntry 2 "$KV.orders.a" .put
+    , kvEntry 3 "$KV.orders.b" .put
+    , kvEntry 4 "$KV.orders.b" .delete
+    , kvEntry 5 "$KV.orders.c" .put
+    , kvEntry 6 "$KV.orders.c" .purge
+    , kvEntry 7 "$KV.orders.d" .delete
+    , kvEntry 8 "$KV.orders.d" .put
+    , kvEntry 9 "$KV.orders.x.y" .put
+    , kvEntry 10 "$KV.orders.e" .purge
+    , kvEntry 11 "$KV.orders.e" .put ]
+  let expectedKeys : List String := ["a", "d", "e", "x.y"]
+  let expectedRevisions : List (String × Nat) :=
+    [ ("a", 2), ("d", 8), ("e", 11), ("x.y", 9) ]
+  let malformedOk :=
+    match Watch.KeyState.fold "orders" [kvEntry 1 "$KV.orders.a..b" .put] with
+    | .error message => message.contains "not a valid KV key"
+    | .ok _ => false
+  let foreignOk :=
+    match Watch.KeyState.fold "orders" [kvEntry 1 "$KV.events.a" .put] with
+    | .error message => message.contains "outside the bucket's"
+    | .ok _ => false
+  let nonLiveStep := Watch.KeyState.step ∅ "solo" 4 .delete
+  let nonLiveOk :=
+    (Watch.KeyState.liveKeys nonLiveStep).isEmpty &&
+      (Watch.KeyState.liveRevisions nonLiveStep).isEmpty
+  match Watch.KeyState.fold "orders" entries with
+  | .error message => check name false s!"fold refused: {message}"
+  | .ok state =>
+    let keys := Watch.KeyState.liveKeys state
+    let revisions := Watch.KeyState.liveRevisions state
+    check name
+      (sameElements expectedKeys keys && sameElements expectedRevisions revisions &&
+        keys.length == expectedKeys.length && malformedOk && foreignOk && nonLiveOk)
+      s!"keys {repr keys} expected {repr expectedKeys}, \
+        revisions {repr revisions} expected {repr expectedRevisions}, \
+        malformed {malformedOk}, foreign {foreignOk}, non-live {nonLiveOk}"
+
+/-- The success `type` value a stream-message get response carries. -/
+private def kvGetType : String := "io.nats.jetstream.api.v1.stream_msg_get_response"
+
+/-- A stored-value get response with no headers. -/
+private def kvStoredValueJson (subject : String) (seq : Nat) : String :=
+  "{\"type\":\"" ++ kvGetType ++ "\"," ++
+    "\"message\":{\"subject\":\"" ++ subject ++ "\",\"seq\":" ++ toString seq ++
+    ",\"time\":\"2026-12-25T00:00:00Z\"}}"
+
+/-- A get response whose stored message carries the raw header block `hdrs`. -/
+private def kvStoredHeadersJson (subject : String) (seq : Nat) (hdrs : String) : String :=
+  "{\"type\":\"" ++ kvGetType ++ "\"," ++
+    "\"message\":{\"subject\":\"" ++ subject ++ "\",\"seq\":" ++ toString seq ++
+    ",\"hdrs\":\"" ++ hdrs ++ "\",\"time\":\"2026-12-25T00:00:00Z\"}}"
+
+/-- A get response carrying an API error. -/
+private def kvGetErrorJson (code errCode : Nat) (description : String) : String :=
+  "{\"type\":\"" ++ kvGetType ++ "\"," ++
+    "\"error\":{\"code\":" ++ toString code ++ ",\"err_code\":" ++ toString errCode ++
+    ",\"description\":\"" ++ description ++ "\"}}"
+
+/-- The base64 raw header block of a `KV-Operation: DEL` tombstone. -/
+private def kvDelHdrsBase64 : String :=
+  "TkFUUy8xLjANCktWLU9wZXJhdGlvbjogREVMDQoNCg=="
+
+/-- The base64 raw header block of a `KV-Operation: PURGE` marker. -/
+private def kvPurgeHdrsBase64 : String :=
+  "TkFUUy8xLjANCktWLU9wZXJhdGlvbjogUFVSR0UNCg0K"
+
+/-- The outcome of one `Client.keyExists` in words, for a failure detail. -/
+private def describeKeyExistsResult :
+    Except (Client.GetError String) Bool → String
+  | .ok present => s!"ok {present}"
+  | .error (.invalidRequest message) => s!"invalidRequest ({message})"
+  | .error (.request error) => s!"request ({repr error})"
+  | .error (.transport error) => s!"transport ({repr error})"
+  | .error (.malformed message) => s!"malformed ({message})"
+  | .error (.streamNotFound error) => s!"streamNotFound ({repr error})"
+  | .error (.badRequest error) => s!"badRequest ({repr error})"
+  | .error (.apiError error) => s!"apiError ({repr error})"
+  | .error (.missing (.noMessage _)) => "missing noMessage"
+  | .error (.missing (.deleted _)) => "missing deleted"
+
+/-- Run one `Client.keyExists` over a scripted fake host and return the
+outcome with the exchanges it made. -/
+private def runKeyExists (bucket key : String) (answer : Nats.RequestResult) :
+    IO (Except (Client.GetError String) Bool × List Client.Exchange) := do
+  let exchanges ← IO.mkRef ([] : List Client.Exchange)
+  let client : Client String :=
+    { host := purgeScriptedHost exchanges answer, timeoutMs := 1234 }
+  let result ← Client.keyExists client bucket key
+  let recorded ← exchanges.get
+  pure (result, recorded)
+
+/-- `Client.keyExists` is one get exchange: a stored value and a stored put
+answer true; a no-message answer and stored delete and purge markers answer
+false; a missing stream, bad request, other API error, malformed reply, request
+failure and transport failure each propagate unchanged; and an invalid key or
+bucket makes no exchange. -/
+def keyExistsMapping : IO Result := do
+  let name :=
+    "keyExists answers true for a stored value, false for absent and tombstoned keys, and propagates every other GetError"
+  let storedJson := kvStoredValueJson "$KV.orders.a" 42
+  let (storedResult, storedExchanges) ←
+    runKeyExists "orders" "a" (.ok (purgeReplyMessage storedJson))
+  let storedOk :=
+    (match storedResult with
+     | .ok true => true
+     | _ => false) &&
+      (match storedExchanges with
+       | [exchange] =>
+         exchange.subject == "$JS.API.STREAM.MSG.GET.KV_orders" &&
+           exchange.timeoutMs == 1234 && exchange.headers == none &&
+           String.fromUTF8? exchange.payload ==
+             some "{\"last_by_subj\":\"$KV.orders.a\"}"
+       | _ => false)
+  let (noMessageResult, noMessageExchanges) ←
+    runKeyExists "orders" "absent"
+      (.ok (purgeReplyMessage (kvGetErrorJson 404 10037 "no message found")))
+  let noMessageOk :=
+    (match noMessageResult with
+     | .ok false => true
+     | _ => false) && noMessageExchanges.length == 1
+  let (deletedResult, deletedExchanges) ←
+    runKeyExists "orders" "gone"
+      (.ok (purgeReplyMessage
+        (kvStoredHeadersJson "$KV.orders.gone" 9 kvDelHdrsBase64)))
+  let deleteMarkerOk :=
+    (match deletedResult with
+     | .ok false => true
+     | _ => false) && deletedExchanges.length == 1
+  let (purgedResult, purgedExchanges) ←
+    runKeyExists "orders" "purged"
+      (.ok (purgeReplyMessage
+        (kvStoredHeadersJson "$KV.orders.purged" 10 kvPurgeHdrsBase64)))
+  let purgeMarkerOk :=
+    (match purgedResult with
+     | .ok false => true
+     | _ => false) && purgedExchanges.length == 1
+  let streamMissing : ApiError :=
+    { code := 404, err_code := some 10059, description := some "stream not found" }
+  let badRequestError : ApiError :=
+    { code := 400, err_code := some 10003, description := some "bad request" }
+  let otherError : ApiError :=
+    { code := 500, err_code := some 10002, description := some "internal error" }
+  let (streamMissingResult, streamMissingExchanges) ←
+    runKeyExists "orders" "a"
+      (.ok (purgeReplyMessage (kvGetErrorJson 404 10059 "stream not found")))
+  let streamMissingOk :=
+    (match streamMissingResult with
+     | .error (.streamNotFound error) =>
+       error == streamMissing && streamMissingExchanges.length == 1
+     | _ => false)
+  let (badRequestResult, badRequestExchanges) ←
+    runKeyExists "orders" "a"
+      (.ok (purgeReplyMessage (kvGetErrorJson 400 10003 "bad request")))
+  let badRequestOk :=
+    (match badRequestResult with
+     | .error (.badRequest error) =>
+       error == badRequestError && badRequestExchanges.length == 1
+     | _ => false)
+  let (apiErrorResult, apiErrorExchanges) ←
+    runKeyExists "orders" "a"
+      (.ok (purgeReplyMessage (kvGetErrorJson 500 10002 "internal error")))
+  let apiErrorOk :=
+    (match apiErrorResult with
+     | .error (.apiError error) =>
+       error == otherError && apiErrorExchanges.length == 1
+     | _ => false)
+  let (malformedResult, malformedExchanges) ←
+    runKeyExists "orders" "a" (.ok (purgeReplyMessage "not json"))
+  let malformedOk :=
+    (match malformedResult with
+     | .error (.malformed _) => true
+     | _ => false) && malformedExchanges.length == 1
+  let (requestResult, requestExchanges) ←
+    runKeyExists "orders" "a" (.error .timeout)
+  let requestOk :=
+    (match requestResult with
+     | .error (.request .timeout) => requestExchanges.length == 1
+     | _ => false)
+  let transportExchanges ← IO.mkRef ([] : List Client.Exchange)
+  let transportClient : Client String :=
+    { host := purgeTransportHost transportExchanges "socket closed" }
+  let transportResult ← Client.keyExists transportClient "orders" "a"
+  let transportRecorded ← transportExchanges.get
+  let transportOk :=
+    (match transportResult with
+     | .error (.transport "socket closed") => transportRecorded.length == 1
+     | _ => false)
+  let (invalidKeyResult, invalidKeyExchanges) ←
+    runKeyExists "orders" "a..b" (.ok (purgeReplyMessage storedJson))
+  let invalidKeyOk :=
+    (match invalidKeyResult with
+     | .error (.invalidRequest _) => invalidKeyExchanges.isEmpty
+     | _ => false)
+  let (invalidBucketResult, invalidBucketExchanges) ←
+    runKeyExists "bad.bucket" "a" (.ok (purgeReplyMessage storedJson))
+  let invalidBucketOk :=
+    (match invalidBucketResult with
+     | .error (.invalidRequest _) => invalidBucketExchanges.isEmpty
+     | _ => false)
+  check name
+    (storedOk && noMessageOk && deleteMarkerOk && purgeMarkerOk &&
+      streamMissingOk && badRequestOk && apiErrorOk && malformedOk &&
+      requestOk && transportOk && invalidKeyOk && invalidBucketOk)
+    s!"stored {storedOk} ({describeKeyExistsResult storedResult}), \
+      noMessage {noMessageOk} ({describeKeyExistsResult noMessageResult}), \
+      delete marker {deleteMarkerOk}, purge marker {purgeMarkerOk}, \
+      stream missing {streamMissingOk}, bad request {badRequestOk}, \
+      apiError {apiErrorOk}, malformed {malformedOk} \
+      ({describeKeyExistsResult malformedResult}), \
+      request {requestOk}, transport {transportOk}, \
+      invalid key {invalidKeyOk}, invalid bucket {invalidBucketOk}"
+
+/-- The consumer configuration the keys enumeration requests in the fake host:
+the caller-named ephemeral pull consumer over the bucket's `$KV.orders.>` filter
+at `deliver_policy: all`. -/
+private def kvKeysTestConfig (consumer : String) : ConsumerConfig :=
+  { name := some consumer
+    durable_name := none
+    ack_policy := .none
+    deliver_policy := .all
+    opt_start_seq := none
+    opt_start_time := none
+    ack_wait := none
+    max_deliver := none
+    replay_policy := .instant
+    filter_subject := some "$KV.orders.>"
+    deliver_subject := none
+    deliver_group := none
+    max_ack_pending := none
+    max_waiting := none }
+
+/-- A server-shaped consumer create or info response carrying `pending` pending
+messages. -/
+private def kvConsumerInfoJson (responseType : String) (pending : Nat) : String :=
+  "{\"type\":\"" ++ responseType ++ "\"," ++
+    "\"stream_name\":\"KV_orders\",\"name\":\"kr\"," ++
+    "\"created\":\"2026-12-25T00:00:00Z\"," ++
+    "\"config\":" ++ Json.compress (Lean.toJson (kvKeysTestConfig "kr")) ++ "," ++
+    "\"delivered\":{\"consumer_seq\":0,\"stream_seq\":0}," ++
+    "\"ack_floor\":{\"consumer_seq\":0,\"stream_seq\":0}," ++
+    "\"num_ack_pending\":0,\"num_redelivered\":0,\"num_waiting\":0," ++
+    "\"num_pending\":" ++ toString pending ++ "," ++
+    "\"ts\":\"2026-12-25T00:00:00Z\"}"
+
+/-- A fake host for the shared keys enumeration: it answers the consumer
+create, info and delete exchanges and serves the scripted deliveries one per
+pull, recording every exchange and pull. -/
+private def kvKeysEnumerationHost
+    (exchanges : IO.Ref (List Client.Exchange))
+    (pulls : IO.Ref (List (String × String × Fetch.FetchRequest)))
+    (deliveries : IO.Ref (List Nats.Msg))
+    (pending : Nat) (deleteSuccess : Bool) : Client.Host String :=
+  { request := fun exchange => do
+      exchanges.modify (fun recorded => recorded ++ [exchange])
+      if exchange.subject == "$JS.API.CONSUMER.CREATE.KV_orders.kr" then
+        let text := kvConsumerInfoJson
+          "io.nats.jetstream.api.v1.consumer_create_response" pending
+        return .ok (.ok { subject := viewOfString "reply", payload := viewOfString text })
+      else if exchange.subject == "$JS.API.CONSUMER.INFO.KV_orders.kr" then
+        let text := kvConsumerInfoJson
+          "io.nats.jetstream.api.v1.consumer_info_response" pending
+        return .ok (.ok { subject := viewOfString "reply", payload := viewOfString text })
+      else if exchange.subject == "$JS.API.CONSUMER.DELETE.KV_orders.kr" then
+        let text := "{\"type\":\"io.nats.jetstream.api.v1.consumer_delete_response\"," ++
+          "\"success\":" ++ (if deleteSuccess then "true" else "false") ++ "}"
+        return .ok (.ok { subject := viewOfString "reply", payload := viewOfString text })
+      else
+        return .error "unexpected request"
+    pullBatch := fun stream consumer request _timeout => do
+      pulls.modify (fun recorded => recorded ++ [(stream, consumer, request)])
+      let remaining ← deliveries.get
+      match remaining with
+      | message :: rest =>
+        deliveries.set rest
+        return .ok { messages := [message], status := none }
+      | [] =>
+        let batch : Nats.JetStream.Fetch.Batch :=
+          { messages := [],
+            status := some (.noMessages (viewOfString "no messages")) }
+        return .ok batch }
+
+/-- One delivered bucket message with an acknowledgement subject for `seq` and
+the operation's stored header block. -/
+private def kvDelivery (seq : Nat) (subject : String) (kind : Watch.Kind) : Nats.Msg :=
+  let reply := viewOfString s!"$JS.ACK.KV_orders.kr.1.{seq}.{seq}.0.0"
+  let headers : Option Headers.HeaderBlock :=
+    match kind with
+    | .put => none
+    | .delete => some { fields := [(viewOfString operationHeader, viewOfString "DEL")] }
+    | .purge => some { fields := [(viewOfString operationHeader, viewOfString "PURGE")] }
+  { subject := viewOfString subject
+    reply := some reply
+    headers := headers
+    payload := default }
+
+/-- The scripted deliveries of the keys-enumeration fake host: same-key
+revisions, a delete, a purge, restoration by a later put and a dotted key. -/
+private def kvKeysDeliveries : List Nats.Msg :=
+  [ kvDelivery 1 "$KV.orders.a" .put
+  , kvDelivery 2 "$KV.orders.a" .put
+  , kvDelivery 3 "$KV.orders.b" .put
+  , kvDelivery 4 "$KV.orders.b" .delete
+  , kvDelivery 5 "$KV.orders.c" .put
+  , kvDelivery 6 "$KV.orders.c" .purge
+  , kvDelivery 7 "$KV.orders.d" .delete
+  , kvDelivery 8 "$KV.orders.d" .put
+  , kvDelivery 9 "$KV.orders.x.y" .put ]
+
+/-- The expected consumer-create body of the keys enumeration. -/
+private def kvKeysCreateBody? : Option String :=
+  match Api.Consumer.CreateRequest.make? "KV_orders" "kr" "KV_orders"
+      (kvKeysTestConfig "kr") with
+  | .ok request => some (Api.Consumer.CreateRequest.body request).compress
+  | .error _ => none
+
+/-- Run one keys or key-revisions enumeration over the scripted fake host and
+return its outcome with the recorded exchanges and pulls. -/
+private def runKeysEnumeration (revisions : Bool) (pending : Nat)
+    (deliveries : List Nats.Msg) (deleteSuccess : Bool) :
+    IO (Except (Client.KeysError String) (List String) ×
+      Except (Client.KeysError String) (List (String × Nat)) ×
+      List Client.Exchange × List (String × String × Nats.JetStream.Fetch.FetchRequest)) := do
+  let exchanges ← IO.mkRef ([] : List Client.Exchange)
+  let pulls ← IO.mkRef ([] : List (String × String × Nats.JetStream.Fetch.FetchRequest))
+  let queue ← IO.mkRef deliveries
+  let host := kvKeysEnumerationHost exchanges pulls queue pending deleteSuccess
+  let client : Client String := { host := host, timeoutMs := 4321 }
+  let namesResult ←
+    if revisions then
+      pure (.ok ([] : List String))
+    else
+      Client.keys client "orders" "kr"
+  let revisionsResult ←
+    if revisions then
+      Client.keyRevisions client "orders" "kr"
+    else
+      pure (.ok ([] : List (String × Nat)))
+  let recordedExchanges ← exchanges.get
+  let recordedPulls ← pulls.get
+  pure (namesResult, revisionsResult, recordedExchanges, recordedPulls)
+
+/-- `Client.keyRevisions` and `Client.keys` reuse the same bounded one-consumer
+enumeration: one `CONSUMER.CREATE` with the exact filter body, one
+`CONSUMER.INFO`, exactly `num_pending` no-wait single-message pulls, and one
+`CONSUMER.DELETE`; both return the same live keys with each key's latest put
+revision; a failed pull still deletes the consumer and a delete failure wins as
+`KeysError.cleanup`; and a malformed delivered subject is `KeysError.read`
+after the consumer is deleted. -/
+def keyRevisionsClient : IO Result := do
+  let name :=
+    "keyRevisions and keys share one bounded consumer read and keep cleanup and malformed-delivery errors typed"
+  let expectedRevisions : List (String × Nat) := [("a", 2), ("d", 8), ("x.y", 9)]
+  let expectedKeys : List String := ["a", "d", "x.y"]
+  let (_, revisionsResult, revisionExchanges, revisionPulls) ←
+    runKeysEnumeration true 9 kvKeysDeliveries true
+  let (keysResult, _, keysExchanges, keysPulls) ←
+    runKeysEnumeration false 9 kvKeysDeliveries true
+  let expectedPull : Fetch.FetchRequest := { batch := 1, no_wait := true }
+  let exchangeSequence :=
+    [ "$JS.API.CONSUMER.CREATE.KV_orders.kr"
+    , "$JS.API.CONSUMER.INFO.KV_orders.kr"
+    , "$JS.API.CONSUMER.DELETE.KV_orders.kr" ]
+  let exchangesOk (recorded : List Client.Exchange) : Bool :=
+    recorded.map (fun exchange => exchange.subject) == exchangeSequence &&
+      match recorded with
+      | [create, info, delete] =>
+        create.headers == none && create.timeoutMs == 4321 &&
+          String.fromUTF8? create.payload == kvKeysCreateBody? &&
+          String.fromUTF8? info.payload == some "{}" &&
+          String.fromUTF8? delete.payload == some "{}"
+      | _ => false
+  let pullsOk (recorded : List (String × String × Fetch.FetchRequest)) : Bool :=
+    recorded.length == 9 &&
+      recorded.all fun (stream, consumer, request) =>
+        stream == "KV_orders" && consumer == "kr" && request == expectedPull
+  let revisionsOk :=
+    match revisionsResult with
+    | .ok revisions => sameElements expectedRevisions revisions
+    | .error _ => false
+  let keysOk :=
+    match keysResult with
+    | .ok keysList => sameElements expectedKeys keysList
+    | .error _ => false
+  let sharedOk :=
+    revisionsOk && keysOk &&
+      exchangesOk revisionExchanges && exchangesOk keysExchanges &&
+      pullsOk revisionPulls && pullsOk keysPulls &&
+      (revisionExchanges.map (fun exchange => exchange.subject) ==
+        keysExchanges.map (fun exchange => exchange.subject))
+  -- A short pull fails `incomplete`, but the cleanup delete failure wins.
+  let shortDeliveries := (kvKeysDeliveries.take 2)
+  let (_, shortResult, shortExchanges, shortPulls) ←
+    runKeysEnumeration true 3 shortDeliveries false
+  let cleanupWinsOk :=
+    (match shortResult with
+     | .error (.cleanup (.notDeleted _)) =>
+       shortExchanges.map (fun exchange => exchange.subject) == exchangeSequence &&
+         shortPulls.length == 3
+     | _ => false)
+  -- A malformed delivered subject is `read`, after the consumer was deleted.
+  let (_, malformedResult, malformedExchanges, malformedPulls) ←
+    runKeysEnumeration true 1 [kvDelivery 1 "$KV.orders.a..b" .put] true
+  let malformedReadOk :=
+    (match malformedResult with
+     | .error (.read (.malformed message)) =>
+       message.contains "not a valid KV key" &&
+         malformedExchanges.map (fun exchange => exchange.subject) ==
+           exchangeSequence &&
+         malformedPulls.length == 1
+     | _ => false)
+  check name
+    (sharedOk && cleanupWinsOk && malformedReadOk)
+    s!"revisions {revisionsOk}, keys {keysOk}, exchanges ok \
+      {exchangesOk revisionExchanges}/{exchangesOk keysExchanges}, pulls ok \
+      {pullsOk revisionPulls}/{pullsOk keysPulls}, cleanup wins {cleanupWinsOk} \
+      (exchanges {shortExchanges.length}, pulls {shortPulls.length}), malformed \
+      read {malformedReadOk} (exchanges {malformedExchanges.length}, pulls \
+      {malformedPulls.length})"
+
 /-- Every KV check. -/
 def run : IO (List Result) := do
   let keyGrammarCheck ← keyGrammar
@@ -778,10 +1348,16 @@ def run : IO (List Result) := do
   let bucketPurgeRequestCheck ← bucketPurgeRequest
   let bucketPurgeResultCheck ← bucketPurgeResult
   let purgeBucketClientCheck ← purgeBucketClient
+  let bucketStatusProjectionCheck ← bucketStatusProjection
+  let entryKeyReductionCheck ← entryKeyReduction
+  let keyStateFoldCheck ← keyStateFold
+  let keyExistsMappingCheck ← keyExistsMapping
+  let keyRevisionsClientCheck ← keyRevisionsClient
   return [keyGrammarCheck, bucketMappingCheck, createCheck, updateCheck,
     deleteCheck, purgeCheck, mutationSubjectCheck, ttlWireCheck,
     putHeadersCheck, mutationHeadersWithTtlCheck, wildcardFilterCheck,
     watchTargetPatternCheck, bucketPurgeRequestCheck, bucketPurgeResultCheck,
-    purgeBucketClientCheck]
+    purgeBucketClientCheck, bucketStatusProjectionCheck, entryKeyReductionCheck,
+    keyStateFoldCheck, keyExistsMappingCheck, keyRevisionsClientCheck]
 
 end NatsTest.JetStream.Kv
