@@ -100,6 +100,31 @@ def DiscardPolicy.ofWire : String → Option DiscardPolicy
   | "new" => some .new
   | _ => none
 
+/-- How a stream compresses its stored messages.
+
+`none` stores messages uncompressed and `s2` applies the server's S2
+compression. -/
+inductive CompressionPolicy where
+  /-- Store messages uncompressed. -/
+  | none
+  /-- Store messages with the server's S2 compression. -/
+  | s2
+  deriving Repr, DecidableEq, BEq, Inhabited
+
+/-- The compression spellings the server accepts, in protocol order. -/
+def CompressionPolicy.wireValues : List String := ["none", "s2"]
+
+/-- The protocol spelling of a compression policy. -/
+def CompressionPolicy.toWire : CompressionPolicy → String
+  | .none => "none"
+  | .s2 => "s2"
+
+/-- Read a compression policy from its protocol spelling. -/
+def CompressionPolicy.ofWire : String → Option CompressionPolicy
+  | "none" => some .none
+  | "s2" => some .s2
+  | _ => Option.none
+
 /-! ## Consumer policies -/
 
 /-- How a consumer acknowledges the messages it receives.
