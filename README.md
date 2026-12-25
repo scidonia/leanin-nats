@@ -464,6 +464,26 @@ default build does not import; they are audited only when
 `Nats.JetStream.Service.Policy.Invariants` is built by name, so the 164 is the
 four-file default-build count.
 
+The core gate's 164 names are this repository's own theorems, separate from
+LeanIn's explicit axiom audit, which covers only its four model modules
+(`Cancel`, `Cell`, `OwnerLifetime`, `Ordering`; 128 source theorems at the
+pinned LeanIn v0.34.0). No theorem in this repository bridges to a LeanIn axiom
+or states a LeanIn model result: the core package declares no LeanIn
+dependency, `Nats` and `NatsTest` import no LeanIn module, and the transport
+package's two private helper theorems, `lookupBundle_subject` and
+`wildcard_mem_handlers_of_handlersFor`, state lookup and membership facts over
+this repository's handler lists; by inspection their statements and proofs
+mention no LeanIn declaration. They are not in the gate, so this is a
+source-level observation rather than an axiom audit. `#assert_core_axioms` is
+not extended. The pool→executor composition over LeanIn's P worker carriers
+(not the transport's four carriers) is LeanIn's named assumption D30, argued and
+not proved (upstream `scidonia/leanin#114`), and none of LeanIn's model results
+is a proof of this repository's runtime. See [the architecture
+note](docs/architecture.md#the-leanin-dependency-and-its-audited-model), [the
+proof map](code_map/proofs.md#the-leanin-dependency-and-its-audited-model) and
+the transport's [Trusted, not
+proven](packages/transport-leanin/README.md#trusted-not-proven).
+
 The wildcard-routing model is served by the LeanIn transport's
 `Nats.Transport.LeanIn.Service.startWildcard`, which has no queue-group
 parameter, subscribes one subscription per distinct supplied pattern on the

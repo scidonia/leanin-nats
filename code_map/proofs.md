@@ -318,9 +318,9 @@ it twice while this list counts it once.
 | cumulative settlement | `all_ack_membership_iff` (`ConsumerAck.lean:56`) | under `all`, the post-state pending list holds exactly the pre-state records whose stream sequence is strictly later than the acknowledged one | example `:127`: sequences 1–3 pending, acknowledgement of 2 leaves only the original sequence-3 record |
 | redelivery refresh | `redelivery_replaces_one_pending_record` (`ConsumerRedelivery.lean:43`) | under `explicit`, a delivery for an already pending sequence refreshes that record, so the sequence occurs exactly once and the incoming record is pending afterwards | example `:110`: sequence 7 at delivery count 1 replaced by the same sequence at count 2 under a new acknowledgement subject |
 
-The statements quantify over `Consumer.step` (`Nats/JetStream/Consumer.lean:67`),
-`State` and `Delivery` (`:37`, `:27`) in the same module, not over a second model of
-the transition. `State.wellFormed` (`:44`) is
+The statements quantify over `Consumer.step` (`Nats/JetStream/Consumer.lean:75`),
+`State` and `Delivery` (`:45`, `:35`) in the same module, not over a second model of
+the transition. `State.wellFormed` (`:52`) is
 `(state.ackPending.map Delivery.streamSeq).Nodup`. All four rest only on axioms
 within the gate's allowlist `{propext, Classical.choice, Quot.sound}`: the proofs use
 `propext` and `Quot.sound` (`all_ack_membership_iff` uses only `propext`), and none
@@ -363,9 +363,9 @@ rather than in the consumer's result modules:
 | --- | --- | --- | --- |
 | invariant and exact settlements | `Delivery.step_preserves_delivery_invariant_and_exact_settlements_advance_floor` (`Nats/JetStream/Invariants/Delivery.lean:778`) | one `Event` preserves `State.wellFormed`; under `AckPolicy.none` the state is unchanged; an `explicit` or `all` acknowledgement, a `term`, and max-deliver exhaustion settle their addressed delivery and advance the floor over the ordered prefix of delivered sequences no longer pending, while a negative or working acknowledgement leaves the floor and frontier in place | example `:1069`: an acknowledgement, a term and an exhaustion each settle sequence 11, advance the floor to it and leave the sequence-12 frontier entry; an `all` acknowledgement settles only sequence 12 and keeps the floor behind pending sequence 11 |
 
-The statement quantifies over `Delivery.step` (`Nats/JetStream/Delivery.lean:310`)
-and that module's `State` (`:101`) and `Event`, not over a second model of the
-transition. `State.wellFormed` (`:119`) is the pending-set invariant: distinct pending
+The statement quantifies over `Delivery.step` (`Nats/JetStream/Delivery.lean:315`)
+and that module's `State` (`:106`) and `Event`, not over a second model of the
+transition. `State.wellFormed` (`:124`) is the pending-set invariant: distinct pending
 stream sequences, a finite `maxAckPending` bound, a strictly increasing frontier
 above the floor, every pending sequence in the frontier, and a pending head when the
 frontier is nonempty. The theorem is gated with the other five at
@@ -539,6 +539,124 @@ reader wants.
 C35 and C36 are fixed-input `decide +kernel` evaluations rather than universal claims,
 so they carry no hypothesis to witness; their declarations and gate records are their
 evidence, stated below.
+
+## The LeanIn dependency and its audited model
+
+This map's gate is not LeanIn's. `#assert_core_axioms`
+(`Nats/Connection/Invariants.lean:48-81`) audits 164 default-build theorem names
+in this repository's own modules (82 connection, 38 client, 38 service, 6
+JetStream; the three policy names sit in a fifth file outside the default build
+and are audited only when built by name). The transport package builds on LeanIn
+pinned at `v0.34.0` (`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`;
+`packages/transport-leanin/lakefile.lean:67`, its `lake-manifest.json`, and
+`flake.lock`'s `leanin` node), and LeanIn carries its own explicit,
+compile-failing axiom audit in `LeanIn/Test/AxiomAudit.lean` with wrapper
+`LeanIn/Test/axiom-audit.sh`:
+
+| module | source theorems | manifest lines |
+| --- | --- | --- |
+| `LeanIn/Model/Cancel.lean` | 62 | `LeanIn/Test/AxiomAudit.lean:83-144` |
+| `LeanIn/Model/Cell.lean` | 19 | `:145-163` |
+| `LeanIn/Model/OwnerLifetime.lean` | 31 | `:164-194` |
+| `LeanIn/Model/Ordering.lean` | 16 | `:195-210` |
+| total | 128 | `:81-211` (manifest block) |
+
+The command resolves each manifest name as a theorem, rejects unknown,
+non-theorem and duplicate names, and fails elaboration for any axiom outside
+`{propext, Classical.choice, Quot.sound}`
+(`LeanIn/Test/AxiomAudit.lean:39-40,45-79`). The wrapper compares the manifest
+with the four source inventories, including `protected`/`public` theorem forms,
+seeds `axiom seeded_bad_axiom : False` with a dependent theorem to confirm a
+failure naming the theorem and the offending axiom, and runs inventory controls
+(`LeanIn/Test/axiom-audit.sh:10-19,86-239,244-468`). The audit is explicit and
+not part of LeanIn's default `lake build` (`LeanIn/Test/AxiomAudit.lean:25-28`),
+and landed in LeanIn v0.11.0 (LeanIn's `docs/releases/0.11.0.md:32`). The
+128-name manifest covers only `Cancel`, `Cell`, `OwnerLifetime` and `Ordering`
+(`LeanIn/Test/AxiomAudit.lean:17-23`): the pool's laws (`Pool.Consistent` and
+its step laws) and the `Multi` obligations are outside that compile-failing
+audit. The `#print axioms` lines in the pool and `Multi` model files are
+LeanIn's own printed reports, not the kernel-record `Lean.collectAxioms` check
+this repository's core gate uses (`Nats/Connection/Invariants.lean:65`; step 4
+above); the pool block (`LeanIn/Model/Pool.lean:628-641`) omits
+`steal_conserves`, so this page claims no axiom reading for that law, and the
+`Multi` obligations' lines are `LeanIn/Model/Multi.lean:1834-1836`. This
+repository does not import the audit module, run its wrapper, or re-check those
+`#print axioms` lines in its gate; it records the pinned upstream audit and its
+manifest.
+
+The audited families whose model results the transport's runtime support draws
+on are cancellation/lifecycle, cell publication and reader lifetime,
+owner-lifetime seal/drain/removal, and wake/pinned ordering; audited results in
+those families include `pending_conservation` (`LeanIn/Model/Cancel.lean:611`),
+`cancelled_settlement_waits` (:2321), `close_registration_no_gap` (:1057),
+`publication_has_one_owner` (:3071), `publication_permanent`
+(`LeanIn/Model/Cell.lean:309`), `live_borrow_blocks_finalization` (:346),
+`reader_outlives_socket_close_and_finalization` (:372),
+`admitted_use_blocks_drain` (`LeanIn/Model/OwnerLifetime.lean:379`),
+`drain_excludes_exact_record_credit` (:391),
+`removal_requires_loop_retirement_and_quiescence` (:436),
+`live_callback_blocks_removal` (:442), `owner_push_does_not_foreign_wake`
+(`LeanIn/Model/Ordering.lean:317`), `both_enqueue_park_orders` (:344),
+`owner_push_take_fifo_step` (:535) and `Pinned.foreign_push_take_fifo_step`
+(:563). They are model theorems audited in LeanIn's model, not proofs of the
+transport package's runtime. Apart from cancellation's runtime correspondence,
+LeanIn's D29 argued link (LeanIn's `docs/decisions.md:508-516,532`), this page
+states no separate runtime correspondence for the other three families; D30's
+composition below is a separate runtime-side assumption.
+
+The composition the LeanIn multi-carrier executor relies on is LeanIn's named
+assumption D30: `Impl.op ⊑ Model.op` is the refinement relation, each
+implementation operation related to its pure-model counterpart, over the
+P-carrier executor composition — P LeanIn worker carriers (not the four
+transport carriers `tcp`, `tls`, `ws` and `wss` the transport package names),
+one `Model.Pool` per carrier, the shared `Model.Inject` work list, and the
+parked-worker flags that `Model.Multi` describes — covering `pushLocal`,
+`pushShared`, `flushLocal`, `stealInto`, `takeLocal`/`tick`, and the places where
+LeanIn's executor `spawn` and `submit` place work (LeanIn's executor operations,
+not this repository's JetStream `Submit` model; LeanIn's
+`docs/decisions.md:520-522`; the notation is scoped to the projection
+`Pool.toModel`). The model's own `Pool.Consistent`
+(`p.inFlight + inj.length + p.taken = p.pushed`, defined at
+`LeanIn/Model/Pool.lean:87`) and its step laws `take_conserves`,
+`steal_conserves`, `submit_conserves` and `spawn_conserves`
+(:274,297,331,463), together with `Multi.reachable_live`,
+`reachable_consistent` and `reachable_bound`
+(`LeanIn/Model/Multi.lean:1418,1436,1441`), are statements over the model, not
+a refinement of the implementation. `Pool.Consistent` with its step laws, along
+with the `Multi` obligations, are outside the four-module audit manifest; the
+pool block (`LeanIn/Model/Pool.lean:628-641`) omits `steal_conserves` (this page
+claims no axiom reading for that law), and D30 records the three obligations'
+printed `#print axioms` lines as exactly `[propext, Quot.sound]`
+(`LeanIn/Model/Multi.lean:1834-1836`; LeanIn's `docs/decisions.md:524`). The
+serializability lemma of LeanIn's `docs/primitive-theory.md` §4 — each critical
+section read as a transaction on the model state — is stated and not proved
+(`:84-90`); without it the executor's critical sections cannot be read as
+transactions on the model state and the per-operation lemmas cannot be
+assembled into the operation-level relation, so D30 is argued, not proved, not a
+LeanIn theorem or guarantee, and tracked at upstream `scidonia/leanin#114` with
+no proof funded (LeanIn's `docs/decisions.md:528-530`). D30 is distinct from
+LeanIn's D15, the separate argued service-level correspondence from LeanIn's
+`Model.Service` to LeanIn's `Runtime.serveBounded`, which D30 neither proves nor
+discharges (LeanIn's `docs/decisions.md:225-242,532`), and progress on P2
+(eventual completion) and P9 (fairness) remains conditional on A6's fairness
+hypothesis because LeanIn's native-thread-creation axiom gives no scheduling
+guarantee (LeanIn's `docs/decisions.md:532`; LeanIn's
+`docs/design/09-proofs.md:8`).
+
+No theorem in this repository bridges to a LeanIn axiom or states a LeanIn
+model result, so `#assert_core_axioms` is not extended: the core package
+declares no LeanIn dependency (`lakefile.toml`; `lake-manifest.json` packages
+list empty), `Nats` and `NatsTest` import no LeanIn module, and the gate modules
+are imported at `Nats.lean:14`, `:25`, `:27` and `:30`. The transport package's
+only theorems are two private helpers, `lookupBundle_subject` and
+`wildcard_mem_handlers_of_handlersFor`
+(`packages/transport-leanin/NatsTransport/LeanIn/Service.lean:666-678,794-799`),
+which state lookup and membership facts over this repository's handler lists;
+by inspection their statements and proofs mention no LeanIn declaration. They
+are not in the gate, so this is a source-level observation rather than an axiom
+audit. `Nats/JetStream/Runtime/Flow.lean`'s liveness bound is a runtime
+heartbeat-stall deadline (`:76-84,161-168`), not a LeanIn liveness or
+composition theorem.
 
 ## Replacement results and the suite (C26–C31)
 
