@@ -452,16 +452,19 @@ def compressionWire : IO Result :=
 
 /-- Acknowledgement spellings. -/
 def ackWire : IO Result :=
-  wireRoundTrip "AckPolicy writes none, all and explicit and reads them back"
-    [(.none, "none"), (.all, "all"), (.explicit, "explicit")]
+  wireRoundTrip
+    "AckPolicy writes none, all, explicit and flow_control and reads them back"
+    [(.none, "none"), (.all, "all"), (.explicit, "explicit"),
+      (.flowControl, "flow_control")]
     AckPolicy.toWire AckPolicy.ofWire
 
-/-- Delivery spellings, including the two the protocol spells with underscores. -/
+/-- Delivery spellings, including the ones the protocol spells with underscores. -/
 def deliverWire : IO Result :=
   wireRoundTrip
-    "DeliverPolicy writes all, last, new, by_start_sequence and by_start_time"
+    "DeliverPolicy writes all, last, new, by_start_sequence, by_start_time and last_per_subject"
     [(.all, "all"), (.last, "last"), (.new, "new"),
-      (.byStartSequence, "by_start_sequence"), (.byStartTime, "by_start_time")]
+      (.byStartSequence, "by_start_sequence"), (.byStartTime, "by_start_time"),
+      (.lastPerSubject, "last_per_subject")]
     DeliverPolicy.toWire DeliverPolicy.ofWire
 
 /-- Replay spellings. -/
@@ -490,13 +493,14 @@ def policyJson : IO Result :=
       storage {repr storageParsed}, discard {repr discardParsed}, \
       compression {repr compressionParsed}"
 
-/-- Each policy parser accepts only this layer's spellings: one unsupported
-spelling is refused and a supported spelling is accepted by the same parser in
-the same run.  `flow_control` and `last_per_subject` are server values this
-layer excludes; `unlimited`, `disk`, `newest`, `timed` and `gzip` are
-near-misses for the stream, compression and replay spellings.  The results are
-read with `Option.isNone` and `Option.isSome`, so a policy parser that coerced a
-same-named constructor into `some` could not pass as a refusal. -/
+/-- Each policy parser accepts only this layer's spellings: unsupported
+spellings are refused and supported spellings are accepted by the same parser in
+the same run.  `undefined` is the server's unmodeled compatibility spelling for
+`all`, and `unlimited`, `disk`, `newest`, `timed` and `gzip` are near-misses for
+the stream, compression and replay spellings; `flow_control` and
+`last_per_subject` are accepted.  The results are read with `Option.isNone` and
+`Option.isSome`, so a policy parser that coerced a same-named constructor into
+`some` could not pass as a refusal. -/
 def policyRefusals : IO Result :=
   let name :=
     "each policy parser refuses an unsupported spelling while accepting a supported one"
@@ -505,15 +509,19 @@ def policyRefusals : IO Result :=
     (StoragePolicy.ofWire "disk").isNone &&
     (DiscardPolicy.ofWire "newest").isNone &&
     (CompressionPolicy.ofWire "gzip").isNone &&
-    (AckPolicy.ofWire "flow_control").isNone &&
-    (DeliverPolicy.ofWire "last_per_subject").isNone &&
+    (AckPolicy.ofWire "undefined").isNone &&
+    (AckPolicy.ofWire "bogus").isNone &&
+    (DeliverPolicy.ofWire "undefined").isNone &&
+    (DeliverPolicy.ofWire "bogus").isNone &&
     (ReplayPolicy.ofWire "timed").isNone
   let accepted :=
     (RetentionPolicy.ofWire "workqueue").isSome &&
     (StoragePolicy.ofWire "memory").isSome &&
     (DiscardPolicy.ofWire "new").isSome &&
     (CompressionPolicy.ofWire "s2").isSome &&
+    (AckPolicy.ofWire "flow_control").isSome &&
     (AckPolicy.ofWire "explicit").isSome &&
+    (DeliverPolicy.ofWire "last_per_subject").isSome &&
     (DeliverPolicy.ofWire "last").isSome &&
     (ReplayPolicy.ofWire "original").isSome
   check name (rejected && accepted)

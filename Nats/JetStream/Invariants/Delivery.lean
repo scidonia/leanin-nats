@@ -846,6 +846,10 @@ theorem step_preserves_delivery_invariant_and_exact_settlements_advance_floor
       refine ⟨take_wellFormed _ state address now hstate, ?_, trivial⟩
       intro h
       cases h
+    | flowControl =>
+      refine ⟨take_wellFormed _ state address now hstate, ?_, trivial⟩
+      intro h
+      cases h
   | ackWaitExpiry now =>
     cases policy with
     | none =>
@@ -862,6 +866,12 @@ theorem step_preserves_delivery_invariant_and_exact_settlements_advance_floor
       · exact ⟨fun _ hex => expiry_pending_of_exhausted _ state now hex,
           fun hnex => expiry_unchanged_of_not_exhausted _ state now hnex⟩
     | all =>
+      refine ⟨expiry_wellFormed _ state now hstate, ?_, ?_⟩
+      · intro h
+        cases h
+      · exact ⟨fun _ hex => expiry_pending_of_exhausted _ state now hex,
+          fun hnex => expiry_unchanged_of_not_exhausted _ state now hnex⟩
+    | flowControl =>
       refine ⟨expiry_wellFormed _ state now hstate, ?_, ?_⟩
       · intro h
         cases h
@@ -899,6 +909,17 @@ theorem step_preserves_delivery_invariant_and_exact_settlements_advance_floor
             cases h
           · intro _
             exact ⟨rfl, rfl⟩
+      | flowControl =>
+        refine ⟨filter_advance_wellFormed _ state
+          (fun current => decide (address.consumerSeq < current.ackAddress.consumerSeq)) hstate,
+          ?_, ?_⟩
+        · intro h
+          cases h
+        · refine ⟨?_, ?_⟩
+          · intro h
+            cases h
+          · intro h
+            cases h
     | term =>
       cases policy with
       | none =>
@@ -919,6 +940,13 @@ theorem step_preserves_delivery_invariant_and_exact_settlements_advance_floor
           cases h
         · intro _
           exact ⟨rfl, rfl⟩
+      | flowControl =>
+        refine ⟨filter_advance_wellFormed _ state
+          (fun current => current.ackAddress.streamSeq != address.streamSeq) hstate, ?_, ?_⟩
+        · intro h
+          cases h
+        · intro _
+          exact ⟨rfl, rfl⟩
     | nak now =>
       cases policy with
       | none => exact ⟨hstate, (fun _ => rfl), ⟨rfl, rfl⟩⟩
@@ -930,6 +958,10 @@ theorem step_preserves_delivery_invariant_and_exact_settlements_advance_floor
         refine ⟨nak_wellFormed _ state address now hstate, ?_, ⟨rfl, rfl⟩⟩
         intro h
         cases h
+      | flowControl =>
+        refine ⟨nak_wellFormed _ state address now hstate, ?_, ⟨rfl, rfl⟩⟩
+        intro h
+        cases h
     | working now =>
       cases policy with
       | none => exact ⟨hstate, (fun _ => rfl), ⟨rfl, rfl⟩⟩
@@ -938,6 +970,10 @@ theorem step_preserves_delivery_invariant_and_exact_settlements_advance_floor
         intro h
         cases h
       | all =>
+        refine ⟨working_wellFormed _ state address now hstate, ?_, ⟨rfl, rfl⟩⟩
+        intro h
+        cases h
+      | flowControl =>
         refine ⟨working_wellFormed _ state address now hstate, ?_, ⟨rfl, rfl⟩⟩
         intro h
         cases h

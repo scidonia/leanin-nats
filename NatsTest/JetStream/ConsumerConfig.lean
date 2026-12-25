@@ -24,7 +24,7 @@ open Lean
 open Nats.JetStream
 
 /-- A consumer config object as a server sends it: every modeled member, both
-name members equal as the server requires, plus `description`, `backoff` and
+name members equal as the server requires, plus `description` and
 `priority_groups`, which this module does not model and must ignore. -/
 private def serverShaped : String :=
   "{\"name\":\"consumer-7\"," ++
@@ -41,8 +41,12 @@ private def serverShaped : String :=
   "\"deliver_group\":\"workers\"," ++
   "\"max_ack_pending\":1000," ++
   "\"max_waiting\":512," ++
-  "\"description\":\"ignored\"," ++
   "\"backoff\":[1000000000,2000000000]," ++
+  "\"filter_subjects\":[\"orders.created\",\"orders.updated\"]," ++
+  "\"max_batch\":50," ++
+  "\"flow_control\":true," ++
+  "\"idle_heartbeat\":1000000000," ++
+  "\"description\":\"ignored\"," ++
   "\"priority_groups\":[{\"group\":\"workers\"}]}"
 
 /-- The record `serverShaped` decodes to. -/
@@ -60,18 +64,28 @@ private def expected : ConsumerConfig :=
     deliver_subject := some "deliver.orders"
     deliver_group := some "workers"
     max_ack_pending := some 1000
-    max_waiting := some 512 }
+    max_waiting := some 512
+    backoff := #[1000000000, 2000000000]
+    filter_subjects := #["orders.created", "orders.updated"]
+    max_batch := some 50
+    flow_control := true
+    idle_heartbeat := some 1000000000 }
 
 /-- The canonical compressed form of `expected`. -/
 private def expectedText : String :=
   "{\"ack_policy\":\"explicit\"," ++
   "\"ack_wait\":30000000000," ++
+  "\"backoff\":[1000000000,2000000000]," ++
   "\"deliver_group\":\"workers\"," ++
   "\"deliver_policy\":\"by_start_sequence\"," ++
   "\"deliver_subject\":\"deliver.orders\"," ++
   "\"durable_name\":\"consumer-7\"," ++
   "\"filter_subject\":\"orders.created\"," ++
+  "\"filter_subjects\":[\"orders.created\",\"orders.updated\"]," ++
+  "\"flow_control\":true," ++
+  "\"idle_heartbeat\":1000000000," ++
   "\"max_ack_pending\":1000," ++
+  "\"max_batch\":50," ++
   "\"max_deliver\":5," ++
   "\"max_waiting\":512," ++
   "\"name\":\"consumer-7\"," ++
@@ -80,7 +94,8 @@ private def expectedText : String :=
   "\"replay_policy\":\"original\"}"
 
 /-- The record an empty consumer config decodes to: the three policy members
-take the server's defaults and every `Option` member stays `none`. -/
+take the server's defaults, every `Option` member stays `none`, the two arrays
+stay empty and `flow_control` stays `false`. -/
 private def allDefaults : ConsumerConfig :=
   { name := none
     durable_name := none
@@ -95,12 +110,18 @@ private def allDefaults : ConsumerConfig :=
     deliver_subject := none
     deliver_group := none
     max_ack_pending := none
-    max_waiting := none }
+    max_waiting := none
+    backoff := #[]
+    filter_subjects := #[]
+    max_batch := none
+    flow_control := false
+    idle_heartbeat := none }
 
 /-- The canonical compressed form of `allDefaults`: every `none` member is
-omitted, leaving only the three non-optional policy members. -/
+omitted and the empty arrays are omitted, leaving the three non-optional
+policy members and the always-written `flow_control` flag. -/
 private def defaultsText : String :=
-  "{\"ack_policy\":\"none\",\"deliver_policy\":\"all\",\"replay_policy\":\"instant\"}"
+  "{\"ack_policy\":\"none\",\"deliver_policy\":\"all\",\"flow_control\":false,\"replay_policy\":\"instant\"}"
 
 /-- Decode `serverShaped` and compare it with `expected`: each member of the
 literal is bound to its own field, including the two name members and every
@@ -135,7 +156,7 @@ def omittedDefaults : IO Result :=
   let name :=
     "an empty consumer config decodes with the policy defaults and no overrides, ignoring unknown members"
   let unknownOnly :=
-    "{\"description\":\"ignored\",\"max_bytes\":1024,\"filter_subjects\":[\"orders.*\"],\"paused\":true}"
+    "{\"description\":\"ignored\",\"max_bytes\":1024,\"priority_groups\":[{\"group\":\"workers\"}],\"paused\":true}"
   let empty := ConsumerConfig.ofJsonString? "{}"
   let unknown := ConsumerConfig.ofJsonString? unknownOnly
   let encoded := empty.toOption.map fun config => Json.compress (Lean.toJson config)
@@ -154,19 +175,20 @@ def policySpellings : IO Result :=
   let ackCase (spelling : String) : String × String :=
     ("{\"ack_policy\":\"" ++ spelling ++ "\"}",
       "{\"ack_policy\":\"" ++ spelling ++
-        "\",\"deliver_policy\":\"all\",\"replay_policy\":\"instant\"}")
+        "\",\"deliver_policy\":\"all\",\"flow_control\":false,\"replay_policy\":\"instant\"}")
   let deliverCase (spelling : String) : String × String :=
     ("{\"deliver_policy\":\"" ++ spelling ++ "\"}",
       "{\"ack_policy\":\"none\",\"deliver_policy\":\"" ++ spelling ++
-        "\",\"replay_policy\":\"instant\"}")
+        "\",\"flow_control\":false,\"replay_policy\":\"instant\"}")
   let replayCase (spelling : String) : String × String :=
     ("{\"replay_policy\":\"" ++ spelling ++ "\"}",
-      "{\"ack_policy\":\"none\",\"deliver_policy\":\"all\",\"replay_policy\":\"" ++
+      "{\"ack_policy\":\"none\",\"deliver_policy\":\"all\",\"flow_control\":false,\"replay_policy\":\"" ++
         spelling ++ "\"}")
   let cases : List (String × String) :=
-    [ackCase "none", ackCase "all", ackCase "explicit",
+    [ackCase "none", ackCase "all", ackCase "explicit", ackCase "flow_control",
       deliverCase "all", deliverCase "last", deliverCase "new",
       deliverCase "by_start_sequence", deliverCase "by_start_time",
+      deliverCase "last_per_subject",
       replayCase "instant", replayCase "original"]
   let outcomes := cases.map fun (text, expectedText) =>
     match ConsumerConfig.ofJsonString? text with
@@ -174,7 +196,7 @@ def policySpellings : IO Result :=
     | .ok config => Json.compress (Lean.toJson config) == expectedText
   check name (outcomes.all id) s!"cases {repr cases}, outcomes {repr outcomes}"
 
-/-- The four optional numeric members encode the server's "no override":
+/-- The six optional numeric members encode the server's "no override":
 absent and zero both decode as `none`, while a nonzero value — including the
 `-1` unlimited `max_deliver` — is kept as sent.  The zero record encodes with
 those keys omitted. -/
@@ -183,28 +205,34 @@ def zeroSentinels : IO Result :=
     "absent or zero optional limits decode as none while nonzero sentinels are kept"
   let zeroText :=
     "{\"name\":\"consumer-7\"," ++
-    "\"ack_wait\":0,\"max_deliver\":0,\"max_ack_pending\":0,\"max_waiting\":0}"
+    "\"ack_wait\":0,\"max_deliver\":0,\"max_ack_pending\":0,\"max_waiting\":0," ++
+    "\"max_batch\":0,\"idle_heartbeat\":0}"
   let sentinelText :=
     "{\"name\":\"consumer-7\"," ++
     "\"ack_wait\":30000000000,\"max_deliver\":-1," ++
-    "\"max_ack_pending\":1000,\"max_waiting\":512}"
+    "\"max_ack_pending\":1000,\"max_waiting\":512," ++
+    "\"max_batch\":25,\"idle_heartbeat\":1000000000}"
   match ConsumerConfig.ofJsonString? zeroText,
       ConsumerConfig.ofJsonString? sentinelText with
   | .ok zero, .ok sentinels =>
     let zeroEncoded := Json.compress (Lean.toJson zero)
     let zeroTextExact : String :=
-      "{\"ack_policy\":\"none\",\"deliver_policy\":\"all\",\"name\":\"consumer-7\"," ++
-      "\"replay_policy\":\"instant\"}"
+      "{\"ack_policy\":\"none\",\"deliver_policy\":\"all\",\"flow_control\":false," ++
+      "\"name\":\"consumer-7\",\"replay_policy\":\"instant\"}"
     check name
       (zero.ack_wait == none &&
         zero.max_deliver == none &&
         zero.max_ack_pending == none &&
         zero.max_waiting == none &&
+        zero.max_batch == none &&
+        zero.idle_heartbeat == none &&
         zeroEncoded == zeroTextExact &&
         sentinels.ack_wait == some 30000000000 &&
         sentinels.max_deliver == some (-1) &&
         sentinels.max_ack_pending == some 1000 &&
-        sentinels.max_waiting == some 512)
+        sentinels.max_waiting == some 512 &&
+        sentinels.max_batch == some 25 &&
+        sentinels.idle_heartbeat == some 1000000000)
       s!"zero {repr zero}, encoded {zeroEncoded}, sentinels {repr sentinels}"
   | _, _ => check name false "a fixture failed to decode"
 
@@ -279,21 +307,214 @@ def refusals : IO Result :=
 
 /-- An acknowledgement spelling this layer does not support is refused at the
 configuration boundary, while the otherwise identical configuration naming a
-supported spelling is accepted by the same decoder in the same run.  The
-refusal is read with `Option.isNone`, so a parser that coerced the `.none`
-constructor into `some` could not pass as a refusal. -/
+supported spelling — including `flow_control` — is accepted by the same decoder
+in the same run.  The refusal is read with `Option.isNone`, so a parser that
+coerced the `.none` constructor into `some` could not pass as a refusal. -/
 def unsupportedAckSpelling : IO Result :=
   let name :=
     "a consumer config naming an unsupported ack_policy is refused while the same config with a supported spelling is accepted"
-  let refused := ConsumerConfig.ofJsonString? "{\"ack_policy\":\"flow_control\"}"
+  let refused := ConsumerConfig.ofJsonString? "{\"ack_policy\":\"undefined\"}"
+  let acceptedFlow := ConsumerConfig.ofJsonString? "{\"ack_policy\":\"flow_control\"}"
   let accepted := ConsumerConfig.ofJsonString? "{\"ack_policy\":\"explicit\"}"
+  let decodedFlow : Option AckPolicy :=
+    acceptedFlow.toOption.map fun config => config.ack_policy
   let decodedAck : Option AckPolicy :=
     accepted.toOption.map fun config => config.ack_policy
   check name
     (refused.toOption.isNone &&
       accepted.toOption.isSome &&
-      decodedAck == some AckPolicy.explicit)
-    s!"flow_control {repr refused}, explicit {repr accepted}"
+      decodedAck == some AckPolicy.explicit &&
+      decodedFlow == some AckPolicy.flowControl)
+    s!"undefined {repr refused}, flow_control {repr acceptedFlow}, explicit {repr accepted}"
+
+/-- `backoff` decodes a schedule of nonnegative nanosecond delays, defaults to
+empty when absent, encodes omitted when empty, and refuses a wrong-typed array,
+`null` and a wrong-typed or negative element, each paired with a valid
+counterpart accepted by the same decoder in the same run. -/
+def backoffMember : IO Result :=
+  let name :=
+    "backoff decodes a nonnegative nanosecond schedule, defaults to empty and refuses malformed arrays"
+  let positive :=
+    "{\"ack_policy\":\"none\",\"backoff\":[1000000000,2000000000]," ++
+    "\"deliver_policy\":\"all\",\"flow_control\":false,\"replay_policy\":\"instant\"}"
+  let decoded := ConsumerConfig.ofJsonString? "{\"backoff\":[1000000000,2000000000]}"
+  let absent := ConsumerConfig.ofJsonString? "{}"
+  let empty := ConsumerConfig.ofJsonString? "{\"backoff\":[]}"
+  let bad :=
+    ["{\"backoff\":\"1s\"}", "{\"backoff\":null}",
+      "{\"backoff\":[1000000000,\"two\"]}", "{\"backoff\":[-1]}"]
+  let good := ["{\"backoff\":[1000000000]}", "{\"backoff\":[0]}"]
+  let decodedOk := decoded.toOption.map fun config =>
+    config.backoff == #[1000000000, 2000000000] &&
+      Json.compress (Lean.toJson config) == positive
+  let absentOk := absent.toOption.map fun config =>
+    config.backoff.isEmpty && Json.compress (Lean.toJson config) == defaultsText
+  let emptyOk := empty.toOption.map fun config =>
+    config.backoff.isEmpty && Json.compress (Lean.toJson config) == defaultsText
+  check name
+    (decodedOk == some true && absentOk == some true && emptyOk == some true &&
+      bad.all (fun text => (ConsumerConfig.ofJsonString? text).toOption.isNone) &&
+      good.all (fun text => (ConsumerConfig.ofJsonString? text).toOption.isSome))
+    s!"decoded {repr decoded}, absent {repr absent}, empty {repr empty}, \
+      refused {bad.map fun text => (ConsumerConfig.ofJsonString? text).toOption.isNone}, \
+      accepted {good.map fun text => (ConsumerConfig.ofJsonString? text).toOption.isSome}"
+
+/-- `filter_subjects` decodes an array of subject strings, defaults to empty when
+absent, encodes omitted when empty, and refuses a wrong-typed array, `null` and
+a wrong-typed element, each paired with a valid counterpart accepted by the
+same decoder in the same run. -/
+def filterSubjectsMember : IO Result :=
+  let name :=
+    "filter_subjects decodes subject filters, defaults to empty and refuses malformed arrays"
+  let positive :=
+    "{\"ack_policy\":\"none\",\"deliver_policy\":\"all\"," ++
+    "\"filter_subjects\":[\"orders.created\",\"orders.updated\"]," ++
+    "\"flow_control\":false,\"replay_policy\":\"instant\"}"
+  let decoded :=
+    ConsumerConfig.ofJsonString? "{\"filter_subjects\":[\"orders.created\",\"orders.updated\"]}"
+  let absent := ConsumerConfig.ofJsonString? "{}"
+  let empty := ConsumerConfig.ofJsonString? "{\"filter_subjects\":[]}"
+  let bad :=
+    ["{\"filter_subjects\":\"orders.*\"}", "{\"filter_subjects\":null}",
+      "{\"filter_subjects\":[\"orders.created\",1]}"]
+  let good := ["{\"filter_subjects\":[\"orders.*\"]}"]
+  let decodedOk := decoded.toOption.map fun config =>
+    config.filter_subjects == #["orders.created", "orders.updated"] &&
+      Json.compress (Lean.toJson config) == positive
+  let absentOk := absent.toOption.map fun config =>
+    config.filter_subjects.isEmpty && Json.compress (Lean.toJson config) == defaultsText
+  let emptyOk := empty.toOption.map fun config =>
+    config.filter_subjects.isEmpty && Json.compress (Lean.toJson config) == defaultsText
+  check name
+    (decodedOk == some true && absentOk == some true && emptyOk == some true &&
+      bad.all (fun text => (ConsumerConfig.ofJsonString? text).toOption.isNone) &&
+      good.all (fun text => (ConsumerConfig.ofJsonString? text).toOption.isSome))
+    s!"decoded {repr decoded}, absent {repr absent}, empty {repr empty}, \
+      refused {bad.map fun text => (ConsumerConfig.ofJsonString? text).toOption.isNone}, \
+      accepted {good.map fun text => (ConsumerConfig.ofJsonString? text).toOption.isSome}"
+
+/-- `max_batch` is a nonnegative integer override: absent and zero decode as
+`none`, a positive value is kept and encoded, and a negative, fractional,
+non-numeric or `null` value is refused, paired with a valid counterpart. -/
+def maxBatchMember : IO Result :=
+  let name :=
+    "max_batch decodes a positive batch size, treats absent or zero as none and refuses negative or wrong-typed values"
+  let positive :=
+    "{\"ack_policy\":\"none\",\"deliver_policy\":\"all\",\"flow_control\":false," ++
+    "\"max_batch\":25,\"replay_policy\":\"instant\"}"
+  let decoded := ConsumerConfig.ofJsonString? "{\"max_batch\":25}"
+  let zero := ConsumerConfig.ofJsonString? "{\"max_batch\":0}"
+  let absent := ConsumerConfig.ofJsonString? "{}"
+  let bad :=
+    ["{\"max_batch\":-1}", "{\"max_batch\":\"25\"}", "{\"max_batch\":null}",
+      "{\"max_batch\":0.5}"]
+  let good := ["{\"max_batch\":1}", "{\"max_batch\":0}"]
+  let decodedOk := decoded.toOption.map fun config =>
+    config.max_batch == some 25 && Json.compress (Lean.toJson config) == positive
+  let zeroOk := zero.toOption.map fun config =>
+    config.max_batch == none && Json.compress (Lean.toJson config) == defaultsText
+  let absentOk := absent.toOption.map fun config =>
+    config.max_batch == none && Json.compress (Lean.toJson config) == defaultsText
+  check name
+    (decodedOk == some true && zeroOk == some true && absentOk == some true &&
+      bad.all (fun text => (ConsumerConfig.ofJsonString? text).toOption.isNone) &&
+      good.all (fun text => (ConsumerConfig.ofJsonString? text).toOption.isSome))
+    s!"decoded {repr decoded}, zero {repr zero}, absent {repr absent}, \
+      refused {bad.map fun text => (ConsumerConfig.ofJsonString? text).toOption.isNone}, \
+      accepted {good.map fun text => (ConsumerConfig.ofJsonString? text).toOption.isSome}"
+
+/-- `flow_control` is a boolean flag: absent decodes as `false`, a present
+boolean is kept, it is written even when `false`, and a wrong-typed or `null`
+value is refused, paired with a valid counterpart. -/
+def flowControlMember : IO Result :=
+  let name :=
+    "flow_control decodes a boolean, defaults to false, is always written and refuses wrong-typed values"
+  let trueText :=
+    "{\"ack_policy\":\"none\",\"deliver_policy\":\"all\",\"flow_control\":true," ++
+    "\"replay_policy\":\"instant\"}"
+  let decodedTrue := ConsumerConfig.ofJsonString? "{\"flow_control\":true}"
+  let decodedFalse := ConsumerConfig.ofJsonString? "{\"flow_control\":false}"
+  let absent := ConsumerConfig.ofJsonString? "{}"
+  let bad :=
+    ["{\"flow_control\":1}", "{\"flow_control\":null}", "{\"flow_control\":\"true\"}",
+      "{\"flow_control\":[]}"]
+  let good := ["{\"flow_control\":true}", "{\"flow_control\":false}"]
+  let trueOk := decodedTrue.toOption.map fun config =>
+    config.flow_control == true && Json.compress (Lean.toJson config) == trueText
+  let falseOk := decodedFalse.toOption.map fun config =>
+    config.flow_control == false && Json.compress (Lean.toJson config) == defaultsText
+  let absentOk := absent.toOption.map fun config =>
+    config.flow_control == false && Json.compress (Lean.toJson config) == defaultsText
+  check name
+    (trueOk == some true && falseOk == some true && absentOk == some true &&
+      bad.all (fun text => (ConsumerConfig.ofJsonString? text).toOption.isNone) &&
+      good.all (fun text => (ConsumerConfig.ofJsonString? text).toOption.isSome))
+    s!"true {repr decodedTrue}, false {repr decodedFalse}, absent {repr absent}, \
+      refused {bad.map fun text => (ConsumerConfig.ofJsonString? text).toOption.isNone}, \
+      accepted {good.map fun text => (ConsumerConfig.ofJsonString? text).toOption.isSome}"
+
+/-- `idle_heartbeat` is a nonnegative nanosecond override: absent and zero decode
+as `none`, a positive value is kept and encoded, and a negative, fractional,
+non-numeric or `null` value is refused, paired with a valid counterpart. -/
+def idleHeartbeatMember : IO Result :=
+  let name :=
+    "idle_heartbeat decodes a positive heartbeat interval, treats absent or zero as none and refuses negative or wrong-typed values"
+  let positive :=
+    "{\"ack_policy\":\"none\",\"deliver_policy\":\"all\",\"flow_control\":false," ++
+    "\"idle_heartbeat\":1000000000,\"replay_policy\":\"instant\"}"
+  let decoded := ConsumerConfig.ofJsonString? "{\"idle_heartbeat\":1000000000}"
+  let zero := ConsumerConfig.ofJsonString? "{\"idle_heartbeat\":0}"
+  let absent := ConsumerConfig.ofJsonString? "{}"
+  let bad :=
+    ["{\"idle_heartbeat\":-1}", "{\"idle_heartbeat\":\"1s\"}",
+      "{\"idle_heartbeat\":null}", "{\"idle_heartbeat\":0.5}"]
+  let good := ["{\"idle_heartbeat\":1}", "{\"idle_heartbeat\":0}"]
+  let decodedOk := decoded.toOption.map fun config =>
+    config.idle_heartbeat == some 1000000000 &&
+      Json.compress (Lean.toJson config) == positive
+  let zeroOk := zero.toOption.map fun config =>
+    config.idle_heartbeat == none && Json.compress (Lean.toJson config) == defaultsText
+  let absentOk := absent.toOption.map fun config =>
+    config.idle_heartbeat == none && Json.compress (Lean.toJson config) == defaultsText
+  check name
+    (decodedOk == some true && zeroOk == some true && absentOk == some true &&
+      bad.all (fun text => (ConsumerConfig.ofJsonString? text).toOption.isNone) &&
+      good.all (fun text => (ConsumerConfig.ofJsonString? text).toOption.isSome))
+    s!"decoded {repr decoded}, zero {repr zero}, absent {repr absent}, \
+      refused {bad.map fun text => (ConsumerConfig.ofJsonString? text).toOption.isNone}, \
+      accepted {good.map fun text => (ConsumerConfig.ofJsonString? text).toOption.isSome}"
+
+/-- A server-shaped flow-control consumer combines `ack_policy: flow_control`,
+`deliver_policy: last_per_subject`, `filter_subjects`, `max_batch`,
+`flow_control: true` and `idle_heartbeat`: every setting decodes to its own
+field and the re-encoded text decodes back to the same record. -/
+def flowControlConsumer : IO Result :=
+  let name :=
+    "a flow-control last_per_subject consumer decodes its settings and round-trips through JSON"
+  let text :=
+    "{\"durable_name\":\"fc\"," ++
+    "\"ack_policy\":\"flow_control\"," ++
+    "\"deliver_policy\":\"last_per_subject\"," ++
+    "\"filter_subjects\":[\"orders.created\",\"orders.updated\"]," ++
+    "\"max_batch\":50," ++
+    "\"deliver_subject\":\"deliver.orders\"," ++
+    "\"max_ack_pending\":1000," ++
+    "\"flow_control\":true," ++
+    "\"idle_heartbeat\":1000000000}"
+  match ConsumerConfig.ofJsonString? text with
+  | .error message => check name false s!"decode failed: {message}"
+  | .ok config =>
+    let encoded := Json.compress (Lean.toJson config)
+    let roundTrip := (ConsumerConfig.ofJsonString? encoded).toOption == some config
+    check name
+      (config.ack_policy == .flowControl &&
+        config.deliver_policy == .lastPerSubject &&
+        config.filter_subjects == #["orders.created", "orders.updated"] &&
+        config.max_batch == some 50 &&
+        config.flow_control == true &&
+        config.idle_heartbeat == some 1000000000 &&
+        roundTrip)
+      s!"config {repr config}, encoded {encoded}, round trip {roundTrip}"
 
 /-- Every consumer config check. -/
 def run : IO (List Result) := do
@@ -306,7 +527,14 @@ def run : IO (List Result) := do
   let names ← nameRelation
   let refused ← refusals
   let ackSpelling ← unsupportedAckSpelling
+  let backoff ← backoffMember
+  let filterSubjects ← filterSubjectsMember
+  let maxBatch ← maxBatchMember
+  let flowControl ← flowControlMember
+  let idleHeartbeat ← idleHeartbeatMember
+  let flowConsumer ← flowControlConsumer
   return [literal, canonical, defaults, policies, zero, pushPull, names,
-    refused, ackSpelling]
+    refused, ackSpelling, backoff, filterSubjects, maxBatch, flowControl,
+    idleHeartbeat, flowConsumer]
 
 end NatsTest.JetStream.ConsumerConfig

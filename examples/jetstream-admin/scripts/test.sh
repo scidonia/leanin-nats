@@ -7,6 +7,7 @@
 #   AD2                consumer create/info/delete:      JetStreamAdminAD2Contract.lean
 #   AD3                stream and consumer list/names:   JetStreamAdminAD3Contract.lean
 #   AD4                stream config breadth round trip: JetStreamAdminAD4Contract.lean
+#   AD5                consumer config breadth round trip: JetStreamAdminAD5Contract.lean
 #
 # The broker is `nats-server -js` with a store directory under this run's
 # temporary directory, listening on a kernel-chosen loopback port.  The script
@@ -22,7 +23,7 @@
 #
 # Run from the flake's shell:
 #
-#   nix develop -c bash examples/jetstream-admin/scripts/test.sh [AD2|AD3|AD4]
+#   nix develop -c bash examples/jetstream-admin/scripts/test.sh [AD2|AD3|AD4|AD5]
 set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -34,8 +35,9 @@ case "$selector" in
   AD2) driver="JetStreamAdminAD2Contract.lean"; target="jetstream-admin-ad2-contract" ;;
   AD3) driver="JetStreamAdminAD3Contract.lean"; target="jetstream-admin-ad3-contract" ;;
   AD4) driver="JetStreamAdminAD4Contract.lean"; target="jetstream-admin-ad4-contract" ;;
+  AD5) driver="JetStreamAdminAD5Contract.lean"; target="jetstream-admin-ad5-contract" ;;
   *)
-    echo "unknown scenario selector '$selector': expected AD1, AD2, AD3 or AD4" >&2
+    echo "unknown scenario selector '$selector': expected AD1, AD2, AD3, AD4 or AD5" >&2
     exit 2
     ;;
 esac

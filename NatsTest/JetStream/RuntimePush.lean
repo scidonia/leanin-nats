@@ -727,10 +727,10 @@ private def acknowledgesAfterHandlerRun : IO Observation := do
 /-- RP2: a delivery with no reply subject still reaches the handler with no
 parsed address; an accepting handler's outcome has nowhere to be settled, so
 the run reports the missing address and publishes nothing. -/
-private def missingAddressRun : IO Observation := do
+private def missingAddressRun (policy : AckPolicy) : IO Observation := do
   let message := unaddressedMessage "orders.created:7"
   let script ← newScript [message]
-  let outcome ← execute script (configWith .explicit) (acceptingHandler script)
+  let outcome ← execute script (configWith policy) (acceptingHandler script)
   let effects ← script.effects.get
   let settlements ← script.settlements.get
   let expected : List Effect :=
@@ -835,7 +835,7 @@ def acknowledgesAfterHandler : IO Result := do
      without settling"
   attempt name do
     let accepted ← acknowledgesAfterHandlerRun
-    let missing ← missingAddressRun
+    let missing ← missingAddressRun .explicit
     let unreadable ← unreadableAddressRun
     let exception ← missingAddressExceptionRun
     let working ← workingTimeRun
@@ -955,14 +955,14 @@ def negativeAcknowledgementTime : IO Result := do
     let refusedCleanup ← refusedNegativeAcknowledgementCleanupRun
     pure [timed, refused, refusedCleanup]
 
-/-- RP4: an explicit refusal publishes TERM on the delivery's exact reply
-subject. -/
-private def refusalRun : IO Observation := do
+/-- RP4: a refusal publishes TERM on the delivery's exact reply subject under
+the given acknowledgement policy. -/
+private def refusalRun (policy : AckPolicy) : IO Observation := do
   let address := scriptedAddress 1 7 1
   let message := addressedMessage address "orders.created:7"
   let reply := acknowledgementSubject address
   let script ← newScript [message]
-  let outcome ← execute script (configWith .explicit)
+  let outcome ← execute script (configWith policy)
     (fun message address => do
       recordHandler script message address
       pure .term)
@@ -988,7 +988,7 @@ def refusalPublishesTerm : IO Result := do
     "an explicit refusal publishes a term on the delivery's acknowledgement \
      subject"
   attempt name do
-    let refused ← refusalRun
+    let refused ← refusalRun .explicit
     pure [refused]
 
 /-- The handler RP5 uses: it records the delivery, waits until the reading
@@ -1296,8 +1296,9 @@ def noneDispatchesWithoutSettlement : IO Result := do
     let explicit ← explicitControlRun
     pure [dispatchOnly, explicit]
 
-/-- RP8: under `.all`, a later delivery's acknowledgement is withheld while an
-earlier handler has not decided.  The earlier handler holds a latch; the later
+/-- RP8: under a cumulative policy (`.all` or `.flowControl`), a later
+delivery's acknowledgement is withheld while an earlier handler has not
+decided.  The earlier handler holds a latch; the later
 handler returns at once, and its acknowledgement may only be published after
 the earlier handler is released.
 
@@ -1307,7 +1308,7 @@ the later acknowledgement, so the control requires the detector to record it:
 the withheld run's empty record then means the detector observed no premature
 settlement, rather than that the detector never fires.  The control has its own
 script, so it leaves the run's settlement record untouched. -/
-private def cumulativeWithholdingRun : IO Observation := do
+private def cumulativeWithholdingRun (policy : AckPolicy) : IO Observation := do
   let earlier := scriptedAddress 1 7 1
   let later := scriptedAddress 1 9 2
   let earlierMessage := addressedMessage earlier "orders.created:7"
@@ -1335,7 +1336,7 @@ private def cumulativeWithholdingRun : IO Observation := do
           ((← script.heldConsumerSeq.get) == some earlier.consumerSeq)
         let _ ← Std.CloseableChannel.Sync.trySend laterSignal ()
       pure .ack
-  let task ← start script (configWith .all) handler
+  let task ← start script (configWith policy) handler
   let started ← awaitSignal laterSignal eventDeadlineMs
   let startedWhileHeld := started && (← laterHeld.get)
   let current ← script.heldConsumerSeq.get
@@ -1389,14 +1390,15 @@ def cumulativeAcknowledgementWithholdsLaterAck : IO Result := do
     "under a cumulative policy, a later acknowledgement is withheld until an \
      earlier handler has decided"
   attempt name do
-    let withheld ← cumulativeWithholdingRun
+    let withheld ← cumulativeWithholdingRun .all
     pure [withheld]
 
-/-- RP9: under `.all`, an earlier delivery that was negative-acknowledged is
-redelivered and retried to a terminal decision before a later acknowledgement
-may settle it.  The retry handler holds a latch; the later handler accepts at
-once, and its acknowledgement may only be published after the retry decides. -/
-private def retryRun : IO Observation := do
+/-- RP9: under a cumulative policy (`.all` or `.flowControl`), an earlier
+delivery that was negative-acknowledged is redelivered and retried to a
+terminal decision before a later acknowledgement may settle it.  The retry
+handler holds a latch; the later handler accepts at once, and its
+acknowledgement may only be published after the retry decides. -/
+private def retryRun (policy : AckPolicy) : IO Observation := do
   let earlier := scriptedAddress 1 7 1
   let retried := scriptedAddress 2 7 1
   let later := scriptedAddress 1 9 2
@@ -1431,7 +1433,7 @@ private def retryRun : IO Observation := do
         pure .ack
       else
         pure .nak
-  let task ← start script (configWith .all) handler
+  let task ← start script (configWith policy) handler
   let laterRan ← awaitPromiseWithin laterDone eventDeadlineMs
   let retryHeld ← pollUntil ((← IO.monoMsNow) + eventDeadlineMs) (do
     let current ← script.heldConsumerSeq.get
@@ -1471,8 +1473,24 @@ def retriedDeliveryPrecedesLaterAck : IO Result := do
     "under a cumulative policy, a negative-acknowledged delivery is retried to \
      a terminal decision before a later acknowledgement settles it"
   attempt name do
-    let retried ← retryRun
+    let retried ← retryRun .all
     pure [retried]
+
+/-- Under `.flowControl`, the push runtime settles and withholds exactly like
+`.all`: a refusal publishes TERM and drains, a delivery with no address reports
+the missing acknowledgement address, a later acknowledgement is withheld while
+an earlier handler has not decided, and a negative-acknowledged delivery is
+retried to a terminal decision before a later acknowledgement settles it. -/
+def flowControlSettlesLikeAll : IO Result := do
+  let name :=
+    "under the flow_control policy, settlements and withholding match the \
+     cumulative all policy"
+  attempt name do
+    let refused ← refusalRun .flowControl
+    let missing ← missingAddressRun .flowControl
+    let withheld ← cumulativeWithholdingRun .flowControl
+    let retried ← retryRun .flowControl
+    pure [refused, missing, withheld, retried]
 
 /-- Every check of the push runtime: its subscription and interest flush, the
 settlement each handler outcome publishes at the time it was decided, the
@@ -1489,9 +1507,10 @@ def run : IO (List Result) := do
   let dispatchOnly ← noneDispatchesWithoutSettlement
   let cumulative ← cumulativeAcknowledgementWithholdsLaterAck
   let retry ← retriedDeliveryPrecedesLaterAck
+  let flowControl ← flowControlSettlesLikeAll
   let results : List Result :=
     [ subscription, settlement, negative, refusal, exception, redelivery
-    , dispatchOnly, cumulative, retry ]
+    , dispatchOnly, cumulative, retry, flowControl ]
   return results
 
 end NatsTest.JetStream.RuntimePush

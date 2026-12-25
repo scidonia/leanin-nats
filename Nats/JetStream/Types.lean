@@ -130,9 +130,12 @@ def CompressionPolicy.ofWire : String → Option CompressionPolicy
 /-- How a consumer acknowledges the messages it receives.
 
 `none` acknowledges implicitly on delivery, `all` acknowledges the delivered
-message and every consumer sequence below it, and `explicit` acknowledges each
-message on its own.  `all` is consumer-sequence scoped, not subject scoped: the
-server's `AckAll` acks every sequence below the one being acknowledged. -/
+message and every consumer sequence below it, `explicit` acknowledges each
+message on its own, and `flow_control` is the server's flow-control
+acknowledgement policy, whose acknowledgements settle like `all`: the server's
+`AckFlowControl` path shares the `AckAll` case (`server/consumer.go:362-365,
+3914`).  `all` is consumer-sequence scoped, not subject scoped: the server's
+`AckAll` acks every sequence below the one being acknowledged. -/
 inductive AckPolicy where
   /-- No acknowledgement is required. -/
   | none
@@ -140,32 +143,36 @@ inductive AckPolicy where
   | all
   /-- Acknowledge each message individually. -/
   | explicit
+  /-- Flow-control acknowledgement: settles like `all`. -/
+  | flowControl
   deriving Repr, DecidableEq, BEq, Inhabited
 
-/-- The acknowledgement spellings this layer supports, in protocol order; the
-server's `flow_control` value is not modeled. -/
-def AckPolicy.wireValues : List String := ["none", "all", "explicit"]
+/-- The acknowledgement spellings this layer supports, in protocol order. -/
+def AckPolicy.wireValues : List String := ["none", "all", "explicit", "flow_control"]
 
 /-- The protocol spelling of an acknowledgement policy. -/
 def AckPolicy.toWire : AckPolicy → String
   | .none => "none"
   | .all => "all"
   | .explicit => "explicit"
+  | .flowControl => "flow_control"
 
-/-- Read an acknowledgement policy from its protocol spelling. -/
+/-- Read an acknowledgement policy from its protocol spelling.  The fallback is
+`Option.none`, so the `.none` constructor cannot capture an unknown spelling. -/
 def AckPolicy.ofWire : String → Option AckPolicy
   | "none" => some .none
   | "all" => some .all
   | "explicit" => some .explicit
+  | "flow_control" => some .flowControl
   | _ => Option.none
 
 /-- Where a new consumer starts in the stream.
 
 `all` starts at the first stored message, `last` at the last stored message,
 `new` at the next message to arrive, `by_start_sequence` at a given stream
-sequence, and `by_start_time` at the first message at or after a given
-timestamp.  The server's `last_per_subject`, which starts at the last message of
-every subject, is a distinct deliver policy and is not modeled here. -/
+sequence, `by_start_time` at the first message at or after a given timestamp,
+and `last_per_subject` at the last message of every subject.  The server's
+compatibility `undefined` spelling for `all` is not modeled and is refused. -/
 inductive DeliverPolicy where
   /-- Deliver every stored message. -/
   | all
@@ -177,13 +184,14 @@ inductive DeliverPolicy where
   | byStartSequence
   /-- Deliver from a timestamp given by `opt_start_time`. -/
   | byStartTime
+  /-- Deliver the last stored message of every subject. -/
+  | lastPerSubject
   deriving Repr, DecidableEq, BEq, Inhabited
 
 /-- The delivery spellings this layer supports, in protocol order; the server's
-`last_per_subject` policy and its compatibility `undefined` spelling are not
-modeled. -/
+compatibility `undefined` spelling is not modeled. -/
 def DeliverPolicy.wireValues : List String :=
-  ["all", "last", "new", "by_start_sequence", "by_start_time"]
+  ["all", "last", "new", "by_start_sequence", "by_start_time", "last_per_subject"]
 
 /-- The protocol spelling of a delivery policy. -/
 def DeliverPolicy.toWire : DeliverPolicy → String
@@ -192,6 +200,7 @@ def DeliverPolicy.toWire : DeliverPolicy → String
   | .new => "new"
   | .byStartSequence => "by_start_sequence"
   | .byStartTime => "by_start_time"
+  | .lastPerSubject => "last_per_subject"
 
 /-- Read a delivery policy from its protocol spelling. -/
 def DeliverPolicy.ofWire : String → Option DeliverPolicy
@@ -200,6 +209,7 @@ def DeliverPolicy.ofWire : String → Option DeliverPolicy
   | "new" => some .new
   | "by_start_sequence" => some .byStartSequence
   | "by_start_time" => some .byStartTime
+  | "last_per_subject" => some .lastPerSubject
   | _ => none
 
 /-- How a consumer spaces out a replay.
