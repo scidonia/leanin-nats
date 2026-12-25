@@ -29,7 +29,16 @@
   and the client deadline, return the decoded statistics or the response's
   `limits` projection equal to the decoded limits, map server refusals to
   `.apiError` with the whole `ApiError`, report malformed replies as
-  `.malformed`, and keep request and transport failures distinct.
+  `.malformed`, and keep request and transport failures distinct.  The
+  consumer pause checks bind `pauseConsumer` to one exchange carrying
+  `pause_until` and `resumeConsumer` to one exchange carrying the empty object
+  on the exact pause subject with the client deadline, return the typed pause
+  response with its `paused`, `pause_until` and optional `pause_remaining`
+  members, map server refusals to `.apiError` with the whole `ApiError`, report
+  malformed replies as `.malformed`, keep request and transport failures
+  distinct, and refuse invalid names before any exchange while valid controls
+  make one.  `infoConsumer` is checked to return the extended structured view
+  with present and absent pause members.
 -/
 import Nats.JetStream.Admin.Client
 import Nats.Wire
@@ -1032,7 +1041,395 @@ def accountLimitsApiErrors : IO Result := do
     s!"own type {ownTypeOk}, generic {genericOk}, \
       control {controlOk} ({describeAccountLimitsResult control})"
 
-/-- Every administration client message-access, stream-purge and account check. -/
+/-! ## Consumer pause, resume and info -/
+
+/-- The success `type` for `CONSUMER.PAUSE`. -/
+private def pauseType : String :=
+  "io.nats.jetstream.api.v1.consumer_pause_response"
+
+/-- A server-shaped pause success reporting a paused consumer with a
+remaining duration. -/
+private def pauseSuccessJson : String :=
+  "{\"type\":\"" ++ pauseType ++ "\",\"paused\":true," ++
+    "\"pause_until\":\"2099-01-01T00:00:00Z\"," ++
+    "\"pause_remaining\":86400000000000}"
+
+/-- A server-shaped resume success reporting a resumed consumer with the
+zero-time `pause_until` string and no `pause_remaining` member. -/
+private def resumeSuccessJson : String :=
+  "{\"type\":\"" ++ pauseType ++ "\",\"paused\":false," ++
+    "\"pause_until\":\"0001-01-01T00:00:00Z\"}"
+
+/-- The outcome of one consumer pause or resume call in words, for a failure
+detail. -/
+private def describePauseResult :
+    Except (Client.Error String) Api.Consumer.PauseResponse → String
+  | .ok response =>
+    s!"ok paused={response.paused} pause_until={response.pause_until} \
+       pause_remaining={repr response.pause_remaining}"
+  | .error (.invalidRequest message) => s!"invalidRequest ({message})"
+  | .error (.request error) => s!"request ({repr error})"
+  | .error (.transport error) => s!"transport ({repr error})"
+  | .error (.malformed message) => s!"malformed ({message})"
+  | .error (.apiError error) => s!"apiError ({repr error})"
+  | .error (.notDeleted message) => s!"notDeleted ({message})"
+
+/-- The outcome of one `Client.infoConsumer` in words, for a failure detail. -/
+private def describeInfoResult :
+    Except (Client.Error String) Api.Consumer.ConsumerInfo → String
+  | .ok info =>
+    s!"ok name={info.name} paused={info.paused} \
+       pause_remaining={repr info.pause_remaining} pending={info.num_pending}"
+  | .error (.invalidRequest message) => s!"invalidRequest ({message})"
+  | .error (.request error) => s!"request ({repr error})"
+  | .error (.transport error) => s!"transport ({repr error})"
+  | .error (.malformed message) => s!"malformed ({message})"
+  | .error (.apiError error) => s!"apiError ({repr error})"
+  | .error (.notDeleted message) => s!"notDeleted ({message})"
+
+/-- Run one `Client.pauseConsumer` over a scripted fake host and return the
+outcome together with the exchanges it made. -/
+private def runPauseConsumer (answer : Nats.RequestResult)
+    (stream : String := "ORDERS") (consumer : String := "worker")
+    (pauseUntil : String := "2099-01-01T00:00:00Z") :
+    IO (Except (Client.Error String) Api.Consumer.PauseResponse ×
+      List Client.Exchange) := do
+  let exchanges ← IO.mkRef ([] : List Client.Exchange)
+  let client : Client String :=
+    { host := scriptedHost exchanges answer, timeoutMs := 4321 }
+  let result ← Client.pauseConsumer client stream consumer pauseUntil
+  let recorded ← exchanges.get
+  pure (result, recorded)
+
+/-- Run one `Client.resumeConsumer` over a scripted fake host and return the
+outcome together with the exchanges it made. -/
+private def runResumeConsumer (answer : Nats.RequestResult)
+    (stream : String := "ORDERS") (consumer : String := "worker") :
+    IO (Except (Client.Error String) Api.Consumer.PauseResponse ×
+      List Client.Exchange) := do
+  let exchanges ← IO.mkRef ([] : List Client.Exchange)
+  let client : Client String :=
+    { host := scriptedHost exchanges answer, timeoutMs := 4321 }
+  let result ← Client.resumeConsumer client stream consumer
+  let recorded ← exchanges.get
+  pure (result, recorded)
+
+/-- `pauseConsumer` sends one exchange carrying `pause_until` and
+`resumeConsumer` sends one exchange carrying the empty object, each on the
+exact pause subject with the client's deadline, and each returns the typed
+response with its `paused`, `pause_until` and optional `pause_remaining`. -/
+def pauseAndResumeSuccess : IO Result := do
+  let name :=
+    "pauseConsumer and resumeConsumer each send one pause exchange and return the typed response"
+  let (pauseResult, pauseExchanges) ←
+    runPauseConsumer (.ok (replyText pauseSuccessJson))
+  let (resumeResult, resumeExchanges) ←
+    runResumeConsumer (.ok (replyText resumeSuccessJson)) "PAYMENTS" "auditor"
+  let pauseOk :=
+    match pauseResult with
+    | .ok response =>
+      response.paused &&
+        response.pause_until == "2099-01-01T00:00:00Z" &&
+        response.pause_remaining == some 86400000000000
+    | _ => false
+  let resumeOk :=
+    match resumeResult with
+    | .ok response =>
+      !response.paused &&
+        response.pause_until == "0001-01-01T00:00:00Z" &&
+        response.pause_remaining == none
+    | _ => false
+  let pauseExchangeOk :=
+    match pauseExchanges with
+    | [exchange] =>
+      exchange.subject == "$JS.API.CONSUMER.PAUSE.ORDERS.worker" &&
+        exchange.timeoutMs == 4321 &&
+        String.fromUTF8? exchange.payload ==
+          some "{\"pause_until\":\"2099-01-01T00:00:00Z\"}"
+    | _ => false
+  let resumeExchangeOk :=
+    match resumeExchanges with
+    | [exchange] =>
+      exchange.subject == "$JS.API.CONSUMER.PAUSE.PAYMENTS.auditor" &&
+        exchange.timeoutMs == 4321 &&
+        String.fromUTF8? exchange.payload == some "{}"
+    | _ => false
+  check name
+    (pauseOk && resumeOk && pauseExchangeOk && resumeExchangeOk)
+    s!"pause {describePauseResult pauseResult}, resume {describePauseResult resumeResult}, \
+      pause exchange {pauseExchangeOk}, resume exchange {resumeExchangeOk}, \
+      recorded {pauseExchanges.length} and {resumeExchanges.length}"
+
+/-- An invalid stream or consumer name is refused by both pause operations as
+`.invalidRequest` before any exchange, while valid controls on the same
+counting host make one exchange each in the same run. -/
+def pauseAndResumeInvalidRequest : IO Result := do
+  let name :=
+    "pauseConsumer and resumeConsumer refuse invalid names before any exchange while valid calls make one"
+  let requests ← IO.mkRef 0
+  let host : Client.Host String :=
+    { request := fun _ => do
+        requests.modify (fun count => count + 1)
+        return .ok (.ok (replyText pauseSuccessJson)) }
+  let client : Client String := { host := host }
+  let badStream ← Client.pauseConsumer client "OR.DERS" "worker" "2099-01-01T00:00:00Z"
+  let badConsumer ← Client.pauseConsumer client "ORDERS" "*" "2099-01-01T00:00:00Z"
+  let badResumeStream ← Client.resumeConsumer client "OR.DERS" "worker"
+  let badResumeConsumer ← Client.resumeConsumer client "ORDERS" "OR DERS"
+  let countAfterInvalid ← requests.get
+  let pauseControl ← Client.pauseConsumer client "ORDERS" "worker" "2099-01-01T00:00:00Z"
+  let countAfterPause ← requests.get
+  let resumeControl ← Client.resumeConsumer client "ORDERS" "worker"
+  let countAfterResume ← requests.get
+  let invalidOk :=
+    (match badStream with | .error (.invalidRequest _) => true | _ => false) &&
+      (match badConsumer with | .error (.invalidRequest _) => true | _ => false) &&
+      (match badResumeStream with | .error (.invalidRequest _) => true | _ => false) &&
+      (match badResumeConsumer with | .error (.invalidRequest _) => true | _ => false)
+  let pauseControlOk :=
+    match pauseControl with
+    | .ok response => response.paused
+    | _ => false
+  let resumeControlOk :=
+    match resumeControl with
+    | .ok _ => true
+    | _ => false
+  check name
+    (invalidOk && countAfterInvalid == 0 && pauseControlOk &&
+      countAfterPause == 1 && resumeControlOk && countAfterResume == 2)
+    s!"bad stream {describePauseResult badStream}, \
+      bad consumer {describePauseResult badConsumer}, \
+      bad resume stream {describePauseResult badResumeStream}, \
+      bad resume consumer {describePauseResult badResumeConsumer}, \
+      invalid exchanges {countAfterInvalid}, \
+      pause control {describePauseResult pauseControl} ({countAfterPause}), \
+      resume control {describePauseResult resumeControl} ({countAfterResume})"
+
+/-- A server refusal for a missing consumer `(404, 10014)`, an invalid
+timestamp `(400, 10025)` or a generic `system_response` maps to `.apiError`
+with the whole `ApiError` in one exchange for both pause operations, while a
+success response is returned in the same run. -/
+def pauseAndResumeApiErrors : IO Result := do
+  let name :=
+    "pauseConsumer and resumeConsumer map server refusals to apiError with the whole ApiError in one exchange"
+  let consumerNotFound : ApiError :=
+    { code := 404, err_code := some 10014, description := some "consumer not found" }
+  let invalidTimestamp : ApiError :=
+    { code := 400, err_code := some 10025,
+      description := some "invalid JSON: parsing time \"\" as RFC3339" }
+  let checkPauseError (json : String) (expected : ApiError) : IO Bool := do
+    let (result, recorded) ← runPauseConsumer (.ok (replyText json))
+    pure <|
+      (match result with
+       | .error (.apiError error) => error == expected
+       | _ => false) &&
+        recorded.length == 1
+  let checkResumeError (json : String) (expected : ApiError) : IO Bool := do
+    let (result, recorded) ← runResumeConsumer (.ok (replyText json))
+    pure <|
+      (match result with
+       | .error (.apiError error) => error == expected
+       | _ => false) &&
+        recorded.length == 1
+  let pauseNotFoundOk ←
+    checkPauseError (errorResponseJson pauseType consumerNotFound) consumerNotFound
+  let pauseInvalidOk ←
+    checkPauseError (errorResponseJson systemType invalidTimestamp) invalidTimestamp
+  let pauseGenericOk ←
+    checkPauseError (errorResponseJson systemType noRespondersError) noRespondersError
+  let resumeNotFoundOk ←
+    checkResumeError (errorResponseJson pauseType consumerNotFound) consumerNotFound
+  let resumeGenericOk ←
+    checkResumeError (errorResponseJson systemType noRespondersError) noRespondersError
+  let (pauseControl, pauseExchanges) ←
+    runPauseConsumer (.ok (replyText pauseSuccessJson))
+  let (resumeControl, resumeExchanges) ←
+    runResumeConsumer (.ok (replyText resumeSuccessJson))
+  let controlOk :=
+    (match pauseControl with | .ok response => response.paused | _ => false) &&
+      pauseExchanges.length == 1 &&
+      (match resumeControl with | .ok response => !response.paused | _ => false) &&
+      resumeExchanges.length == 1
+  check name
+    (pauseNotFoundOk && pauseInvalidOk && pauseGenericOk &&
+      resumeNotFoundOk && resumeGenericOk && controlOk)
+    s!"pause not found {pauseNotFoundOk}, pause invalid {pauseInvalidOk}, \
+      pause generic {pauseGenericOk}, resume not found {resumeNotFoundOk}, \
+      resume generic {resumeGenericOk}, control {controlOk} \
+      ({describePauseResult pauseControl}, {describePauseResult resumeControl})"
+
+/-- A non-JSON reply, a wrong success type, a missing `paused` member, a
+wrongly typed `pause_remaining` and a non-UTF-8 reply are `.malformed`, a
+settled request without an answer is `.request` and a transport failure is
+`.transport`, each in one exchange, while the same client returns a response
+from a valid reply in the same run. -/
+def pauseMalformedAndSeparation : IO Result := do
+  let name :=
+    "pauseConsumer reports malformed replies and keeps request and transport errors distinct"
+  let (notJson, notJsonExchanges) ← runPauseConsumer (.ok (replyText "not json"))
+  let (wrongType, wrongTypeExchanges) ←
+    runPauseConsumer (.ok (replyText
+      ("{\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\"," ++
+        "\"paused\":true,\"pause_until\":\"2099-01-01T00:00:00Z\"}")))
+  let (missingPaused, missingExchanges) ←
+    runPauseConsumer (.ok (replyText
+      ("{\"type\":\"" ++ pauseType ++ "\"," ++
+        "\"pause_until\":\"2099-01-01T00:00:00Z\"}")))
+  let (stringRemaining, stringExchanges) ←
+    runPauseConsumer (.ok (replyText
+      ("{\"type\":\"" ++ pauseType ++ "\",\"paused\":true," ++
+        "\"pause_until\":\"2099-01-01T00:00:00Z\",\"pause_remaining\":\"10\"}")))
+  let (notUtf8, notUtf8Exchanges) ←
+    runPauseConsumer (.ok (replyBytes (ByteArray.mk #[0xFF, 0xFE])))
+  let (requestResult, requestExchanges) ← runResumeConsumer (.error .timeout)
+  let transportExchanges ← IO.mkRef ([] : List Client.Exchange)
+  let transportClient : Client String :=
+    { host := transportHost transportExchanges "socket closed" }
+  let transportResult ← Client.pauseConsumer transportClient "ORDERS" "worker"
+    "2099-01-01T00:00:00Z"
+  let transportRecorded ← transportExchanges.get
+  let (control, controlExchanges) ←
+    runPauseConsumer (.ok (replyText pauseSuccessJson))
+  let malformedOk :=
+    (match notJson with | .error (.malformed _) => true | _ => false) &&
+      notJsonExchanges.length == 1 &&
+      (match wrongType with | .error (.malformed _) => true | _ => false) &&
+      wrongTypeExchanges.length == 1 &&
+      (match missingPaused with | .error (.malformed _) => true | _ => false) &&
+      missingExchanges.length == 1 &&
+      (match stringRemaining with | .error (.malformed _) => true | _ => false) &&
+      stringExchanges.length == 1 &&
+      (match notUtf8 with | .error (.malformed _) => true | _ => false) &&
+      notUtf8Exchanges.length == 1
+  let separationOk :=
+    (match requestResult with
+     | .error (.request .timeout) => true
+     | _ => false) &&
+      requestExchanges.length == 1 &&
+      (match transportResult with
+       | .error (.transport "socket closed") => true
+       | _ => false) &&
+      transportRecorded.length == 1
+  let controlOk :=
+    (match control with
+     | .ok response => response.paused &&
+         response.pause_remaining == some 86400000000000
+     | _ => false) &&
+      controlExchanges.length == 1
+  check name (malformedOk && separationOk && controlOk)
+    s!"not json {describePauseResult notJson}, wrong type {describePauseResult wrongType}, \
+      missing paused {describePauseResult missingPaused}, \
+      string remaining {describePauseResult stringRemaining}, \
+      not UTF-8 {describePauseResult notUtf8}, \
+      request {describePauseResult requestResult}, \
+      transport {describePauseResult transportResult}, \
+      control {describePauseResult control}"
+
+/-- A pull consumer configuration for the consumer info check. -/
+private def infoConfig : ConsumerConfig :=
+  { name := some "worker"
+    durable_name := some "worker"
+    ack_policy := .explicit
+    deliver_policy := .all
+    opt_start_seq := none
+    opt_start_time := none
+    ack_wait := some 30000000000
+    max_deliver := some 5
+    replay_policy := .instant
+    filter_subject := some "orders.created"
+    deliver_subject := none
+    deliver_group := none
+    max_ack_pending := some 100
+    max_waiting := some 512 }
+
+/-- A server-shaped consumer info response carrying the common structured
+fields and the given pause members. -/
+private def infoJsonWith (pauseTail : String) : String :=
+  "{\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\"," ++
+    "\"stream_name\":\"ORDERS\",\"name\":\"worker\"," ++
+    "\"created\":\"2026-11-29T10:00:00.000000001Z\"," ++
+    "\"config\":" ++ Json.compress (Lean.toJson infoConfig) ++ "," ++
+    "\"delivered\":{\"consumer_seq\":3,\"stream_seq\":5}," ++
+    "\"ack_floor\":{\"consumer_seq\":1,\"stream_seq\":2}," ++
+    "\"num_ack_pending\":4,\"num_redelivered\":6,\"num_waiting\":8," ++
+    "\"num_pending\":10,\"ts\":\"2026-11-29T10:00:01.000000002Z\"" ++
+    pauseTail ++ "}"
+
+/-- A server-shaped consumer info response reporting a paused consumer with a
+remaining duration beside the structured fields. -/
+private def infoPausedJson : String :=
+  infoJsonWith ",\"paused\":true,\"pause_remaining\":60000000000"
+
+/-- A server-shaped consumer info response omitting both pause members. -/
+private def infoUnpausedJson : String :=
+  infoJsonWith ""
+
+/-- Run one `Client.infoConsumer` over a scripted fake host and return the
+outcome together with the exchanges it made. -/
+private def runInfoConsumer (answer : Nats.RequestResult) :
+    IO (Except (Client.Error String) Api.Consumer.ConsumerInfo ×
+      List Client.Exchange) := do
+  let exchanges ← IO.mkRef ([] : List Client.Exchange)
+  let client : Client String :=
+    { host := scriptedHost exchanges answer, timeoutMs := 4321 }
+  let result ← Client.infoConsumer client "ORDERS" "worker"
+  let recorded ← exchanges.get
+  pure (result, recorded)
+
+/-- `infoConsumer` sends one exchange on the info subject with the empty object
+body and returns the extended structured view: the existing fields plus a
+present `paused` and `pause_remaining`, and the defaults `false` and `none`
+when the server omits them. -/
+def infoConsumerExtended : IO Result := do
+  let name :=
+    "infoConsumer returns the extended structured view with present and absent pause fields"
+  let (pausedResult, pausedExchanges) ←
+    runInfoConsumer (.ok (replyText infoPausedJson))
+  let (unpausedResult, unpausedExchanges) ←
+    runInfoConsumer (.ok (replyText infoUnpausedJson))
+  let structuredOk (info : Api.Consumer.ConsumerInfo) : Bool :=
+    info.stream_name == "ORDERS" &&
+      info.name == "worker" &&
+      info.created == "2026-11-29T10:00:00.000000001Z" &&
+      info.config == infoConfig &&
+      info.delivered.consumer_seq == 3 &&
+      info.delivered.stream_seq == 5 &&
+      info.delivered.last_active == none &&
+      info.ack_floor.consumer_seq == 1 &&
+      info.ack_floor.stream_seq == 2 &&
+      info.ack_floor.last_active == none &&
+      info.num_ack_pending == 4 &&
+      info.num_redelivered == 6 &&
+      info.num_waiting == 8 &&
+      info.num_pending == 10 &&
+      info.ts == "2026-11-29T10:00:01.000000002Z"
+  let pausedOk :=
+    match pausedResult with
+    | .ok info =>
+      structuredOk info && info.paused && info.pause_remaining == some 60000000000
+    | _ => false
+  let unpausedOk :=
+    match unpausedResult with
+    | .ok info =>
+      structuredOk info && !info.paused && info.pause_remaining == none
+    | _ => false
+  let exchangeOk (recorded : List Client.Exchange) : Bool :=
+    match recorded with
+    | [exchange] =>
+      exchange.subject == "$JS.API.CONSUMER.INFO.ORDERS.worker" &&
+        exchange.timeoutMs == 4321 &&
+        String.fromUTF8? exchange.payload == some "{}"
+    | _ => false
+  check name
+    (pausedOk && unpausedOk &&
+      exchangeOk pausedExchanges && exchangeOk unpausedExchanges)
+    s!"paused {describeInfoResult pausedResult}, \
+      unpaused {describeInfoResult unpausedResult}, \
+      paused exchanges {pausedExchanges.length}, \
+      unpaused exchanges {unpausedExchanges.length}"
+
+/-- Every administration client message-access, stream-purge, account and
+consumer-pause check. -/
 def run : IO (List Result) := do
   let getSuccess ← getMessageSuccess
   let getBodies ← getMessageSelectorBodies
@@ -1056,10 +1453,16 @@ def run : IO (List Result) := do
   let accountInfoMalformed ← accountInfoMalformedAndSeparation
   let accountLimitsOk ← accountLimitsSuccess
   let accountLimitsErrors ← accountLimitsApiErrors
+  let pauseSuccess ← pauseAndResumeSuccess
+  let pauseInvalid ← pauseAndResumeInvalidRequest
+  let pauseErrors ← pauseAndResumeApiErrors
+  let pauseMalformed ← pauseMalformedAndSeparation
+  let infoExtended ← infoConsumerExtended
   return [getSuccess, getBodies, getInvalid, getErrors, getMalformed,
     getSeparation, deleteSuccess, deleteInvalid, deleteNotDeleted, deleteErrors,
     deleteMalformed, deleteSeparation, purgeSuccess, purgeNotDeleted, purgeErrors,
     purgeInvalid, purgeMalformed, accountInfoOk, accountInfoErrors,
-    accountInfoMalformed, accountLimitsOk, accountLimitsErrors]
+    accountInfoMalformed, accountLimitsOk, accountLimitsErrors,
+    pauseSuccess, pauseInvalid, pauseErrors, pauseMalformed, infoExtended]
 
 end NatsTest.JetStream.Admin

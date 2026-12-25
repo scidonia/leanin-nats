@@ -119,7 +119,7 @@ Reachability is `new surface`: the intended external boundary — the public
 account-statistics/limits model — is absent at
 `a994bf607f413b84295f4d4e04d20b6bf668d420`. The observation was made on an
 isolated archive of that revision
-(`git -C /home/maren/.omp/wt/js-jsadmin archive
+(`git archive
 a994bf607f413b84295f4d4e04d20b6bf668d420 | tar -x -C <fresh temp dir outside
 the repository>`, archive exit 0), with no cut staged and no pre-fix driver
 run.

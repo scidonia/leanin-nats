@@ -17,6 +17,16 @@
   accepted too.  The info and delete requests are checked for their empty
   object body.
 
+  The pause checks bind the pause subject and its refusal beside the other
+  subject constructors, the empty object body for a resume and the
+  `pause_until` member for a pause, and the pause response's `paused`,
+  `pause_until` and optional `pause_remaining` members including the zero-time
+  resume string.  A present `error` decides a pause response whatever its type
+  says, wrong types and wrongly typed or missing members are refused, and a
+  success control decodes in the same run.  The consumer info decode is also
+  checked with its `paused` and `pause_remaining` members present, absent and
+  wrongly typed beside the existing structured fields.
+
   The response decodes are driven by literal server-shaped JSON whose members
   all carry distinct values, including distinct `delivered` and `ack_floor`
   sequence info with a present `last_active` beside an absent one, and members
@@ -41,16 +51,19 @@ open Nats.JetStream.Api.Consumer
 /-! ## Subjects -/
 
 /-- Each administration subject appends its own stream and consumer names as
-the final two tokens; the fixtures use three different pairs. -/
+the final two tokens; the fixtures use distinct pairs. -/
 def subjects : IO Result :=
   let create := (ConsumerSubject.create? "ORDERS" "worker").toOption
   let info := (ConsumerSubject.info? "PAYMENTS" "auditor").toOption
   let delete := (ConsumerSubject.delete? "INVOICES" "reaper").toOption
-  check "consumer create, info and delete subjects append their own stream and consumer names"
+  let pause := (ConsumerSubject.pause? "ACCOUNTS" "pauser").toOption
+  check "consumer create, info, delete and pause subjects append their own stream and consumer names"
     (create == some "$JS.API.CONSUMER.CREATE.ORDERS.worker" &&
       info == some "$JS.API.CONSUMER.INFO.PAYMENTS.auditor" &&
-      delete == some "$JS.API.CONSUMER.DELETE.INVOICES.reaper")
-    s!"create {repr create}, info {repr info}, delete {repr delete}"
+      delete == some "$JS.API.CONSUMER.DELETE.INVOICES.reaper" &&
+      pause == some "$JS.API.CONSUMER.PAUSE.ACCOUNTS.pauser")
+    s!"create {repr create}, info {repr info}, delete {repr delete}, \
+      pause {repr pause}"
 
 /-- A name that is not a single subject token is refused in either position of
 every subject constructor, while the same constructors accept plain tokens in
@@ -63,15 +76,18 @@ def subjectRefusals : IO Result :=
   let badStreams := invalid.all fun stream =>
     (ConsumerSubject.create? stream "worker").isOk == false &&
       (ConsumerSubject.info? stream "auditor").isOk == false &&
-      (ConsumerSubject.delete? stream "reaper").isOk == false
+      (ConsumerSubject.delete? stream "reaper").isOk == false &&
+      (ConsumerSubject.pause? stream "pauser").isOk == false
   let badConsumers := invalid.all fun consumer =>
     (ConsumerSubject.create? "ORDERS" consumer).isOk == false &&
       (ConsumerSubject.info? "PAYMENTS" consumer).isOk == false &&
-      (ConsumerSubject.delete? "INVOICES" consumer).isOk == false
+      (ConsumerSubject.delete? "INVOICES" consumer).isOk == false &&
+      (ConsumerSubject.pause? "ACCOUNTS" consumer).isOk == false
   let accepted :=
     (ConsumerSubject.create? "ORDERS" "worker").isOk &&
       (ConsumerSubject.info? "PAYMENTS" "auditor").isOk &&
-      (ConsumerSubject.delete? "INVOICES" "reaper").isOk
+      (ConsumerSubject.delete? "INVOICES" "reaper").isOk &&
+      (ConsumerSubject.pause? "ACCOUNTS" "pauser").isOk
   check name (badStreams && badConsumers && accepted)
     s!"bad streams {badStreams}, bad consumers {badConsumers}, accepted {accepted}"
 
@@ -180,6 +196,41 @@ def deleteRequest : IO Result :=
       (request.subject == "$JS.API.CONSUMER.DELETE.INVOICES.reaper" && body == "{}")
       s!"subject {repr request.subject}, body {body}"
 
+/-- A consumer pause request carries the pause subject, the `pause_until`
+member when present and the empty object when absent; the default argument
+builds the same resume body as an explicit `none`.  Names that are not single
+subject tokens are refused while valid names are accepted in the same run. -/
+def pauseRequest : IO Result :=
+  let name :=
+    "a consumer pause request sends pause_until only when present and the empty object when absent"
+  let refused :=
+    (PauseRequest.make? "OR.DERS" "worker" (some "2099-01-01T00:00:00Z")).isOk == false &&
+      (PauseRequest.make? "ORDERS" "*" (some "2099-01-01T00:00:00Z")).isOk == false &&
+      (PauseRequest.make? "ORDERS" "worker").isOk
+  match (PauseRequest.make? "ORDERS" "worker" none,
+      PauseRequest.make? "PAYMENTS" "auditor" (some "2099-01-01T00:00:00Z"),
+      PauseRequest.make? "INVOICES" "reaper") with
+  | (.ok resume, .ok pause, .ok defaultResume) =>
+    let resumeBody := (PauseRequest.body resume).compress
+    let pauseBody := (PauseRequest.body pause).compress
+    let defaultBody := (PauseRequest.body defaultResume).compress
+    let subjectsOk :=
+      resume.subject == "$JS.API.CONSUMER.PAUSE.ORDERS.worker" &&
+        pause.subject == "$JS.API.CONSUMER.PAUSE.PAYMENTS.auditor" &&
+        defaultResume.subject == "$JS.API.CONSUMER.PAUSE.INVOICES.reaper"
+    let fieldsOk :=
+      resume.pause_until == none &&
+        pause.pause_until == some "2099-01-01T00:00:00Z" &&
+        defaultResume.pause_until == none
+    let bodiesOk :=
+      resumeBody == "{}" &&
+        pauseBody == "{\"pause_until\":\"2099-01-01T00:00:00Z\"}" &&
+        defaultBody == "{}"
+    check name (refused && subjectsOk && fieldsOk && bodiesOk)
+      s!"refused {refused}, subjects {subjectsOk}, fields {fieldsOk}, \
+        bodies {repr (resumeBody, pauseBody, defaultBody)}"
+  | _ => check name false "build failed"
+
 /-! ## Responses -/
 
 /-- The create response's success `type` member. -/
@@ -275,12 +326,11 @@ private def auditorConfig : ConsumerConfig :=
     flow_control := false
     idle_heartbeat := some 2000000000 }
 
-/-- A server-shaped info response; the configuration, the two sequence
-positions and the four counters all carry values distinct from the create
-response's, `delivered` reports no `last_active` and `ack_floor` reports one,
-and `paused` and `priority_groups` are members this layer does not model. -/
-private def infoResponseJson : String :=
-  "{\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\"," ++
+/-- The members an info response carries before its pause members: the
+configuration, the two sequence positions and the four counters all carry
+values distinct from the create response's, `delivered` reports no
+`last_active` and `ack_floor` reports one. -/
+private def infoMembersJson : String :=
   "\"stream_name\":\"PAYMENTS\",\"name\":\"auditor\"," ++
   "\"created\":\"2026-11-29T13:00:00.000000001Z\"," ++
   "\"config\":" ++ Json.compress (Lean.toJson auditorConfig) ++ "," ++
@@ -288,8 +338,28 @@ private def infoResponseJson : String :=
   "\"ack_floor\":{\"consumer_seq\":9,\"stream_seq\":15," ++
     "\"last_active\":\"2026-11-29T13:00:04.000000005Z\"}," ++
   "\"num_ack_pending\":2,\"num_redelivered\":5,\"num_waiting\":7," ++
-  "\"num_pending\":11,\"ts\":\"2026-11-29T13:00:01.000000002Z\"," ++
-  "\"paused\":false,\"priority_groups\":[]}"
+  "\"num_pending\":11,\"ts\":\"2026-11-29T13:00:01.000000002Z\""
+
+/-- A server-shaped info response carrying the info type and the given
+members after the common structured fields. -/
+private def infoJsonWith (tail : String) : String :=
+  "{\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\"," ++
+  infoMembersJson ++ tail ++ "}"
+
+/-- A server-shaped info response reporting an unpaused consumer, a present
+`paused: false` member beside an absent `pause_remaining`, and a
+`priority_groups` member this layer does not model. -/
+private def infoResponseJson : String :=
+  infoJsonWith ",\"paused\":false,\"priority_groups\":[]"
+
+/-- A server-shaped info response reporting a paused consumer with a
+remaining duration beside the existing structured fields. -/
+private def infoPausedJson : String :=
+  infoJsonWith ",\"paused\":true,\"pause_remaining\":5000000000,\"priority_groups\":[]"
+
+/-- A server-shaped info response that omits both pause members. -/
+private def infoUnpausedAbsentJson : String :=
+  infoJsonWith ",\"priority_groups\":[]"
 
 /-- The response `infoResponseJson` decodes to. -/
 private def infoExpected : InfoResult :=
@@ -318,6 +388,44 @@ def infoResponse : IO Result :=
   | .error message => check name false s!"decode failed: {message}"
   | .ok result => checkEq name infoExpected result
 
+/-- A consumer info response decodes a present `paused: true` and
+`pause_remaining` beside its structured fields, an absent `paused` as `false`
+and absent `pause_remaining` as `none`, while wrongly typed or negative pause
+members are refused and the same decoder accepts valid responses in the same
+run. -/
+def infoPauseFields : IO Result :=
+  let name :=
+    "a consumer info response decodes present and absent pause fields beside its structured fields and refuses wrongly typed ones"
+  let expectedPaused : InfoResult :=
+    match infoExpected with
+    | .ok info => .ok { info with paused := true, pause_remaining := some 5000000000 }
+    | .error error => .error error
+  let paused := (InfoResult.ofJsonString? infoPausedJson).toOption
+  let absent := (InfoResult.ofJsonString? infoUnpausedAbsentJson).toOption
+  let existing := (InfoResult.ofJsonString? infoResponseJson).toOption
+  let stringPaused :=
+    (InfoResult.ofJsonString? (infoJsonWith ",\"paused\":\"yes\"")).toOption.isNone
+  let numericPaused :=
+    (InfoResult.ofJsonString? (infoJsonWith ",\"paused\":1")).toOption.isNone
+  let stringRemaining :=
+    (InfoResult.ofJsonString? (infoJsonWith ",\"pause_remaining\":\"5\"")).toOption.isNone
+  let negativeRemaining :=
+    (InfoResult.ofJsonString? (infoJsonWith ",\"pause_remaining\":-1")).toOption.isNone
+  let boolRemaining :=
+    (InfoResult.ofJsonString?
+      (infoJsonWith ",\"paused\":true,\"pause_remaining\":true")).toOption.isNone
+  check name
+    (paused == some expectedPaused &&
+      absent == some infoExpected &&
+      existing == some infoExpected &&
+      stringPaused && numericPaused && stringRemaining && negativeRemaining &&
+      boolRemaining)
+    s!"paused {repr paused}, absent matches {absent == some infoExpected}, \
+      existing matches {existing == some infoExpected}, \
+      string paused {stringPaused}, numeric paused {numericPaused}, \
+      string remaining {stringRemaining}, negative remaining {negativeRemaining}, \
+      bool remaining {boolRemaining}"
+
 /-- A server-shaped delete response reporting a deletion. -/
 private def deleteResponseJson : String :=
   "{\"type\":\"io.nats.jetstream.api.v1.consumer_delete_response\",\"success\":true}"
@@ -336,6 +444,46 @@ def deleteResponse : IO Result :=
       retained == some (.ok { success := false }))
     s!"deleted {repr deleted}, retained {repr retained}"
 
+/-- The pause response's success `type` member. -/
+private def pauseTypePrefix : String :=
+  "\"type\":\"io.nats.jetstream.api.v1.consumer_pause_response\","
+
+/-- A server-shaped pause response reporting a paused consumer with a
+remaining duration and a member this layer does not model. -/
+private def pauseResponseJson : String :=
+  "{" ++ pauseTypePrefix ++
+    "\"paused\":true,\"pause_until\":\"2099-01-01T00:00:00Z\"," ++
+    "\"pause_remaining\":1234567890,\"domain\":\"acc-eu\"}"
+
+/-- A server-shaped pause response reporting a resumed consumer with the
+zero-time `pause_until` string and no `pause_remaining` member. -/
+private def resumeResponseJson : String :=
+  "{" ++ pauseTypePrefix ++
+    "\"paused\":false,\"pause_until\":\"0001-01-01T00:00:00Z\"}"
+
+/-- The response `pauseResponseJson` decodes to. -/
+private def pauseExpected : PauseResult :=
+  .ok { paused := true
+        pause_until := "2099-01-01T00:00:00Z"
+        pause_remaining := some 1234567890 }
+
+/-- The response `resumeResponseJson` decodes to. -/
+private def resumeExpected : PauseResult :=
+  .ok { paused := false
+        pause_until := "0001-01-01T00:00:00Z"
+        pause_remaining := none }
+
+/-- A pause response binds `paused`, `pause_until` and the optional
+`pause_remaining` to their own members, reading an absent `pause_remaining` as
+`none` and the zero-time resume string as its text. -/
+def pauseResponse : IO Result :=
+  let name :=
+    "a consumer pause response decodes paused, pause_until and an optional pause_remaining"
+  let paused := (PauseResult.ofJsonString? pauseResponseJson).toOption
+  let resumed := (PauseResult.ofJsonString? resumeResponseJson).toOption
+  check name (paused == some pauseExpected && resumed == some resumeExpected)
+    s!"paused {repr paused}, resumed {repr resumed}"
+
 /-- A success response of another operation's type is refused by each decoder,
 and a response with no `type` or a non-string `type` is refused by the create
 decoder, while the same decoders accept their own types in the same run. -/
@@ -344,6 +492,8 @@ def wrongType : IO Result :=
   let createOfInfo := (CreateResult.ofJsonString? infoResponseJson).toOption.isNone
   let infoOfCreate := (InfoResult.ofJsonString? createResponseJson).toOption.isNone
   let deleteOfInfo := (DeleteResult.ofJsonString? infoResponseJson).toOption.isNone
+  let pauseOfInfo := (PauseResult.ofJsonString? infoResponseJson).toOption.isNone
+  let infoOfPause := (InfoResult.ofJsonString? pauseResponseJson).toOption.isNone
   let noType :=
     (CreateResult.ofJsonString? ("{" ++ createTail createDeliveredJson "10" ++ "}")).toOption.isNone
   let notAString :=
@@ -352,11 +502,14 @@ def wrongType : IO Result :=
   let accepted :=
     (CreateResult.ofJsonString? createResponseJson).isOk &&
       (InfoResult.ofJsonString? infoResponseJson).isOk &&
-      (DeleteResult.ofJsonString? deleteResponseJson).isOk
+      (DeleteResult.ofJsonString? deleteResponseJson).isOk &&
+      (PauseResult.ofJsonString? pauseResponseJson).isOk
   check name
-    (createOfInfo && infoOfCreate && deleteOfInfo && noType && notAString && accepted)
+    (createOfInfo && infoOfCreate && deleteOfInfo && pauseOfInfo && infoOfPause &&
+      noType && notAString && accepted)
     s!"create of info {createOfInfo}, info of create {infoOfCreate}, \
-      delete of info {deleteOfInfo}, missing type {noType}, \
+      delete of info {deleteOfInfo}, pause of info {pauseOfInfo}, \
+      info of pause {infoOfPause}, missing type {noType}, \
       non-string type {notAString}, controls {accepted}"
 
 /-- The API error a generic `system_response` carries. -/
@@ -366,6 +519,83 @@ private def noResponders : ApiError :=
 /-- The API error a delete failure carries. -/
 private def consumerNotFound : ApiError :=
   { code := 404, err_code := none, description := some "consumer not found" }
+
+/-- The API error a pause failure carries for a missing consumer:
+`(404, 10014)`. -/
+private def pauseConsumerNotFound : ApiError :=
+  { code := 404, err_code := some 10014, description := some "consumer not found" }
+
+/-- A pause response keeps a present `error` as the `ApiError` whatever its
+`type` says, retaining the `consumer_not_found` code, while wrong success
+types, missing or non-string types, missing members and wrongly typed or
+negative members are refused and the same decoder accepts valid responses in
+the same run. -/
+def pauseErrorsAndMalformed : IO Result :=
+  let name :=
+    "a consumer pause response keeps an error first and refuses wrong types and wrongly typed members"
+  let ownTypeErrorJson :=
+    "{" ++ pauseTypePrefix ++
+      "\"paused\":true,\"pause_until\":\"2099-01-01T00:00:00Z\"," ++
+      "\"error\":{\"code\":404,\"err_code\":10014," ++
+        "\"description\":\"consumer not found\"}}"
+  let genericErrorJson :=
+    "{\"type\":\"io.nats.jetstream.api.v1.system_response\"," ++
+      "\"error\":{\"code\":503,\"err_code\":10039,\"description\":\"no responders\"}}"
+  let ownError :=
+    match PauseResult.ofJsonString? ownTypeErrorJson with
+    | .ok (.error error) => error == pauseConsumerNotFound
+    | _ => false
+  let genericError :=
+    match PauseResult.ofJsonString? genericErrorJson with
+    | .ok (.error error) => error == noResponders
+    | _ => false
+  let wrongType :=
+    (PauseResult.ofJsonString?
+      ("{\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\"," ++
+        "\"paused\":true,\"pause_until\":\"2099-01-01T00:00:00Z\"}")).toOption.isNone
+  let missingType :=
+    (PauseResult.ofJsonString?
+      "{\"paused\":true,\"pause_until\":\"2099-01-01T00:00:00Z\"}").toOption.isNone
+  let nonStringType :=
+    (PauseResult.ofJsonString?
+      ("{\"type\":42,\"paused\":true," ++
+        "\"pause_until\":\"2099-01-01T00:00:00Z\"}")).toOption.isNone
+  let missingPaused :=
+    (PauseResult.ofJsonString?
+      ("{" ++ pauseTypePrefix ++ "\"pause_until\":\"2099-01-01T00:00:00Z\"}")).toOption.isNone
+  let stringPaused :=
+    (PauseResult.ofJsonString?
+      ("{" ++ pauseTypePrefix ++
+        "\"paused\":\"yes\",\"pause_until\":\"2099-01-01T00:00:00Z\"}")).toOption.isNone
+  let missingPauseUntil :=
+    (PauseResult.ofJsonString?
+      ("{" ++ pauseTypePrefix ++ "\"paused\":true}")).toOption.isNone
+  let numericPauseUntil :=
+    (PauseResult.ofJsonString?
+      ("{" ++ pauseTypePrefix ++ "\"paused\":true,\"pause_until\":42}")).toOption.isNone
+  let stringRemaining :=
+    (PauseResult.ofJsonString?
+      ("{" ++ pauseTypePrefix ++ "\"paused\":true," ++
+        "\"pause_until\":\"2099-01-01T00:00:00Z\",\"pause_remaining\":\"10\"}")).toOption.isNone
+  let negativeRemaining :=
+    (PauseResult.ofJsonString?
+      ("{" ++ pauseTypePrefix ++ "\"paused\":true," ++
+        "\"pause_until\":\"2099-01-01T00:00:00Z\",\"pause_remaining\":-1}")).toOption.isNone
+  let notObject := (PauseResult.ofJsonString? "[]").toOption.isNone
+  let accepted :=
+    (PauseResult.ofJsonString? pauseResponseJson).isOk &&
+      (PauseResult.ofJsonString? resumeResponseJson).isOk
+  check name
+    (ownError && genericError && wrongType && missingType && nonStringType &&
+      missingPaused && stringPaused && missingPauseUntil && numericPauseUntil &&
+      stringRemaining && negativeRemaining && notObject && accepted)
+    s!"own error {ownError}, generic error {genericError}, \
+      wrong type {wrongType}, missing type {missingType}, \
+      non-string type {nonStringType}, missing paused {missingPaused}, \
+      string paused {stringPaused}, missing pause_until {missingPauseUntil}, \
+      numeric pause_until {numericPauseUntil}, string remaining {stringRemaining}, \
+      negative remaining {negativeRemaining}, not an object {notObject}, \
+      controls {accepted}"
 
 /-- The API error an info failure carries; distinct from the other fixtures so
 a decoder cannot pass by returning one of them instead. -/
@@ -477,13 +707,18 @@ def run : IO (List Result) := do
   let createRefused ← createRequestRefusals
   let info ← infoRequest
   let delete ← deleteRequest
+  let pause ← pauseRequest
   let createResult ← createResponse
   let infoResult ← infoResponse
+  let infoPause ← infoPauseFields
   let deleteResult ← deleteResponse
+  let pauseResult ← pauseResponse
+  let pauseBad ← pauseErrorsAndMalformed
   let otherType ← wrongType
   let error ← errorResponses
   let badInput ← malformed
   return [subject, subjectRefused, create, createRefused, info, delete,
-    createResult, infoResult, deleteResult, otherType, error, badInput]
+    pause, createResult, infoResult, infoPause, deleteResult, pauseResult,
+    pauseBad, otherType, error, badInput]
 
 end NatsTest.JetStream.ConsumerApi

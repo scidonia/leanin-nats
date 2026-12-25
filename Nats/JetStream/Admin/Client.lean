@@ -1,8 +1,8 @@
 /-
   The JetStream administration client: stream and consumer create, info,
-  update, delete, purge, list and names, account info and limits, and
-  stream-message get and delete, over a transport-neutral host of bounded
-  request/reply exchanges.
+  update, delete, pause, resume, list and names, stream purge, account info
+  and limits, and stream-message get and delete, over a transport-neutral host
+  of bounded request/reply exchanges.
 
   The module is transport-neutral.  A `Host` supplies one bounded callback that
   performs a request/reply exchange — subject, payload, timeout — and returns
@@ -411,6 +411,51 @@ def infoConsumer (client : Client transportError) (stream consumer : String) :
       | .error message => return .error (.malformed message)
       | .ok (.error apiError) => return .error (.apiError apiError)
       | .ok (.ok response) => return .ok response
+
+/-- Run one `CONSUMER.PAUSE` exchange and return the broker's pause response.
+
+The exchange is one `$JS.API.CONSUMER.PAUSE.{stream}.{consumer}` request built
+from the given request, whose body carries `pause_until` only when it is
+present and the empty object for a resume.  A server refusal is `apiError`
+with the whole `ApiError`; a non-UTF-8, non-JSON or wrongly typed reply is
+`malformed`. -/
+private def pauseExchange (client : Client transportError)
+    (request : Api.Consumer.PauseRequest) :
+    IO (Except (Error transportError) Api.Consumer.PauseResponse) := do
+  match ← requestJson client "the consumer pause response" request.subject
+      (Api.Consumer.PauseRequest.body request) with
+  | .error error => return .error error
+  | .ok json =>
+    match Api.Consumer.PauseResult.ofJson? json with
+    | .error message => return .error (.malformed message)
+    | .ok (.error apiError) => return .error (.apiError apiError)
+    | .ok (.ok response) => return .ok response
+
+/-- Pause a consumer until `pauseUntil`, an RFC 3339 timestamp.
+
+The exchange is one `$JS.API.CONSUMER.PAUSE.{stream}.{consumer}` request whose
+body carries `{"pause_until": pauseUntil}`.  A stream or consumer name that is
+not a single subject token is refused as `invalidRequest` before anything is
+sent.  A server refusal is `apiError` with the whole `ApiError`. -/
+def pauseConsumer (client : Client transportError) (stream consumer : String)
+    (pauseUntil : String) :
+    IO (Except (Error transportError) Api.Consumer.PauseResponse) := do
+  match Api.Consumer.PauseRequest.make? stream consumer (some pauseUntil) with
+  | .error message => return .error (.invalidRequest message)
+  | .ok request => pauseExchange client request
+
+/-- Resume a paused consumer.
+
+The exchange is one `$JS.API.CONSUMER.PAUSE.{stream}.{consumer}` request with
+the empty object body, which tells the server to clear the consumer's pause
+deadline.  A stream or consumer name that is not a single subject token is
+refused as `invalidRequest` before anything is sent.  A server refusal is
+`apiError` with the whole `ApiError`. -/
+def resumeConsumer (client : Client transportError) (stream consumer : String) :
+    IO (Except (Error transportError) Api.Consumer.PauseResponse) := do
+  match Api.Consumer.PauseRequest.make? stream consumer none with
+  | .error message => return .error (.invalidRequest message)
+  | .ok request => pauseExchange client request
 
 /-- Delete a consumer and return the broker's delete response.
 

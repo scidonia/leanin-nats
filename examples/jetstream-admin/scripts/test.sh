@@ -14,6 +14,7 @@
 #   AD9                stream purge by sequence and keep bounds: JetStreamAdminAD9Contract.lean
 #   AD10               stream purge by subject filter: JetStreamAdminAD10Contract.lean
 #   AD11               account info and limits match the configured limits: JetStreamAdminAD11Contract.lean
+#   AD12               consumer pause/resume with structured info: JetStreamAdminAD12Contract.lean
 #
 # The broker is `nats-server -js` with a store directory under this run's
 # temporary directory, listening on a kernel-chosen loopback port.  The script
@@ -29,7 +30,7 @@
 #
 # Run from the flake's shell:
 #
-#   nix develop -c bash examples/jetstream-admin/scripts/test.sh [AD2|AD3|AD4|AD5|AD6|AD7|AD8|AD9|AD10|AD11]
+#   nix develop -c bash examples/jetstream-admin/scripts/test.sh [AD2|AD3|AD4|AD5|AD6|AD7|AD8|AD9|AD10|AD11|AD12]
 set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -48,8 +49,9 @@ case "$selector" in
   AD9) driver="JetStreamAdminAD9Contract.lean"; target="jetstream-admin-ad9-contract" ;;
   AD10) driver="JetStreamAdminAD10Contract.lean"; target="jetstream-admin-ad10-contract" ;;
   AD11) driver="JetStreamAdminAD11Contract.lean"; target="jetstream-admin-ad11-contract" ;;
+  AD12) driver="JetStreamAdminAD12Contract.lean"; target="jetstream-admin-ad12-contract" ;;
   *)
-    echo "unknown scenario selector '$selector': expected AD1, AD2, AD3, AD4, AD5, AD6, AD7, AD8, AD9, AD10 or AD11" >&2
+    echo "unknown scenario selector '$selector': expected AD1, AD2, AD3, AD4, AD5, AD6, AD7, AD8, AD9, AD10, AD11 or AD12" >&2
     exit 2
     ;;
 esac
