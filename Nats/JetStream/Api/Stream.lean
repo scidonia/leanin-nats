@@ -15,7 +15,10 @@
   subject's stream, so the request constructors refuse that mismatch too.  An
   update is a full configuration submission rather than a patch, so a setting
   outside this layer's `StreamConfig` is not preserved by an update built
-  here.  `STREAM.INFO` carries either an object of optional members — each
+  here.  `StreamConfig` models the stream's limits and policies alongside its
+  mirror and sources, republish, direct-access flags, metadata, placement and
+  compression; members it does not model are skipped on decode and not sent on
+  update.  `STREAM.INFO` carries either an object of optional members — each
   omitted from the object when it is `none` — or no options, written as an
   empty object.  `STREAM.LIST` and `STREAM.NAMES` carry the paging offset and
   the optional subject filter, each omitted when absent.  `STREAM.DELETE`
@@ -166,11 +169,12 @@ end CreateRequest
 the server applies.
 
 An update is a full configuration submission, not a patch.  The body is the
-complete `StreamConfig` JSON, so a server member this layer does not model — a
-description, compression, mirror or source settings, alternates, and other
-members added by newer servers — is not sent and is not preserved by an update
-built here.  The server applies the submitted configuration as the stream's
-configuration. -/
+complete `StreamConfig` JSON, including the modeled mirror and sources,
+republish, direct-access flags, metadata, placement and compression members,
+so a server member this layer does not model — a description, a subject
+transform, the seal and deny flags, alternates, and other members added by
+newer servers — is not sent and is not preserved by an update built here.  The
+server applies the submitted configuration as the stream's configuration. -/
 structure UpdateRequest where
   /-- `$JS.API.STREAM.UPDATE.{stream}`. -/
   subject : String

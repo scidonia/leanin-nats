@@ -725,7 +725,7 @@ private def plan {Client Subscription Error : Type}
         { message := message
           address := (acknowledgement.map fun addressed => addressed.address)
           acknowledgement := none }
-    | .explicit | .all =>
+    | .explicit | .all | .flowControl =>
       match acknowledgement with
       | none =>
         -- The handler still sees the delivery; its outcome will be a failure.
@@ -985,7 +985,7 @@ private def settleAck {Client Subscription Error : Type}
       return none
     let current := terminate current addressed.address.streamSeq
     match config.delivery.ackPolicy with
-    | .all =>
+    | .all | .flowControl =>
       let blocked := blockedAt current addressed.address.consumerSeq
       match ordinal with
       | some ordinal => do
@@ -1058,7 +1058,7 @@ private def settleTerm {Client Subscription Error : Type}
         return none
       else
         match config.delivery.ackPolicy with
-        | .all =>
+        | .all | .flowControl =>
           let drained ← drainHeld ops client config published
           set drained
           return none
@@ -1332,7 +1332,7 @@ private partial def serve {Client Subscription Error : Type}
               withdrawOnFailure ops client coordination subscription
             pure none
           | .ok _ => pure none
-        | .explicit | .all =>
+        | .explicit | .all | .flowControl =>
           match outcome with
           | .error message => do
             recordHandlerFailure config coordination message

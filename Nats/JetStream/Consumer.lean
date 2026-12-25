@@ -2,16 +2,18 @@
   The consumer's acknowledgement bookkeeping: which delivered messages are
   awaiting acknowledgement, and how each acknowledgement policy settles them.
 
-  A delivery is identified by its stream sequence.  Under the `explicit` and
-  `all` policies the model keeps one record per pending stream sequence: a
-  delivery whose sequence is already pending refreshes that record in place —
-  its delivery count and acknowledgement subject change, its position does not —
-  and a delivery for a sequence that is not pending is appended.  The policies
-  differ only in what an acknowledgement settles: `explicit` removes exactly the
-  acknowledged sequence, `all` removes every pending sequence at or below it, and
-  both keep the remaining records in order.  `none` acknowledges on delivery, so
-  it keeps no bookkeeping at all: a delivery or an acknowledgement under `none`
-  leaves the state unchanged.
+  A delivery is identified by its stream sequence.  Under the `explicit`, `all`
+  and `flow_control` policies the model keeps one record per pending stream
+  sequence: a delivery whose sequence is already pending refreshes that record
+  in place — its delivery count and acknowledgement subject change, its
+  position does not — and a delivery for a sequence that is not pending is
+  appended.  The policies differ only in what an acknowledgement settles:
+  `explicit` removes exactly the acknowledged sequence, while `all` and
+  `flow_control` remove every pending sequence at or below it, and they keep
+  the remaining records in order.  `flow_control` settles exactly like `all`:
+  the server's `AckFlowControl` path shares the `AckAll` case.  `none`
+  acknowledges on delivery, so it keeps no bookkeeping at all: a delivery or
+  an acknowledgement under `none` leaves the state unchanged.
 
   A delivered message's `reply` subject is its acknowledgement subject — the
   `$JS.ACK` subject `AckAddress.parse` reads — not the reply subject of the
@@ -67,11 +69,12 @@ structure Outcome where
 
 /-- Apply one input under an acknowledgement policy.
 
-Under `explicit` and `all`, a delivery whose stream sequence is already pending
-refreshes that record in place, and a delivery for a new sequence is appended.
-An acknowledgement under `explicit` settles exactly its own sequence; under
-`all` it settles every pending sequence at or below it.  Under `none` the
-consumer keeps no acknowledgement bookkeeping, so the state is unchanged. -/
+Under `explicit`, `all` and `flow_control`, a delivery whose stream sequence is
+already pending refreshes that record in place, and a delivery for a new
+sequence is appended.  An acknowledgement under `explicit` settles exactly its
+own sequence; under `all` and `flow_control` it settles every pending sequence
+at or below it.  Under `none` the consumer keeps no acknowledgement
+bookkeeping, so the state is unchanged. -/
 def step (policy : AckPolicy) (state : State) (input : Input) : Outcome :=
   let refresh := fun (d : Delivery) =>
     if state.ackPending.any (fun current => current.streamSeq == d.streamSeq) then
@@ -87,7 +90,12 @@ def step (policy : AckPolicy) (state : State) (input : Input) : Outcome :=
           { ackPending :=
               state.ackPending.filter (fun current => current.streamSeq != sequence) } }
   | .all, .deliver d => { state := { ackPending := refresh d } }
+  | .flowControl, .deliver d => { state := { ackPending := refresh d } }
   | .all, .ack sequence =>
+      { state :=
+          { ackPending :=
+              state.ackPending.filter (fun current => decide (sequence < current.streamSeq)) } }
+  | .flowControl, .ack sequence =>
       { state :=
           { ackPending :=
               state.ackPending.filter (fun current => decide (sequence < current.streamSeq)) } }

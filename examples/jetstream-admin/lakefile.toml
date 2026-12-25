@@ -41,3 +41,15 @@ moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 name = "jetstream-admin-ad3-contract"
 root = "JetStreamAdminAD3Contract"
 moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-admin-ad4-contract"
+root = "JetStreamAdminAD4Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-admin-ad5-contract"
+root = "JetStreamAdminAD5Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-admin-ad6-contract"
+root = "JetStreamAdminAD6Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]

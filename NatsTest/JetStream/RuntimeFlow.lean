@@ -49,6 +49,10 @@ private def firstFlowControlSubject : String := "$JS.FC.ORDERS.C.1"
 attempt is visible in the record. -/
 private def secondFlowControlSubject : String := "$JS.FC.ORDERS.C.2"
 
+/-- A third flow-control reply subject, used for the flow-control policy's
+scripted parity run. -/
+private def thirdFlowControlSubject : String := "$JS.FC.ORDERS.C.3"
+
 /-- The stalled reply subject an idle heartbeat may carry. -/
 private def heartbeatStalledSubject : String := "$JS.FC.ORDERS.C.HB"
 
@@ -564,6 +568,17 @@ def flowControlWaitsForDrain : IO Result := do
     let explicit ← flowControlWaitsRun .explicit firstFlowControlSubject
     let cumulative ← flowControlWaitsRun .all secondFlowControlSubject
     pure [explicit, cumulative]
+
+/-- Under `.flowControl`, the accepted delivery takes its ticket and the
+flow-control reply waits for the handler and its accepted settlement, exactly
+as under `.all`. -/
+def flowControlPolicyWithholdsReply : IO Result := do
+  let name :=
+    "under the flow_control acknowledgement policy, a flow-control reply waits \
+     for the accepted delivery and the running handler"
+  attempt name do
+    let parity ← flowControlWaitsRun .flowControl thirdFlowControlSubject
+    pure [parity]
 
 /-- F1 under `.none`: the loop dispatches and settles nothing, its ticket
 retires when the handler returns, and only then is the flow-control reply
@@ -1309,6 +1324,7 @@ heartbeat deadline and typed stall, ordered delivery, the refused reply that
 stops the queue, and the reply batch that is never overlapped. -/
 def run : IO (List Result) := do
   let flowControl ← flowControlWaitsForDrain
+  let flowControlPolicy ← flowControlPolicyWithholdsReply
   let dispatchOnly ← nonePublishesAfterHandler
   let deferred ← deferredRetryPreservesTicket
   let boundedRetry ← pendingBoundRetryRefusesNext
@@ -1320,6 +1336,7 @@ def run : IO (List Result) := do
   let batchedReplies ← replyBatchesSerialize
   let results : List Result :=
     [ flowControl
+    , flowControlPolicy
     , dispatchOnly
     , deferred
     , boundedRetry
