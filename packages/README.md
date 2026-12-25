@@ -76,8 +76,11 @@ All three exist. A package is added when its work starts, not before.
 contracts from its directory
 (`nix develop -c bash -c 'cd packages/transport-leanin && lake build'`);
 `scripts/check.sh` builds its five contract drivers and runs a partial selector
-list (full list: `scripts/check.sh:74-124,269-289`), leaving its TLS and
-`wss://` selectors, service `tls` and channel `wsf` in the slow set. Each
+list (full list: `scripts/check.sh:79-130,307-330`), leaving its TLS and
+`wss://` selectors (including `tls-mtls`, `tls-server-name`,
+`tls-insecure-refused`, `tls-facts`, `tls-reload`, `wss-server-name`,
+`wss-mtls`, `tls-required`, `connection-tls-facts`, `client-tls-config` and
+`client-wss-config`), service `tls` and channel `wsf` in the slow set. Each
 NATS-using worker owns one connection started by `Connection.startOn` on that
 worker's executor; worker selection uses the public machine-awaitable
 `Task.Async.currentOwnerLane?` accessor directly.
@@ -100,8 +103,13 @@ consumes the typed `PinnedBodyExit` `.done`/`.lost` outcomes and re-dials per
 episode. There is no hand-built writer child or custom owner-route awaitable,
 and no `Channel.connect` or `PinnedClient.transport` fallback. The WebSocket
 connection layer is sc-http-lean's `WebSocketLeanin` (`packages/websocket-leanin`
-over `packages/transport-leanin`, pinned at `b3e08795…`); the adapter maps the
-endpoint/TLS configuration (`clientKind := .pinned`, `caFile`, 8 MiB message
+over `packages/transport-leanin`, pinned at `b3e08795…`); the adapter validates
+a `.wss` `Tls.Config` before any dial and maps the endpoint/TLS configuration
+(`clientKind := .pinned`; `caFile`, `clientCertFile` and `clientKeyFile` mapped
+to `TransportLeanin.Config`'s `caFile`, `tlsClientCertFile` and
+`tlsClientKeyFile`; a `serverName` override as the URL authority with a resolver
+mapping it to the endpoint host, making the Upgrade `Host` authority the
+effective name — sc-http-lean #248 supersedes the workaround; 8 MiB message
 bound, 65,536 fragments, and the W3 knobs `writeQueue`, `outboundFragmentBytes`,
 `maxOutboundMessageBytes`, `socketWriteChunkBytes` defaulting to
 `writeFrameBytes` 1 MiB with `0` falling back, and `closeTimeout` defaulting to
@@ -188,10 +196,15 @@ the core KV client and thirteen live contracts (KV1–KV13) over a bucket's writ
 reads, deletes, purges, history, watches, key enumeration and bucket lifecycle, each
 against an isolated `nats-server` v2.15.3 with JetStream enabled and a temporary
 store directory (`examples/jetstream-kv/README.md`); `examples/jetstream-object/`
-supplies the LeanIn adapter for the core object client and eight contracts: the
-multi-chunk lifecycle (JO1) and JO3–JO8 against an isolated `nats-server` v2.15.3
-with JetStream enabled and a temporary store, and a purge failure (JO2) over a
-caller-supplied fake broker, with no broker process and no port
+supplies the LeanIn adapter for the core object client and thirteen contracts:
+the multi-chunk lifecycle (JO1), JO3–JO11 and JO13 against an isolated
+`nats-server` v2.15.3 with JetStream enabled and a temporary store, a purge
+failure (JO2) over a caller-supplied fake broker with no broker process and no
+port, and a resume refusal (JO12) whose three broker cases — missing-prefix
+refusal, stored-prefix-at-index-0 refusal with its index-1 control, and the
+untouched-prefix control — run against the isolated broker while its two fake
+cases — unsupported-response refusal and listed-prefix control — run over a
+caller-supplied fake broker
 (`examples/jetstream-object/README.md`);
 `examples/jetstream-admin/` supplies the LeanIn host for the core administration
 client and twelve contracts (AD1–AD12) over a stream lifecycle, a consumer
@@ -225,9 +238,12 @@ The three JetStream clients and the three runtime loops are core modules, and
 their adapters are the examples':
 `Nats.JetStream.Kv.Client` sequences each bucket operation as a bounded
 request/reply exchange or a bounded pull through its `Host` callbacks;
-`Nats.JetStream.Object.Client` sequences object operations over
-`Broker.request`, `Broker.publish`, the acknowledged `Broker.publishAck` and the
-bounded `Broker.pullBatch` (`Nats/JetStream/Object/Client.lean:103`), with
+`Nats.JetStream.Object.Client` sequences object operations — including the
+streamed `putFromSource` and `getToSink` over caller-supplied `Source` and `Sink`
+callbacks, `info` with its stored-chunk listing, and `resumeUpload` by stored
+chunk index or per-chunk digest — over `Broker.request`, `Broker.publish`, the
+acknowledged `Broker.publishAck` and the bounded `Broker.pullBatch`
+(`Nats/JetStream/Object/Client.lean:104`), with
 `publishAck` the path a metadata write uses because a sealed stream drops a
 no-reply publish; and `Nats.JetStream.Admin.Client` sequences the closed eighteen-operation
 administration set — stream, consumer, message and account operations over
@@ -321,9 +337,13 @@ live), the auth-nkey pure checks, flow contract and live script, the echo and
 JetStream echo builds, the JetStream echo's three live scenarios (the round
 trip, terminal malformed work, and a failed echo publication recovered by
 redelivery), the JetStream KV example's thirteen contracts (KV1–KV13), the object
-example's eight (JO1 and JO3–JO8 against an isolated broker, JO2 over a
-caller-supplied fake), the administration example's build and twelve contracts
-(AD1–AD12), the service example's build and four live scenarios (JS1 push
+example's thirteen (JO1, JO3–JO11 and JO13 against an isolated broker; JO2 over
+a caller-supplied fake; JO12's three broker cases — missing-prefix refusal,
+stored-prefix-at-index-0 refusal with its index-1 control, and the
+untouched-prefix control — and its two fake-`Broker` cases —
+unsupported-response refusal and listed-prefix control), the administration
+example's build and twelve contracts (AD1–AD12), the service example's build and
+four live scenarios (JS1 push
 completion and acknowledgement, JS2 pull bounded window, JS3 failed-handler
 redelivery, JS4 pull failure exit), the queue, push-window, service-micro and
 dead-letter examples' builds and their thirteen live steps (JQ1; PW1 and
@@ -339,10 +359,19 @@ so its plain TCP and WebSocket channel selectors, the client `tcp`, `ws`,
 broker-backed JetStream driver's selectors (`c1`–`c6`, `c7a`, `c7b`, `c8`,
 `c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`, `broker`) run by
 default. The slow set — `scripts/check-slow.sh` or `NATS_LEAN_SLOW=1` — holds
-LeanIn's channel and client TLS and `wss://` selectors, the service `tls`
-selector and the channel `wsf` framing probe, not the default gate. The LeanIn boundary's observed
-coverage is the channel `tls1`–`tls8`, `wss1`–`wss3` and `wsf` selectors, the
-client `tls`/`wss` selectors including the ported TLS2/3/5/8/9 relations, and
+LeanIn's channel and client TLS and `wss://` selectors (including the channel
+`tls-mtls`, `tls-server-name`, `tls-insecure-refused`, `tls-facts`,
+`tls-reload`, `wss-server-name` and `wss-mtls` selectors and the client
+`tls-required`, `connection-tls-facts`, `client-tls-config` and
+`client-wss-config` selectors), the service `tls`
+selector and the channel `wsf` framing probe, not the default gate. The LeanIn
+boundary's observed coverage is the channel `tls1`–`tls8`, `wss1`–`wss3` and
+`wsf` selectors, the channel `tls-mtls` (TLS10–TLS11), `tls-server-name`
+(TLS12), `tls-insecure-refused` (TLS13), `tls-facts` (TLS14), `tls-reload`
+(TLS15), `wss-server-name` (WSS8) and `wss-mtls` (WSS9) selectors, the client
+`tls`/`wss` selectors including the ported TLS2/3/5/8/9 relations and the new
+`client-tls-config` (C25), `client-wss-config` (C26), `tls-required` (C23) and
+`connection-tls-facts` (C24) selectors, and
 the service `tls` selector. Channel WSS2 passes with the exact TLS refusal
 `the server's certificate chain did not verify`; the untrusted connection
 receives no Upgrade. TLS2/3/5 are kept-as and ported, TLS7 is ported to the
@@ -379,9 +408,14 @@ transport's direct `tls://` and `wss://` TLS peers reached through it, and the
 contracts observe the refusals and the accepted connections rather than proving
 that a peer was verified. `packages/transport-leanin` drives that session for
 direct `tls://` through its own `Tls.lean` adapter; for `wss://` the endpoint's
-`caFile` is mapped into `WebSocketLeanin`'s `TransportLeanin.Config`, whose
+`caFile`, `clientCertFile`/`clientKeyFile` and `serverName` resolver are mapped
+into `WebSocketLeanin`'s `TransportLeanin.Config`, whose
 `TransportLeanin` drives the same shared `sc_tls` v0.9.0 session before the
-Upgrade; no transport reimplements the bridge. `sc_tls` v0.9.0 keeps the client
+Upgrade; no transport reimplements the bridge. The package's `Tls.Config`
+extends `caFile` with the client identity pair, `serverName` override and the
+refused `insecureSkipVerify := true` (mandatory verification; sc-tls-lean #26),
+exposes `Tls.Facts` (#27), and reads the certificate/key/CA files per new
+session. `sc_tls` v0.9.0 keeps the client
 `Tls.Session`, `Tls.Config` and `Tls.Error` unchanged, keeps `Tls.Handshake`
 available and not adopted, and adds `Tls.Server` (server-mode record session),
 available and not adopted. sc-http-lean v0.29.0 is compile-cone

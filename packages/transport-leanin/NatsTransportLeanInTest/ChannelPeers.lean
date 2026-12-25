@@ -2,6 +2,7 @@ import Http.H1
 import Http.Wire
 import LeanIn.Net.Tcp
 import NatsTransport.LeanIn.Tls
+import Tls
 import LeanIn.Runtime.Net
 import LeanIn.Runtime.Blocking
 import LeanIn.Runtime.Time
@@ -5820,5 +5821,517 @@ partial def WssRefusalPeer.serve (p : WssRefusalPeer) (hooks : Runtime.Hooks)
       else
         return false))
     if recorded then c2SettleNow p.settle
+
+/-! ## A direct-TLS mTLS peer over `sc_tls`'s server session
+
+The reload and credential-refusal contracts need a loopback direct-TLS peer
+that requires a client certificate, records the verified peer subject per
+accepted connection, records whether any TLS byte arrived after the plaintext
+greeting, and answers application chunks with a fixed reply. Every accepted
+connection gets its own `Tls.Server.Session`; one shared `Tls.Server.Context`
+holds the server certificate, the client trust anchor and the required-client
+certificate policy. -/
+
+/-- The plaintext direct-TLS greeting this peer sends before its TLS session
+starts. -/
+def tlsServerPeerInfoLine : ByteArray := c2InfoLine
+
+/-- One accepted connection's observed state. -/
+structure TlsServerConnection where
+  /-- The in-run accepted connection ID. -/
+  id : Nat
+  /-- Bytes received after the plaintext greeting. -/
+  bytesReceived : Nat := 0
+  /-- Whether the server-side handshake completed. -/
+  handshakeCompleted : Bool := false
+  /-- The verified client subject reported by the session, when a client
+  certificate was required and verified. -/
+  peerSubject : Option String := none
+  /-- Plaintext application chunks the peer received. -/
+  appRequests : Array ByteArray := #[]
+  /-- Fixed replies the peer produced. -/
+  appReplies : Array ByteArray := #[]
+  /-- Whether the connection handler finished. -/
+  finished : Bool := false
+  /-- A handler-side diagnostic, when the handler failed. -/
+  failure : Option String := none
+  deriving Inhabited
+
+private structure TlsServerState where
+  nextId : Nat := 1
+  conns : Array TlsServerConnection := #[]
+  failure : Option String := none
+  useSecondContext : Bool := false
+  deriving Inhabited
+
+/-- A bound direct-TLS peer that requires and verifies a client certificate. -/
+structure TlsServerPeer where
+  private listener : Runtime.Listener
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
+  /-- The fixed reply the peer writes for each application chunk. -/
+  reply : ByteArray
+  private context : _root_.Tls.Server.Context
+  private context2 : Option _root_.Tls.Server.Context
+  private state : Std.Mutex TlsServerState
+
+private def mkServerTlsContext (serverCert serverKey clientCa : System.FilePath) :
+    IO _root_.Tls.Server.Context := do
+  match ← _root_.Tls.Server.Context.new {
+      serverCertFile := serverCert.toString
+      serverKeyFile := serverKey.toString
+      caFile := some clientCa.toString
+      requireClientCert := true
+      alpn := #[]
+      alpnPolicy := .allowNone } with
+  | .error error =>
+    throw (IO.userError
+      s!"ChannelPeers: the TLS server peer context was refused: {repr error}")
+  | .ok context => pure context
+
+private def bindServerPeerListener : IO (Runtime.Listener × UInt16) := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError
+        "ChannelPeers: the TLS server peer was bound to an IPv6 address")
+  pure (listener, port)
+
+/-- Bind a loopback listener and build one server context requiring a client
+certificate trusted through `clientCa`. -/
+def TlsServerPeer.start (serverCert serverKey clientCa : System.FilePath)
+    (reply : ByteArray) : IO TlsServerPeer := do
+  let (listener, port) ← bindServerPeerListener
+  let context ← mkServerTlsContext serverCert serverKey clientCa
+  let state ← Std.Mutex.new ({} : TlsServerState)
+  return { listener, port, reply, context, context2 := none, state }
+
+/-- Bind a loopback listener and two server contexts, both requiring a client
+certificate trusted through `clientCa`; the driver selects which context serves
+the next accepted connection. -/
+def TlsServerPeer.startWithSecond (serverCert1 serverKey1 serverCert2 serverKey2
+    clientCa : System.FilePath) (reply : ByteArray) : IO TlsServerPeer := do
+  let (listener, port) ← bindServerPeerListener
+  let context ← mkServerTlsContext serverCert1 serverKey1 clientCa
+  let context2 ← mkServerTlsContext serverCert2 serverKey2 clientCa
+  let state ← Std.Mutex.new ({} : TlsServerState)
+  return { listener, port, reply, context, context2 := some context2, state }
+
+/-- Select the second server context for connections accepted afterwards. -/
+def TlsServerPeer.selectSecondContext (p : TlsServerPeer) (use : Bool) : IO Unit :=
+  p.state.atomically do
+    set { (← get) with useSecondContext := use }
+
+/-- Every accepted connection's state so far, in accept order. -/
+def TlsServerPeer.trace (p : TlsServerPeer) :
+    IO (Array TlsServerConnection) :=
+  p.state.atomically do return (← get).conns
+
+/-- How many connections the listener accepted. -/
+def TlsServerPeer.acceptedCount (p : TlsServerPeer) : IO Nat :=
+  p.state.atomically do return (← get).nextId - 1
+
+/-- The peer's first peer-level setup failure, if any. -/
+def TlsServerPeer.failure (p : TlsServerPeer) : IO (Option String) :=
+  p.state.atomically do return (← get).failure
+
+/-- Free the shared server context. The runtime stops the accept task and its
+accepted-connection handlers when the scenario finishes. -/
+def TlsServerPeer.shutdown (p : TlsServerPeer) : IO Unit := do
+  try p.context.free catch _ => pure ()
+  match p.context2 with
+  | some context => try context.free catch _ => pure ()
+  | none => pure ()
+
+private def tlsServerIO {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO act)
+
+private def TlsServerPeer.addConnection (p : TlsServerPeer) : IO Nat :=
+  p.state.atomically do
+    let s ← get
+    let id := s.nextId
+    set { s with nextId := id + 1, conns := s.conns.push { id := id } }
+    return id
+
+private def TlsServerPeer.updateConn (p : TlsServerPeer) (id : Nat)
+    (update : TlsServerConnection → TlsServerConnection) : IO Unit :=
+  p.state.atomically do
+    let s ← get
+    set { s with conns := s.conns.map (fun (conn : TlsServerConnection) =>
+      if conn.id == id then update conn else conn) }
+
+private def TlsServerPeer.noteFailure (p : TlsServerPeer) (message : String) :
+    IO Unit :=
+  p.state.atomically do
+    let s ← get
+    if s.failure.isNone then set { s with failure := some message } else pure ()
+
+private partial def tlsServerFlush (front : Runtime.Conn) (hooks : Runtime.Hooks)
+    (session : _root_.Tls.Server.Session) (fuel : Nat) :
+    Task.EAsync IO.Error Unit := do
+  if fuel == 0 then
+    throw (IO.userError
+      "the TLS server peer did not finish draining its session output")
+  else
+    let bytes ← tlsServerIO (_root_.Tls.Server.Session.takeOutput session)
+    if bytes.isEmpty then pure ()
+    else do
+      Runtime.Conn.send front hooks bytes
+      tlsServerFlush front hooks session (fuel - 1)
+
+private partial def tlsServerHandshake (p : TlsServerPeer) (id : Nat)
+    (front : Runtime.Conn) (hooks : Runtime.Hooks)
+    (session : _root_.Tls.Server.Session) (fuel : Nat) :
+    Task.EAsync IO.Error Bool := do
+  if fuel == 0 then return false
+  else
+    match ← tlsServerIO (_root_.Tls.Server.Session.handshake session) with
+    | .error error =>
+        tlsServerIO (p.updateConn id (fun conn =>
+          { conn with failure := some s!"handshake refused: {repr error}" }))
+        tlsServerFlush front hooks session 64
+        return false
+    | .ok step =>
+        tlsServerFlush front hooks session 64
+        match step with
+        | .complete => return true
+        | .wantOutput => tlsServerHandshake p id front hooks session (fuel - 1)
+        | .wantInput =>
+            match ← Runtime.Conn.recv front hooks 65536 with
+            | none => return false
+            | some bytes => do
+                tlsServerIO (p.updateConn id (fun conn =>
+                  { conn with bytesReceived := conn.bytesReceived + bytes.size }))
+                match ← tlsServerIO (_root_.Tls.Server.Session.feed session bytes) with
+                | .error error =>
+                    tlsServerIO (p.updateConn id (fun conn =>
+                      { conn with failure := some s!"handshake feed refused: {repr error}" }))
+                    return false
+                | .ok () => tlsServerHandshake p id front hooks session (fuel - 1)
+
+private partial def tlsServerWriteReply (front : Runtime.Conn) (hooks : Runtime.Hooks)
+    (session : _root_.Tls.Server.Session) (bytes : ByteArray) (offset : USize)
+    (fuel : Nat) : Task.EAsync IO.Error Unit := do
+  if offset.toNat >= bytes.size then do
+    tlsServerFlush front hooks session 64
+    pure ()
+  else if fuel == 0 then
+    throw (IO.userError "the TLS server peer could not encrypt its reply")
+  else
+    match ← tlsServerIO (_root_.Tls.Server.Session.write session bytes offset) with
+    | .error error =>
+        throw (IO.userError s!"the TLS server peer write failed: {repr error}")
+    | .ok (.written count) =>
+        tlsServerFlush front hooks session 64
+        if count.toNat == 0 then
+          throw (IO.userError "the TLS server peer accepted no reply byte")
+        else
+          tlsServerWriteReply front hooks session bytes (offset + count) (fuel - 1)
+    | .ok .wantWrite =>
+        tlsServerFlush front hooks session 64
+        tlsServerWriteReply front hooks session bytes offset (fuel - 1)
+    | .ok .wantRead =>
+        throw (IO.userError
+          "the TLS server peer needed inbound data to encrypt its reply")
+
+private partial def tlsServerAppLoop (p : TlsServerPeer) (id : Nat)
+    (front : Runtime.Conn) (hooks : Runtime.Hooks)
+    (session : _root_.Tls.Server.Session) (fuel : Nat) :
+    Task.EAsync IO.Error Unit := do
+  if fuel == 0 then
+    tlsServerIO (p.updateConn id (fun conn =>
+      { conn with failure := some "the application loop ran out of read budget" }))
+  else
+    match ← tlsServerIO (_root_.Tls.Server.Session.read session 65536) with
+    | .error error =>
+        tlsServerIO (p.updateConn id (fun conn =>
+          { conn with failure := some s!"read refused: {repr error}" }))
+    | .ok .eof => pure ()
+    | .ok .wantWrite =>
+        tlsServerFlush front hooks session 64
+        tlsServerAppLoop p id front hooks session (fuel - 1)
+    | .ok .wantRead =>
+        match ← Runtime.Conn.recv front hooks 65536 with
+        | none => tlsServerIO (_root_.Tls.Server.Session.inputEof session)
+        | some bytes => do
+            tlsServerIO (p.updateConn id (fun conn =>
+              { conn with bytesReceived := conn.bytesReceived + bytes.size }))
+            match ← tlsServerIO (_root_.Tls.Server.Session.feed session bytes) with
+            | .error error =>
+                tlsServerIO (p.updateConn id (fun conn =>
+                  { conn with failure := some s!"application feed refused: {repr error}" }))
+            | .ok () => tlsServerAppLoop p id front hooks session (fuel - 1)
+    | .ok (.data bytes) =>
+        if bytes.isEmpty then
+          tlsServerAppLoop p id front hooks session (fuel - 1)
+        else do
+          tlsServerIO (p.updateConn id (fun conn =>
+            { conn with appRequests := conn.appRequests.push bytes }))
+          tlsServerWriteReply front hooks session p.reply 0 64
+          tlsServerIO (p.updateConn id (fun conn =>
+            { conn with appReplies := conn.appReplies.push p.reply }))
+          tlsServerAppLoop p id front hooks session (fuel - 1)
+
+private def tlsServerHandler (p : TlsServerPeer) (id : Nat) (front : Runtime.Conn)
+    (hooks : Runtime.Hooks) : Task.EAsync IO.Error Unit := do
+  Runtime.Conn.send front hooks tlsServerPeerInfoLine
+  let useSecond ← tlsServerIO (p.state.atomically do
+    let s ← get
+    return s.useSecondContext)
+  let context := if useSecond then
+    match p.context2 with
+    | some second => second
+    | none => p.context
+  else p.context
+  match ← tlsServerIO (_root_.Tls.Server.Session.new context) with
+  | .error error =>
+      tlsServerIO (p.updateConn id (fun conn =>
+        { conn with finished := true,
+                     failure := some s!"session allocation refused: {repr error}" }))
+  | .ok session => do
+      match ← tlsServerHandshake p id front hooks session 256 with
+      | false => do
+          tlsServerIO (_root_.Tls.Server.Session.free session)
+          tlsServerIO (p.updateConn id (fun conn => { conn with finished := true }))
+      | true => do
+          let subject ← tlsServerIO (_root_.Tls.Server.Session.peerSubject? session)
+          tlsServerIO (p.updateConn id (fun conn =>
+            { conn with handshakeCompleted := true, peerSubject := subject }))
+          tlsServerAppLoop p id front hooks session 1024
+          tlsServerIO (_root_.Tls.Server.Session.free session)
+          tlsServerIO (p.updateConn id (fun conn => { conn with finished := true }))
+
+/-- Serve accepted connections until the runtime stops, one handler per
+accepted connection so several can stay live at once. -/
+partial def TlsServerPeer.serve (p : TlsServerPeer) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit := do
+  let front ← Runtime.Listener.accept p.listener hooks
+  let id ← tlsServerIO p.addConnection
+  let _ ← Task.MonadAsync.spawn
+    (reportBodyFailure
+      (fun error => tlsServerIO (p.updateConn id (fun conn =>
+        { conn with finished := true, failure := some (toString error) })))
+      (tlsServerHandler p id front hooks))
+  p.serve hooks
+
+/-! ## A secure WebSocket peer that records the decrypted Upgrade `Host`
+
+The WSS server-name contract needs a controlled secure peer that accepts the
+TLS session with a run-generated certificate, parses the decrypted HTTP Upgrade
+request, records the `Host` authority and target, and answers the Upgrade with
+`101` so the public `Channel.connect` returns. Every accepted connection gets
+its own `Tls.Server.Session`; one shared server context holds the certificate
+and accepts without a client certificate. -/
+
+/-- What the secure Upgrade peer observed. -/
+structure WssUpgradeHostTrace where
+  /-- The accepted connection's in-run ordinal. -/
+  acceptedId : Nat := 0
+  /-- Whether the server-side TLS handshake completed. -/
+  handshakeCompleted : Bool := false
+  /-- Whether the decrypted Upgrade request head parsed. -/
+  upgradeRequested : Bool := false
+  /-- The `Host` authority of the parsed Upgrade request, when present. -/
+  hostAuthority : Option String := none
+  /-- The origin-form request target of the parsed Upgrade request. -/
+  target : Option String := none
+  /-- Whether the peer sent its `101` response. -/
+  upgradeResponseSent : Bool := false
+  /-- A handler-side diagnostic, when the handler failed. -/
+  failure : Option String := none
+  deriving Inhabited, Repr, BEq
+
+/-- A bound secure WebSocket peer that records each accepted connection's
+handshake, Upgrade request and `Host` authority. -/
+structure WssUpgradeHostPeer where
+  private listener : Runtime.Listener
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
+  private context : _root_.Tls.Server.Context
+  /-- The accept-key derivation the peer answers the Upgrade with. -/
+  private acceptKey : String → String
+  private state : Std.Mutex WssUpgradeHostTrace
+
+/-- Bind a loopback listener whose TLS session presents `cert`/`key` but does
+not require a client certificate. -/
+def WssUpgradeHostPeer.start (cert key : System.FilePath)
+    (acceptKey : String → String) : IO WssUpgradeHostPeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError
+        "ChannelPeers: the secure Upgrade peer was bound to an IPv6 address")
+  match ← _root_.Tls.Server.Context.new {
+      serverCertFile := cert.toString
+      serverKeyFile := key.toString
+      caFile := none
+      requireClientCert := false
+      alpn := #["http/1.1"]
+      alpnPolicy := .allowNone } with
+  | .error error =>
+    throw (IO.userError
+      s!"ChannelPeers: the secure Upgrade peer context was refused: {repr error}")
+  | .ok context =>
+    let state ← Std.Mutex.new ({} : WssUpgradeHostTrace)
+    return { listener, port, context, acceptKey, state }
+
+/-- The peer's observation so far. -/
+def WssUpgradeHostPeer.trace (p : WssUpgradeHostPeer) : IO WssUpgradeHostTrace :=
+  p.state.atomically do return (← get)
+
+/-- How many connections the peer accepted. -/
+def WssUpgradeHostPeer.acceptedCount (p : WssUpgradeHostPeer) : IO Nat :=
+  p.state.atomically do return (← get).acceptedId
+
+/-- The peer's first handler-side failure, if any. -/
+def WssUpgradeHostPeer.failure (p : WssUpgradeHostPeer) : IO (Option String) :=
+  p.state.atomically do return (← get).failure
+
+/-- Free the shared server context. -/
+def WssUpgradeHostPeer.shutdown (p : WssUpgradeHostPeer) : IO Unit := do
+  try p.context.free catch _ => pure ()
+
+private def WssUpgradeHostPeer.update (p : WssUpgradeHostPeer)
+    (change : WssUpgradeHostTrace → WssUpgradeHostTrace) : IO Unit :=
+  p.state.atomically do set (change (← get))
+
+private def wssHostIO {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
+  tlsServerIO act
+
+private partial def wssHostHandshake (p : WssUpgradeHostPeer)
+    (front : Runtime.Conn) (hooks : Runtime.Hooks)
+    (session : _root_.Tls.Server.Session) (fuel : Nat) :
+    Task.EAsync IO.Error Bool := do
+  if fuel == 0 then return false
+  else
+    match ← wssHostIO (_root_.Tls.Server.Session.handshake session) with
+    | .error error =>
+        wssHostIO (p.update (fun t =>
+          { t with failure := some s!"handshake refused: {repr error}" }))
+        tlsServerFlush front hooks session 64
+        return false
+    | .ok step =>
+        tlsServerFlush front hooks session 64
+        match step with
+        | .complete =>
+            wssHostIO (p.update (fun t => { t with handshakeCompleted := true }))
+            return true
+        | .wantOutput => wssHostHandshake p front hooks session (fuel - 1)
+        | .wantInput =>
+            match ← Runtime.Conn.recv front hooks 65536 with
+            | none => return false
+            | some bytes =>
+                match ← wssHostIO (_root_.Tls.Server.Session.feed session bytes) with
+                | .error error =>
+                    wssHostIO (p.update (fun t =>
+                      { t with failure := some s!"handshake feed refused: {repr error}" }))
+                    return false
+                | .ok () => wssHostHandshake p front hooks session (fuel - 1)
+
+private partial def wssHostReadHead (p : WssUpgradeHostPeer)
+    (front : Runtime.Conn) (hooks : Runtime.Hooks)
+    (session : _root_.Tls.Server.Session) (buffer : ByteArray) (fuel : Nat) :
+    Task.EAsync IO.Error (Except String (ByteArray × ByteArray)) := do
+  match c2ByteIndexOf buffer "\r\n\r\n".toUTF8 with
+  | some index =>
+    let stop := index + 4
+    pure (.ok (buffer.extract 0 stop, buffer.extract stop buffer.size))
+  | none =>
+    if fuel == 0 then
+      pure (.error "the peer did not receive a complete Upgrade head")
+    else
+      match ← wssHostIO (_root_.Tls.Server.Session.read session 65536) with
+      | .error error => pure (.error s!"the session read was refused: {repr error}")
+      | .ok .eof => pure (.error "the caller ended before a complete Upgrade head")
+      | .ok .wantWrite =>
+          tlsServerFlush front hooks session 64
+          wssHostReadHead p front hooks session buffer (fuel - 1)
+      | .ok .wantRead =>
+          match ← Runtime.Conn.recv front hooks 65536 with
+          | none => pure (.error "the transport ended before a complete Upgrade head")
+          | some bytes =>
+              match ← wssHostIO (_root_.Tls.Server.Session.feed session bytes) with
+              | .error error =>
+                  pure (.error s!"the session feed was refused: {repr error}")
+              | .ok () => wssHostReadHead p front hooks session buffer (fuel - 1)
+      | .ok (.data bytes) =>
+          wssHostReadHead p front hooks session (buffer ++ bytes) (fuel - 1)
+
+private partial def wssHostDrain (front : Runtime.Conn) (hooks : Runtime.Hooks)
+    (session : _root_.Tls.Server.Session) (fuel : Nat) :
+    Task.EAsync IO.Error Unit := do
+  if fuel == 0 then pure ()
+  else
+    match ← wssHostIO (_root_.Tls.Server.Session.read session 65536) with
+    | .error _ => pure ()
+    | .ok .eof => pure ()
+    | .ok .wantWrite =>
+        tlsServerFlush front hooks session 64
+        wssHostDrain front hooks session (fuel - 1)
+    | .ok .wantRead =>
+        match ← Runtime.Conn.recv front hooks 65536 with
+        | none =>
+            wssHostIO (_root_.Tls.Server.Session.inputEof session)
+            pure ()
+        | some bytes =>
+            match ← wssHostIO (_root_.Tls.Server.Session.feed session bytes) with
+            | .error _ => pure ()
+            | .ok () => wssHostDrain front hooks session (fuel - 1)
+    | .ok (.data _) => wssHostDrain front hooks session (fuel - 1)
+
+private def wssHostHandler (p : WssUpgradeHostPeer) (front : Runtime.Conn)
+    (hooks : Runtime.Hooks) : Task.EAsync IO.Error Unit := do
+  wssHostIO (p.update (fun t => { t with acceptedId := t.acceptedId + 1 }))
+  match ← wssHostIO (_root_.Tls.Server.Session.new p.context) with
+  | .error error =>
+      wssHostIO (p.update (fun t =>
+        { t with failure := some s!"session allocation refused: {repr error}" }))
+  | .ok session => do
+      let completed ← wssHostHandshake p front hooks session 256
+      if completed then do
+        match ← wssHostReadHead p front hooks session ByteArray.empty 256 with
+        | .error message =>
+            wssHostIO (p.update (fun t => { t with failure := some message }))
+        | .ok (headBytes, _rest) =>
+            match parseWssHead headBytes with
+            | .error message =>
+                wssHostIO (p.update (fun t => { t with failure := some message }))
+            | .ok head =>
+                wssHostIO (p.update (fun t =>
+                  { t with upgradeRequested := true,
+                           hostAuthority := head.header? "host",
+                           target := some head.target }))
+                match head.header? "sec-websocket-key" with
+                | none =>
+                    wssHostIO (p.update (fun t =>
+                      { t with failure := some "the upgrade request carried no Sec-WebSocket-Key" }))
+                | some key =>
+                    let response := (wss101 p.acceptKey key).toUTF8
+                    match ← (capture (tlsServerWriteReply front hooks session
+                        response 0 64) :
+                        Task.EAsync IO.Error (Except IO.Error Unit)) with
+                    | .error error =>
+                        wssHostIO (p.update (fun t =>
+                          { t with failure := some s!"the 101 write failed: {error}" }))
+                    | .ok () =>
+                        wssHostIO (p.update (fun t =>
+                          { t with upgradeResponseSent := true }))
+                        wssHostDrain front hooks session 1024
+      else pure ()
+      wssHostIO (_root_.Tls.Server.Session.free session)
+
+/-- Serve accepted connections until the runtime stops, one handler per
+accepted connection. -/
+partial def WssUpgradeHostPeer.serve (p : WssUpgradeHostPeer)
+    (hooks : Runtime.Hooks) : Task.EAsync IO.Error Unit := do
+  let front ← Runtime.Listener.accept p.listener hooks
+  let _ ← Task.MonadAsync.spawn
+    (reportBodyFailure
+      (fun error => wssHostIO (p.update (fun t =>
+        { t with failure := some (toString error) })))
+      (wssHostHandler p front hooks))
+  p.serve hooks
 
 end NatsTransportLeanInTest.ChannelPeers

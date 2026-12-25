@@ -94,10 +94,14 @@ and their witnesses:
   get and key existence, history, keys and key revisions, and the key, pattern
   and bucket watch — and the pure `Kv.Watch` model with its key state), and
   `Nats.JetStream.Object` (the metadata record,
-  chunk layout and digest, beside `Object.Meta`, `Object.Chunk` and the
-  transport-neutral `Object.Client` — bucket create, status, update, seal and
-  delete, put, get, list and delete, object and bucket links, metadata update,
-  and the metadata watch). The administration leaves, `Nats.JetStream.Api.Stream`
+  chunk layout and digest, beside `Object.Meta`, `Object.Chunk` with its
+  incremental SHA-256 and streaming chunk framing, `Object.Transfer` with the
+  streaming and resumable-upload values and pure rules, and the transport-neutral
+  `Object.Client` — bucket create, status, update, seal and delete, whole-buffer
+  and streamed put, whole-buffer and streamed get, object info with a chunk
+  listing, resumable upload with its typed refusal, list and delete, object and
+  bucket links, metadata update, and the metadata watch). The administration
+  leaves, `Nats.JetStream.Api.Stream`
   and `Api.Consumer`, hold the administration exchanges those requests are built
   from, including the `STREAM.LIST`/`STREAM.NAMES` and
   `CONSUMER.LIST`/`CONSUMER.NAMES` page builders, the stream-purge exchange and
@@ -120,11 +124,13 @@ and their witnesses:
   model's well-formedness invariant and its settlement and redelivery rules, the
   receive transition's batch bound, and the delivery engine's pending-set
   invariant with its settled-prefix floor advance (`Nats/JetStream/Invariants.lean`).
-  The value and model modules run no JetStream exchange and name no `IO`; the
-  delivery engine and the publish-acknowledgement and submit model are pure
+  The value and model modules run no JetStream exchange; the delivery engine and
+  the publish-acknowledgement and submit model are pure
   transitions with explicit time, answer and close inputs, and `Submit` has no
   audited theorem — its classification, correlation and retry identity are
-  established by scripted checks. The three clients sequence an operation into
+  established by scripted checks. The object store's chunk framer, incremental
+  SHA-256 and transfer rules are pure, while its streaming `Source` and `Sink`
+  are caller-supplied `IO` callbacks. The three clients sequence an operation into
   caller-supplied callbacks and hold no transport; the object client's `Broker`
   seam is a request, a publish, an acknowledged `publishAck` and a bounded
   `pullBatch`, and the administration client's `Host` is one bounded
@@ -135,7 +141,7 @@ and their witnesses:
   modules, and `Api.Stream`/`Api.Consumer` bring their configuration records into
   the closure while `Api.Msg`, `Api.Account` and `Api.Direct` are compiled
   through the `Api` umbrella by the checks' coverage module. The root does not import
-  the three clients, the object metadata and chunk modules, or the
+  the three clients, the object metadata, chunk and transfer modules, or the
   transport-neutral runtime loops under `Nats/JetStream/Runtime/`.
   `Runtime.Push` carries the consumer's queue group in `Config.deliverGroup`,
   hands it to `Ops.subscribeWithQueue` (whose default ignores the group and
@@ -227,9 +233,17 @@ view; its pinned RFC 6455 contracts are sc-http-lean's `Http/WebSocket/*`,
 `packages/websocket-leanin/check/*` and `tests/websocket/*`. The direct-TLS
 route reads the server's plaintext `INFO` and upgrades that same socket, and
 `wss://` verifies TLS before sending its Upgrade. `NatsTransport/LeanIn/WebSocket.lean`
-is a thin adapter: it maps the endpoint/TLS configuration onto
-`WebSocketLeanin.Config` (`clientKind := .pinned`, `caFile` from the endpoint,
-8 MiB message bound, 65,536 fragments, and the W3 knobs `writeQueue`,
+is a thin adapter: it validates a `.wss` endpoint's `Tls.Config` before any dial
+(a refusal is `ConnectError.tls` with the typed `Tls.Error`), maps the
+endpoint/TLS configuration onto `WebSocketLeanin.Config` and its
+`TransportLeanin.Config` (`clientKind := .pinned`; `caFile`, `clientCertFile`
+and `clientKeyFile` from the endpoint mapped to `caFile`,
+`tlsClientCertFile` and `tlsClientKeyFile`; for a `serverName` override the URL
+authority is the effective server name and the wrapped resolver reaches the
+endpoint host, which makes the interim Upgrade `Host` authority the effective
+name — sc-http-lean #248 tracks a first-class override distinct from URL
+authority and supersedes the workaround; 8 MiB message bound, 65,536 fragments,
+and the W3 knobs `writeQueue`,
 `outboundFragmentBytes`, `maxOutboundMessageBytes`, `socketWriteChunkBytes`
 defaulting to `writeFrameBytes` 1 MiB with `0` falling back, and `closeTimeout`
 defaulting to `none`), validates the target before any dial, opens one
@@ -255,9 +269,10 @@ loop and `closeLock` then `writeLock` for close/abort, reads through
 orders close stop-read → await settlement → `Socket.close`, and refuses text
 frames on the binary route as non-fatal `.protocol`. The
 direct-TLS route's decisions are the package's `Tls.lean` over the directly
-required `sc_tls` v0.9.0 session's OpenSSL bridge, and `wss://` passes its
-`caFile` into `WebSocketLeanin`/`TransportLeanin`, which drives the same shared
-`sc_tls` v0.9.0 session; no carrier keeps a second OpenSSL bridge.
+required `sc_tls` v0.9.0 session's OpenSSL bridge, and `wss://` maps its
+`caFile`, client certificate/key pair and server-name resolver into
+`WebSocketLeanin`/`TransportLeanin`, which drives the same shared `sc_tls`
+v0.9.0 session; no carrier keeps a second OpenSSL bridge.
 Each NATS-using worker owns one connection: `Connection.startOn` starts it on
 that worker's executor (`tcp`/`tls` through `Runtime.connectPinned`, `ws`/`wss`
 through the worker-lane compiled owner/reader machines with a pinned
@@ -304,8 +319,28 @@ is unsupported because the view's retained suffix is not drained by
 the verified TLS stream and `Tls.readPrefaceOn` reads the direct-TLS plaintext
 preface over the same handle and transport, while `Tls.start`,
 `Tls.readPreface` and `Tls.readPrefaceUntil` stay `PinnedClient` wrappers.
-`Config.caFile` adds a PEM trust anchor to the system roots, the caller's host is
-the name the certificate must carry, and no configuration skips verification.
+`Tls.Config` carries `caFile` (an additional PEM trust anchor beside the system
+roots), `clientCertFile` and `clientKeyFile` (an optional certificate/key pair
+presented for mTLS when the peer asks), `serverName` (the identity verified and
+sent as SNI, defaulting to the endpoint host) and `insecureSkipVerify := false`.
+`Config.validate` refuses `insecureSkipVerify := true`, an unpaired client
+certificate/key, or an empty/whitespace/control `serverName` with typed
+`Tls.Error` constructors before any connection or TLS byte. Verification is
+mandatory: pinned `sc_tls` v0.9.0 is fail-closed and exposes no verification-off
+hook (sc-tls-lean #26 tracks the client verification-policy hook), and no
+configuration path disables verification. The certificate, key and CA files are
+read when a new `sc_tls` session is created, so a new connection or reconnect
+(and each `wss://` dial through `TransportLeanin`) observes rotated files while
+an established session keeps its loaded identity. `Channel.tlsFacts?` and
+`Connection.tlsFacts?` report `Tls.Facts { serverName, verified := true }` for
+an attached verified `tls://`/`wss://` carrier and `none` for `tcp://`/`ws://`,
+while no TLS carrier is attached (including during recovery) and after the
+connection's terminal end; `verified` is derived from mandatory-verification
+`sc_tls` handshake completion rather than an independently observed flag
+(sc-tls-lean #27). A plain `tcp://` connection whose server's `INFO` sets
+`tls_required` is refused as `ConnectionError.handshake .tlsRequired` on the
+core's existing path, with no `CONNECT` written (pinned by the `tls-required`
+selector, C23).
 The core itself speaks no TLS. It records the carrier's verified-TLS fact and
 refuses a server `INFO` that demands TLS only when the carrier did not
 establish it (`Nats/Connection.lean:361`), so a direct TLS listener and a
@@ -326,10 +361,14 @@ transport's bounded writer holds them — and nothing there opens a socket or
 reads a clock. The package's observed broker evidence is the channel, client,
 service, dispatch and JetStream drivers over a loopback `nats-server` 2.15.3
 and controlled loopback peers. Its slow set adds the channel direct-TLS and
-`wss://` selectors, the client `tls`/`wss` selectors including the ported
-TLS2/3/5/8/9 relations, the service `tls` selector and the channel `wsf`
-framing probe; these are observations of that build, those peers and those
-fixtures, not a promise about other versions, proxies or trust stores. In the
+`wss://` selectors (including `tls-mtls`, `tls-server-name`,
+`tls-insecure-refused`, `tls-facts`, `tls-reload`, `wss-server-name` and
+`wss-mtls`), the client `tls`/`wss` selectors including the ported
+TLS2/3/5/8/9 relations and the new `tls-required`, `connection-tls-facts`,
+`client-tls-config` and `client-wss-config` selectors, the service `tls`
+selector and the channel `wsf` framing probe; these are observations of that
+build, those peers and those fixtures, not a promise about other versions,
+proxies or trust stores. In the
 core package, the responder's serving `IO` lives in a transport-neutral runtime
 `Nats/Service/Runtime.lean:1-459` and in a handler's `respond` field; that
 runtime is outside `Nats.lean`'s import graph (`Nats.lean:10-35`). No package
@@ -380,10 +419,12 @@ pure base layer — configuration values, administration request and response
 shapes, acknowledgement subjects and bodies, the publish acknowledgement, the
 consumer's acknowledgement-pending model, a pull request with its typed statuses,
 the receive machine that counts a batch, and the merged message-get, key-value
-and object-store models — sits beside the pure delivery engine (`Delivery`) and
-the publish-acknowledgement and submit model (`Submit`), plus three
-transport-neutral clients — the KV client, the object client and the
-administration client. The runtime modules `Nats/JetStream/Runtime/Push.lean`,
+and object-store models (including the object store's streaming chunk framer,
+incremental SHA-256 and transfer rules) — sits beside the pure delivery engine
+(`Delivery`) and the publish-acknowledgement and submit model (`Submit`), plus
+three transport-neutral clients — the KV client, the object client (with its
+caller-supplied streaming `Source` and `Sink`) and the administration client.
+The runtime modules `Nats/JetStream/Runtime/Push.lean`,
 `Flow.lean` and `Pull.lean` are IO loops over caller-supplied operations: Push
 dispatches handler tasks while serializing delivery-engine decisions and
 settlements, Flow adds
@@ -413,12 +454,16 @@ The core observes no broker; the listed broker evidence is limited to a local
 `examples/jetstream-echo/`'s three real-broker scenarios (the round trip,
 terminal malformed work, and a failed echo publication recovered by redelivery),
 `examples/jetstream-kv/`'s thirteen bucket contracts (KV1–KV13),
-`examples/jetstream-object/`'s eight object contracts (JO1 and JO3–JO8 against a
-  broker; JO2 over a caller-supplied fake), `examples/jetstream-admin/`'s twelve
-  administration contracts (AD1–AD12: stream and consumer lifecycle, list and
-  names, stream and consumer configuration breadth, direct get, message get and
-  delete, stream purge by bounds and by subject filter, account info and limits,
-  and consumer pause/resume with structured consumer info), and
+`examples/jetstream-object/`'s thirteen object contracts (JO1, JO3–JO11 and
+JO13 against a broker; JO2 over a caller-supplied fake; JO12's three broker
+cases — missing-prefix refusal, stored-prefix-at-index-0 refusal with its
+index-1 control, and the untouched-prefix control — and its two fake-`Broker`
+cases — unsupported-response refusal and listed-prefix control),
+`examples/jetstream-admin/`'s twelve
+administration contracts (AD1–AD12: stream and consumer lifecycle, list and
+names, stream and consumer configuration breadth, direct get, message get and
+delete, stream purge by bounds and by subject filter, account info and limits,
+and consumer pause/resume with structured consumer info), and
 `examples/jetstream-service/`'s four service scenarios (JS1 push completion and
 acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4 pull
 failure exit), `examples/jetstream-queue/`'s grouped explicit-acknowledgement
@@ -457,8 +502,8 @@ contract and lifecycle results, fifteen the wildcard-routing model's, eight the
 message-ownership results of the receive and hand-over path, six the carrier-TLS
 handshake results, four the wildcard-cover results, four the JetStream consumer
 model's, one the fetch receiver's batch bound, and one the delivery engine's
-pending-set invariant and exact-settlement rule — and `nats-test` runs 563
-checks, 267 of them in the JetStream group. The six JetStream names are registered at
+pending-set invariant and exact-settlement rule — and `nats-test` runs 568
+checks, 272 of them in the JetStream group. The six JetStream names are registered at
 `Nats/JetStream/Invariants.lean:21-27`; the delivery theorem also has an audit
 beside its own model (`Nats/JetStream/Invariants/Delivery.lean:983-984`), so a
 build reports it twice while the 164 counts it once. None of the six uses
@@ -467,14 +512,14 @@ the default `Nats` build, so a broken proof fails `lake build`.
 The test library and the test executable are default targets, so `lake build`
 also compiles the checks, but it does not run them: a check whose assertion
 fails is reported when `nats-test` runs, which `scripts/packages-build.sh` and
-`nix flake check` make it do. Those 563 checks cover the protocol, the machine,
+`nix flake check` make it do. Those 568 checks cover the protocol, the machine,
 the client model (including the 19 header checks with the builder and merge
 helpers), the recovery policy, the auth handshake and the service model,
 and the JetStream group's twenty-one run modules (twenty-two imports including
 the compile-only `Umbrellas`): the original eleven model modules, now
 `StreamConfig` (20), `ConsumerConfig` (15), `Ack` (14), `StreamApi` (23),
 `ConsumerApi` (16), `Consumer` (12), `Fetch` (13), `FetchReceive` (7),
-`Get` (6), `Kv` (20) and `Object` (9), plus the message-delete model `Msg` (7),
+`Get` (6), `Kv` (20) and `Object` (14), plus the message-delete model `Msg` (7),
 the account-info model `Account` (8), the administration client's fake-host
 checks `Admin` (27), the direct-get model `Direct` (7),
 `Delivery` (14), `Submit` (6), the three scripted runtime checks — `RuntimePush`
@@ -487,9 +532,9 @@ their exchanges are exercised by the example packages' contracts, which run
 against a broker or a caller-supplied fake, and the administration client's
 operation mappings are also checked over a deterministic fake `Host` in
 `Admin` (27).
-The 563 and 267 figures are the rebuilt runner's tally
+The 568 and 272 figures are the rebuilt runner's tally
 (`nix develop -c lake build nats-test`, then
-`nix develop -c .lake/build/bin/nats-test`: `563 checks passed`), and the
+`nix develop -c .lake/build/bin/nats-test`: `568 checks passed`), and the
 JetStream subtotal is the sum of that group's twenty-one check modules; the 164
 names are counted from the four `#assert_core_axioms` registration files rather
 than read from a build summary, and `code_map/boundaries.md` prints the counting
@@ -551,8 +596,11 @@ the auth-nkey pure checks, flow contract and live script, the echo and JetStream
 echo builds, the JetStream echo's three live scenarios — the round trip,
 terminal malformed work, and a failed echo publication recovered by redelivery
 — the JetStream KV example's thirteen contracts (KV1–KV13), the object example's
-eight (JO1 and JO3–JO8 against an isolated broker, JO2 over a caller-supplied
-fake), the administration example's build and twelve contracts (AD1–AD12), the
+thirteen (JO1, JO3–JO11 and JO13 against an isolated broker; JO2 over a
+caller-supplied fake; JO12's three broker cases — missing-prefix refusal,
+stored-prefix-at-index-0 refusal with its index-1 control, and the
+untouched-prefix control — and its two fake-`Broker` cases —
+unsupported-response refusal and listed-prefix control), the administration example's build and twelve contracts (AD1–AD12), the
 service example's build and four live scenarios (JS1 push completion and
 acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4
 pull failure exit), the queue, push-window, service-micro and dead-letter
@@ -609,14 +657,22 @@ accounting and the focused `ws3`/`ws18`–`ws25` selectors (`ws23`, `ws24` and
 write/send scenarios) do not enter the default gate counts.
 The slow set under
 `scripts/check-slow.sh` (`NATS_LEAN_SLOW=1`) is LeanIn's channel and client TLS
-and `wss://` selectors, the service `tls` selector and the channel `wsf` framing
-probe. The service `failure` selector also carries C13, the five service routes
-over a loopback `ws://` websocket listener, and the slow `tls` selector carries
-WS2, the same five routes over a loopback `wss://` TLS websocket listener, beside
-the unchanged TLS7 rows. The LeanIn boundary's observed coverage is the channel `tls1`–`tls8`,
-`wss1`–`wss3` and `wsf` selectors, the client `tls`/`wss` selectors including
-the ported TLS2/3/5/8/9 relations, and the service `tls` selector; channel WSS2
-passes with the exact TLS refusal `the server's certificate chain did not
+and `wss://` selectors, including the channel `tls-mtls`, `tls-server-name`,
+`tls-insecure-refused`, `tls-facts`, `tls-reload`, `wss-server-name` and
+`wss-mtls` selectors and the client `tls-required`, `connection-tls-facts`,
+`client-tls-config` and `client-wss-config` selectors, the service `tls` selector
+and the channel `wsf` framing probe. The service `failure` selector also carries
+C13, the five service routes over a loopback `ws://` websocket listener, and the
+slow `tls` selector carries WS2, the same five routes over a loopback `wss://`
+TLS websocket listener, beside the unchanged TLS7 rows. The LeanIn boundary's
+observed coverage is the channel `tls1`–`tls8`, `wss1`–`wss3` and `wsf`
+selectors, the channel `tls-mtls` (TLS10–TLS11), `tls-server-name` (TLS12),
+`tls-insecure-refused` (TLS13), `tls-facts` (TLS14), `tls-reload` (TLS15),
+`wss-server-name` (WSS8) and `wss-mtls` (WSS9) selectors, the client
+`tls`/`wss` selectors including the ported TLS2/3/5/8/9 relations and the new
+`client-tls-config` (C25), `client-wss-config` (C26), `tls-required` (C23) and
+`connection-tls-facts` (C24) selectors, and the service `tls` selector; channel
+WSS2 passes with the exact TLS refusal `the server's certificate chain did not
 verify`, and the untrusted connection receives no Upgrade. TLS2/3/5 are kept-as
 and ported, TLS7 is ported to the service driver, and TLS8/9 are ported with the
 `.transport` nested-cause category rename. The default gate and `nix flake
@@ -649,7 +705,7 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 | `Nats/Subscription.lean` | `Options`, the three queue policies, and a subscription's bounded queue and counters |
 | `Nats/Request.lean` | `RequestError` and the `RequestResult` outcome of a request |
 | `Nats/Client.lean`, `Nats/Client/` | the pure client session: inbound limit, queues, request tracker, session, and `Nats.Event` |
-| `Nats/JetStream/` | the JetStream base layer, its clients and its runtime: policy values, stream and consumer configuration JSON, stream, consumer, message and account administration subjects and typed responses (including the LIST/NAMES page builders, the purge and pause exchanges with `ConsumerInfo`'s optional `paused`/`pause_remaining`, `STREAM.MSG.DELETE`, and the `$JS.API.INFO` account-info exchange), the direct-get subject, selector/body and raw response decoder (`Api.Direct`), acknowledgement subjects and bodies, the publish acknowledgement, the consumer's ack-pending bookkeeping, the pure `Delivery` engine, the pure `Submit` classification and retry model, a pull request with its JSON body and typed statuses, the receive machine that counts a batch, the transport-neutral `Runtime/Push`, `Runtime/Flow` and `Runtime/Pull` IO loops over caller-supplied operations, and the merged `Get` exchange and `Kv`/`Object` models with their transport-neutral clients, beside the transport-neutral administration client; the value and model modules are pure, the runtime loops name no concrete transport, the clients hold no transport, and `Nats.lean` imports the two administration leaves (`:28-29`), the group's axiom gate and `Delivery`, `Submit`, `Get`, `Kv` and `Object` (`:30-35`) while the runtime loops, the three clients, the object metadata and chunk modules, the message-delete and account-info leaves and the direct-get leaf stay outside its closure (the `Api` umbrella compiles those three leaves through the checks' coverage module); the `Service` binding (`Nats/JetStream/Service.lean`) and its `Policy` (`Nats/JetStream/Service/Policy.lean`, with the pure `Model` and the by-name `Invariants`) are outside it too; `Get`, `Api.Stream`, `Api.Consumer`, `Api.Msg`, `Api.Account` and `Api.Direct` are the JSON-bearing ones |
+| `Nats/JetStream/` | the JetStream base layer, its clients and its runtime: policy values, stream and consumer configuration JSON, stream, consumer, message and account administration subjects and typed responses (including the LIST/NAMES page builders, the purge and pause exchanges with `ConsumerInfo`'s optional `paused`/`pause_remaining`, `STREAM.MSG.DELETE`, and the `$JS.API.INFO` account-info exchange), the direct-get subject, selector/body and raw response decoder (`Api.Direct`), acknowledgement subjects and bodies, the publish acknowledgement, the consumer's ack-pending bookkeeping, the pure `Delivery` engine, the pure `Submit` classification and retry model, a pull request with its JSON body and typed statuses, the receive machine that counts a batch, the transport-neutral `Runtime/Push`, `Runtime/Flow` and `Runtime/Pull` IO loops over caller-supplied operations, and the merged `Get` exchange and `Kv`/`Object` models with their transport-neutral clients (the object store's streaming chunk framer, incremental SHA-256, transfer values and pure rules, whole-buffer and streamed content, object info with chunk listing, resumable uploads and their typed refusal), beside the transport-neutral administration client over the closed eighteen-operation administration set; the value and model modules are pure (the object transfer seam's `Source` and `Sink` are caller-supplied callbacks), the runtime loops name no concrete transport, the clients hold no transport, and `Nats.lean` imports the two administration leaves (`:28-29`), the group's axiom gate and `Delivery`, `Submit`, `Get`, `Kv` and `Object` (`:30-35`) while the runtime loops, the three clients, the object metadata, chunk and transfer modules, the message-delete and account-info leaves and the direct-get leaf stay outside its closure (the `Api` umbrella compiles those three leaves through the checks' coverage module); the `Service` binding (`Nats/JetStream/Service.lean`) and its `Policy` (`Nats/JetStream/Service/Policy.lean`, with the pure `Model` and the by-name `Invariants`) are outside it too; `Get`, `Api.Stream`, `Api.Consumer`, `Api.Msg`, `Api.Account` and `Api.Direct` are the JSON-bearing ones |
 | `Nats/Service/` | the responder side: the contract, the handler whose `respond` work is `IO` and returns its answer with its proof, the pure responder session with its state invariants and total transition, the service gate blocks, and `Micro` — the ADR-32 discovery surface `$SRV.PING`/`INFO`/`STATS` with its endpoint counters, outside `Nats.lean` and with no gated result |
 | `Nats/Service/Runtime.lean` | the transport-neutral responder runtime: the explicit transport operations and serving loops for a transport that supplies them; no package currently imports it, and it is not imported by `Nats.lean` |
 | `NatsTest/` | the checks and their harness; `NatsTest/Main.lean` is the executable's entry point |
@@ -659,7 +715,7 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 | `examples/echo/` | a runnable echo service and client: a complete service — its contract, handler and proof — served over the LeanIn transport |
 | `examples/jetstream-echo/` | a runnable worker and client over a JetStream stream and durable pull consumer: the client submits work with its reply inbox in the payload, the worker echoes there and acknowledges the delivery. Its `scripts/test.sh` runs the round trip by default and the terminal-malformed-work and failed-publication contracts by selector, each against an isolated `nats-server` v2.15.3 with JetStream enabled; its non-default `jetstream-echo-fault-server` is the same worker with a first echo publication that fails, so the redelivery is observable |
 | `examples/jetstream-kv/` | the LeanIn host for the core KV client and thirteen live contracts: put/get/delete, create-if-absent, compare-and-update, the bucket and key watches in order, history, key purge with its marker, a two-connection live watch, keys enumeration, bucket info/update/storage-refusal/delete, per-entry TTL, wildcard pattern watches, and bucket purge with its tombstone policy. Its `scripts/test.sh` runs one scenario per selector (KV1–KV13), each against an isolated `nats-server` v2.15.3 with JetStream enabled; see `examples/jetstream-kv/README.md` |
-| `examples/jetstream-object/` | the LeanIn adapter for the core object client and eight contracts: the multi-chunk lifecycle (JO1), a delete whose chunk purge fails after the tombstone (JO2, over a caller-supplied fake), the metadata watch (JO3), bucket lifecycle (JO4), links (JO5), seal refusal (JO6), metadata update (JO7), and link-chain get with bucket-link and cycle refusals (JO8). Its `scripts/test.sh` runs one contract per selector; see `examples/jetstream-object/README.md` |
+| `examples/jetstream-object/` | the LeanIn adapter for the core object client and thirteen contracts: the multi-chunk lifecycle (JO1), a delete whose chunk purge fails after the tombstone (JO2, over a caller-supplied fake), the metadata watch (JO3), bucket lifecycle (JO4), links (JO5), seal refusal (JO6), metadata update (JO7), link-chain get with bucket-link and cycle refusals (JO8), streamed put from a source and get to a sink (JO9), object info with its stored-chunk listing (JO10), resumable upload by index and per-chunk digest (JO11), resume refusal for a missing, stored-at-index-0 or unexposed stored prefix (JO12), and typed digest mismatch on a corrupted stored chunk (JO13). Its `scripts/test.sh` runs one contract per selector; see `examples/jetstream-object/README.md` |
 | `examples/jetstream-admin/` | the LeanIn host for the transport-neutral administration client and twelve contracts: stream create/info/update/delete (AD1), consumer create/info/delete (AD2), the stream/consumer list and names pages (AD3), stream and consumer configuration breadth round trips (AD4, AD5), direct get by sequence and last subject (AD6), message get with parsed headers (AD7), message delete with the typed missing-sequence error (AD8), stream purge by sequence/keep bounds and full purge (AD9), purge by subject filter (AD10), account info and limits against configured account limits (AD11), and consumer pause/resume with structured info (AD12), each against an isolated `nats-server` v2.15.3 with JetStream enabled (AD11 with an explicit account-limits config); see `examples/jetstream-admin/README.md` |
 | `examples/jetstream-service/` | a caller, two workers and the service binding over one JetStream stream and two durable consumers: the push server runs `Nats.JetStream.Service`'s push mode over `Runtime.Push`, the pull server runs its pull mode over the completion-paced `Nats.JetStream.Runtime.Pull`, and the binding publishes the handler's result before that delivery's settlement, while the caller submits with `Nats.JetStream.Submit` over the LeanIn submit adapter. Its `scripts/test.sh` runs one real-broker scenario per gate selector (JS1 push completion and acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4 pull failure exit), each against an isolated `nats-server` v2.15.3 with JetStream enabled, except that JS4 kills its broker with `SIGKILL`; JSB1 (binding result-before-settlement) and JSB2 (grouped and bounded push) are focused library-caller scenarios and not gate steps; see `examples/jetstream-service/README.md` |
 | `examples/jetstream-queue/` | a worker over a durable explicit-acknowledgement push consumer, and the JQ1 driver, which builds `Push.Config` with `deliver_group = some "s2-workers"` and supplies its own `Push.Ops`. Its `scripts/test.sh` runs JQ1 as a gate step against two isolated `nats-server` v2.15.3 brokers, one grouped and one ungrouped control, and verifies the traced `SUB` queue field and one `+ACK` per delivery; grouped `ack_policy=all`/`.none` and the flow runtime are outside JQ1 |
@@ -918,8 +974,9 @@ the later ones build on the earlier ones.
    `packages/transport-leanin`. It builds over LeanIn's TCP carrier, pinned to
    the `v0.34.0` release (`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`), with its
    own `Tls.lean` over the directly required `sc_tls` v0.9.0 session for direct
-   `tls://`, and `wss://` passes its `caFile` to sc-http-lean's
-   `TransportLeanin`, which drives the same shared `sc_tls` v0.9.0 session
+   `tls://`, and `wss://` maps its `caFile`, client certificate/key pair and
+   server-name resolver to sc-http-lean's `TransportLeanin`, which drives the
+   same shared `sc_tls` v0.9.0 session
    (`flake.lock` reads back `narHash`
    `sha256-oKPMT2TZASCy22XdjVZKJT50BmMJaFegE943k+SwqGA=`, `lastModified`
    `1798128037`); its
@@ -977,7 +1034,7 @@ the later ones build on the earlier ones.
    ordinary end of stream for NATS reconnect while malformed frames stay
    protocol failures. Both pin moves are compile-cone source-compatible with no
    source migration and no compatibility shim: `WebSocketLeanin` and
-   `TransportLeanin.Config`/`Error` are unchanged, as is the client
+   `TransportLeanin.Config`/`Error` are unchanged, as is sc_tls's client
    `Tls.Session`/`Tls.Config`/`Tls.Error`/`Tls.Handshake` API. Available and
    not adopted, deferred migrations: sc-http-lean v0.29.0's H2 non-retaining
    client streaming (#240, `TransportLeanin` client streaming with
@@ -989,20 +1046,31 @@ the later ones build on the earlier ones.
    (`Http/WebSocket/*`, `packages/websocket-leanin/check/*`,
    `tests/websocket/*`); the NATS-visible adapter contracts are `ws1`, `ws2`,
    `ws4`, `ws18`–`ws25` (`ws23`/`ws24`/`ws25` focused non-default), `wsf`,
-   `lbc*ws/wss`, `l1c1`–`l1c4`, `can5`, `wss1`–`wss3`
-   and the client/service ws/wss selectors.
-   `Config.caFile` adds a PEM trust anchor to the system roots and no
-   configuration skips verification. A listener that requires TLS announces
+   `lbc*ws/wss`, `l1c1`–`l1c4`, `can5`, `wss1`–`wss3`, `wss-server-name`,
+   `wss-mtls` and the client/service ws/wss selectors.
+   `Tls.Config` adds the client identity pair and the `serverName` override to
+   `caFile`; verification is mandatory, and `insecureSkipVerify := true` is
+   refused typed before any connection or TLS byte (pinned `sc_tls` v0.9.0
+   exposes no verification-off hook; sc-tls-lean #26). `Tls.Facts` reports the
+   effective server name and `verified := true` for attached `tls://`/`wss://`
+   carriers (`verified` derived from mandatory-verification handshake completion,
+   sc-tls-lean #27); the certificate, key and CA files are read per new session.
+   A listener that requires TLS announces
    `tls_required:true` in its `INFO`; the client accepts that greeting because
-   its carrier is verified, and its `CONNECT` declares `tls_required:true`. The
-   slow evidence covers the channel `tls1`–`tls8` and `wss1`–`wss3` selectors,
-   the `wsf` framing probe, the client `tls`/`wss` selectors with the ported
-   TLS2/3/5/8/9 relations, and the service `tls` selector (TLS7 plus the WS2
-   wss service routes). TLS2/3/5 are kept-as
+   its carrier is verified, and its `CONNECT` declares `tls_required:true`. A
+   plaintext carrier that meets that greeting is refused as
+   `ConnectionError.handshake .tlsRequired` (the `tls-required` selector, C23).
+   The slow evidence covers the channel `tls1`–`tls8` and `wss1`–`wss3`
+   selectors, `wsf`, the new channel `tls-mtls`, `tls-server-name`,
+   `tls-insecure-refused`, `tls-facts`, `tls-reload`, `wss-server-name` and
+   `wss-mtls` selectors, the client `tls`/`wss` selectors with the ported
+   TLS2/3/5/8/9 relations and the new `tls-required`, `connection-tls-facts`,
+   `client-tls-config` and `client-wss-config` selectors, and the service `tls`
+   selector (TLS7 plus the WS2 wss service routes). TLS2/3/5 are kept-as
    and ported, TLS7 is ported to the service driver, and TLS8/9 are ported with
    the `.transport` nested-cause category rename. The repository's
    `scripts/check.sh` builds its five contract drivers and runs a partial
-   selector list (full list: `scripts/check.sh:74-124,275-295`), keeping those
+   selector list (full list: `scripts/check.sh:79-130,307-330`), keeping those
    TLS and `wss://` selectors in the slow set. The channel driver's WebSocket
    adapter contracts are `ws3` and the eight `ws18`–`ws25` contracts (focused,
    run by name; `ws23`, `ws24` and `ws25` stay outside the default gate counts)
@@ -1012,9 +1080,10 @@ the later ones build on the earlier ones.
    pruned with the hand-written RFC 6455 pump. The LeanIn client retries an
    established loss and replays retained state on every carrier it builds, and
    its `reconnect-replay` selector covers all four of its carriers. The phase is
-   not closed: no dev machine has reached a cluster through `wss`, client
-   certificates (mTLS) are not in the tree, and no direct-TLS or `wss://`
-   observation covers a general server, proxy or trust store.
+   not closed: no dev machine has reached a cluster through `wss`, and no
+   direct-TLS or `wss://` observation covers a general server, proxy or trust
+   store; client certificates (mTLS) are covered by loopback contracts against
+   `nats-server` 2.15.3 and controlled peers, not beyond them.
 
 The JetStream runtime is built on plain NATS, after these four phases rather than
 as a replacement for them: a client has to carry ordinary messages first.
@@ -1034,9 +1103,12 @@ key-value, object-store and administration surfaces with their transport-neutral
 clients are in the tree too:
 `Nats.JetStream.Kv` maps a bucket's keys, stream settings and mutation
 headers and drives key enumeration and the bucket lifecycle through `Kv.Client`;
-`Nats.JetStream.Object` holds an object's metadata, chunk layout and digest and
-drives bucket lifecycle, links, sealing, metadata update and the metadata watch
-through `Object.Client`; `Nats.JetStream.Api.Direct` models the direct-get
+`Nats.JetStream.Object` holds an object's metadata, chunk layout and digest —
+with its incremental SHA-256, streaming chunk framing and transport-neutral
+streaming and resumable-upload rules — and drives bucket lifecycle, whole-buffer
+and streamed content, object info with chunk listing, resumable uploads, links,
+sealing, metadata update and the metadata watch through `Object.Client`;
+`Nats.JetStream.Api.Direct` models the direct-get
 request subject, selector/body and raw response decode, without adding an
 administration client operation; and `Nats.JetStream.Admin.Client` drives the
 closed eighteen-operation administration set over the `Api.Stream`,
@@ -1061,8 +1133,12 @@ exchanges observed
 are `examples/jetstream-echo/`'s three real-broker scenarios (the round trip,
 terminal malformed work, and a failed echo publication recovered by redelivery),
 `examples/jetstream-kv/`'s thirteen bucket contracts (KV1–KV13),
-`examples/jetstream-object/`'s eight object contracts (JO1 and JO3–JO8 against a
-broker; JO2 over a caller-supplied fake), `examples/jetstream-admin/`'s twelve
+`examples/jetstream-object/`'s thirteen object contracts (JO1, JO3–JO11 and
+JO13 against a broker; JO2 over a caller-supplied fake; JO12's three broker
+cases — missing-prefix refusal, stored-prefix-at-index-0 refusal with its
+index-1 control, and the untouched-prefix control — and its two fake-`Broker`
+cases — unsupported-response refusal and listed-prefix control),
+`examples/jetstream-admin/`'s twelve
 administration contracts (AD1–AD12), and
 `examples/jetstream-service/`'s four service scenarios (JS1 push completion and
 acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4 pull
@@ -1092,10 +1168,11 @@ not modelled. Direct get
 its request subject, selector/body and raw response decode with typed missing and
 status outcomes; the server's alternate subject-suffix form and its `max_bytes`,
 `start_time`, `multi_last`, `up_to_seq`, `up_to_time` and `no_hdr` members stay
-unmodeled, and 2.15.3 has no `no_wait` member on direct get. `STREAM.MSG.GET` is
-the request/reply exchange `Object.Client.get` uses to read metadata and chunks
-and that `Admin.Client.getMessage` now wraps for a generic caller; `Object.Client`
-is unchanged. The completion phase also makes no theorem claim about the new clients:
+unmodeled, and 2.15.3 has no `no_wait` member on direct get. The request/reply
+`STREAM.MSG.GET` that `Object.Client` uses to read metadata and chunks (in `get`,
+`getToSink`, `info` and `resumeUpload`) is unchanged, and `Admin.Client.getMessage`
+now wraps the same leaf for a generic caller; `Api.Msg`/`Admin.Client.deleteMessage`
+model `STREAM.MSG.DELETE`. The completion phase also makes no theorem claim about the new clients:
 they are `IO`, their pure request builders carry the shipped checks, and no rate
 or delivery guarantee is claimed.
 

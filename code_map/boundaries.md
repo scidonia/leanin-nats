@@ -274,17 +274,17 @@ the theorem state the property a reader had in mind.
 
 ## 2. What is checked
 
-563 checks are registered across nine groups and run by `nats-test`
+568 checks are registered across nine groups and run by `nats-test`
 (`NatsTest/Main.lean:22-32`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
 (`NatsTest/Info.lean:113`), 66 credentials (`NatsTest/Auth.lean:694`), 81 machine
 (`NatsTest/Connection.lean:1090`), 65 client-model checks
 (`NatsTest/Client.lean:17-24`) — 19 headers, 3 inbound, 5 subject, 6 queue, 8 request
-and 24 session — 28 recovery checks (`NatsTest/Recovery.lean:194`) — 267 JetStream
+and 24 session — 28 recovery checks (`NatsTest/Recovery.lean:194`) — 272 JetStream
 checks (`NatsTest/JetStream.lean:7-57`) — 20 stream config, 15 consumer config, 14
 acknowledgement, 23 stream administration, 16 consumer
 administration, 12 consumer transitions, 13 pull request and status, 7 fetch
 receive, 6 message get, 7 stream message delete, 8 account info, 27 administration
-client, 7 direct get, 20 KV, 9 object, 14 delivery, 6 submit, 10
+client, 7 direct get, 20 KV, 14 object, 14 delivery, 6 submit, 10
 runtime push, 11 runtime flow, 19 runtime pull and 3 service binding — 2 JWT
 handshake checks (`NatsTest/JwtHandshake.lean:98`) and 9 service checks
 (`NatsTest/Service.lean:369`).
@@ -292,7 +292,7 @@ Each drives a public function with literal bytes, JSON or a scripted state and
 asserts on the exact value or the ordered effects; none opens a socket, reads a
 file or consults a wall clock, and the runtime checks use check-supplied operations,
 fakes and clocks rather than a broker. The per-group entries above are their
-measured counts and total 563, matching the runner's tally of 563 checks in nine
+measured counts and total 568, matching the runner's tally of 568 checks in nine
 groups, including the `NatsTest.Recovery` group's 28 checks.
 
 The service model now has its own group. `NatsTest/Service.lean` drives the pure
@@ -392,8 +392,14 @@ The core library does not provide these, and no theorem is about them:
   frame/message pump and Socket-pattern view, with its RFC 6455 contracts in
   `Http/WebSocket/*`, `packages/websocket-leanin/check/*` and
   `tests/websocket/*`), LeanIn's pinned TCP carrier and the package's verified
-  TLS stream. Its thin adapter maps the endpoint/TLS configuration
-  (`clientKind := .pinned`, `caFile`, 8 MiB message bound, 65,536 fragments,
+  TLS stream. Its thin adapter validates a `.wss` `Tls.Config` before any dial and
+  maps the endpoint/TLS configuration
+  (`clientKind := .pinned`; `caFile`, `clientCertFile` and `clientKeyFile` to
+  `TransportLeanin.Config`'s `caFile`, `tlsClientCertFile` and
+  `tlsClientKeyFile`; a `serverName` override as the URL authority with a
+  resolver mapping it to the endpoint host, so the interim Upgrade `Host`
+  authority is the effective name — sc-http-lean #248 tracks a first-class
+  override and supersedes the workaround; 8 MiB message bound, 65,536 fragments,
   plus the W3 `writeQueue`, `outboundFragmentBytes`, `maxOutboundMessageBytes`,
   `socketWriteChunkBytes` defaulting to `writeFrameBytes` 1 MiB with `0` falling
   back, and `closeTimeout` defaulting to `none`), validates the target before
@@ -456,7 +462,8 @@ The core library does not provide these, and no theorem is about them:
   `Tls.Stream.transport` and is verified by the package's own `Tls.lean` over
   the directly required `sc_tls` v0.9.0 session's OpenSSL bridge, while
   `wss://` is verified inside `WebSocketLeanin`'s `TransportLeanin` over that
-  same `sc_tls` v0.9.0 session with the endpoint's `caFile` mapped into
+  same `sc_tls` v0.9.0 session with the endpoint's `caFile`, client
+  certificate/key pair and server-name resolver mapped into
   `TransportLeanin.Config`; `Tls.startOn` and `Tls.readPrefaceOn` accept any
   `LeanIn.Net.Transport` handle, while `Tls.start`, `Tls.readPreface` and
   `Tls.readPrefaceUntil` stay `PinnedClient` wrappers. The package supplies the
@@ -579,23 +586,39 @@ The core library does not provide these, and no theorem is about them:
   `Nats/Connection.lean:361`); a verified `wss://` or direct `tls://` carrier answers
   the same greeting, and `CONNECT` then declares `tls_required:true`. A plaintext
   carrier declares `tls_required:false`, and the core itself holds no certificate, key
-  or cipher. The LeanIn `tls://` route uses the package's own `Tls.lean` over
-  the directly required `sc_tls` v0.9.0 session's OpenSSL bridge, and `wss://`
-  uses `WebSocketLeanin`'s `TransportLeanin` over that same `sc_tls` v0.9.0
-  session with the endpoint's `caFile`; trust, chain and host-name decisions are
-  OpenSSL's, so no theorem here covers
-  them. The LeanIn channel contracts observed on the current pin are `tls1`–`tls8`,
-  `ws1`, `ws2`, `ws4`, `ws18`–`ws25`, `wss1`–`wss3` and `wsf`; the client `tls`
-  selector includes the ported TLS2/3/5/8/9 relations and the service driver has
-  its `tls` selector. Channel
-  WSS2 (C11) passes with the exact refusal `the server's certificate chain did
-  not verify`; the untrusted connection receives no Upgrade. The direct route's
-  startup boundary is the LeanIn endpoint: the server's first plaintext `INFO` is
-  read and bounded on the raw socket, that same socket is upgraded to TLS and
-  verified, and only then is `CONNECT` sent over the stream. Nothing here proves
-  a server sends `INFO` before its TLS handshake, or that a peer's certificate
-  was valid; the LeanIn TLS contracts observe that sequence against a loopback
-  `nats-server` 2.15.3 TLS listener and test-controlled peers.
+  or cipher. A plaintext carrier whose greeting sets `tls_required` is refused
+  as `ConnectionError.handshake .tlsRequired` with no `CONNECT` written; the
+  `tls-required` selector (C23) keeps that refusal live. The LeanIn `tls://`
+  route uses the package's own `Tls.lean` over the directly required `sc_tls`
+  v0.9.0 session's OpenSSL bridge, and `wss://` uses `WebSocketLeanin`'s
+  `TransportLeanin` over that same `sc_tls` v0.9.0 session, mapping the
+  endpoint's `caFile`, `clientCertFile`/`clientKeyFile` and server-name resolver
+  into `TransportLeanin.Config`. Both secure routes validate `Tls.Config` before
+  any connection or TLS byte (typed refusals for `insecureSkipVerify := true`, an
+  unpaired client certificate/key and an invalid `serverName`), verify the
+  effective server name (`serverName` when set, otherwise the endpoint host),
+  present a configured client certificate/key pair for mTLS, and read the
+  certificate, key and CA files per new session; verification is mandatory
+  because pinned `sc_tls` v0.9.0 exposes no verification-off hook (sc-tls-lean
+  #26), and `Tls.Facts.verified` is derived from mandatory-verification
+  handshake completion rather than an independently observed flag (sc-tls-lean
+  #27). Trust, chain and host-name decisions are OpenSSL's, so no theorem here
+  covers them. The LeanIn channel contracts observed on the current pin are
+  `tls1`–`tls8`, `tls-mtls`, `tls-server-name`, `tls-insecure-refused`,
+  `tls-facts`, `tls-reload`, `ws1`, `ws2`, `ws4`, `ws18`–`ws25`, `wss1`–`wss3`,
+  `wss-server-name`, `wss-mtls` and `wsf`; the client `tls`/`wss` selectors
+  include the ported TLS2/3/5/8/9 relations and the new `tls-required` (C23),
+  `connection-tls-facts` (C24), `client-tls-config` (C25) and
+  `client-wss-config` (C26) selectors, and the service driver has its `tls`
+  selector. Channel WSS2 (C11) passes with the exact refusal `the server's
+  certificate chain did not verify`; the untrusted connection receives no
+  Upgrade. The direct route's startup boundary is the LeanIn endpoint: the
+  server's first plaintext `INFO` is read and bounded on the raw socket, that
+  same socket is upgraded to TLS and verified, and only then is `CONNECT` sent
+  over the stream. Nothing here proves a server sends `INFO` before its TLS
+  handshake, or that a peer's certificate was valid; the LeanIn TLS contracts
+  observe that sequence against loopback `nats-server` 2.15.3 listeners and
+  test-controlled peers.
 - **Cryptography and authentication happening.** `Nats.Auth` assembles the `CONNECT`
   fields and encodes a user public NKey; it does not verify a JWT signature, derive a
   key from a seed, or sign anything. `packages/auth-nkey` supplies the OpenSSL Ed25519
@@ -619,7 +642,10 @@ The core library does not provide these, and no theorem is about them:
   acknowledgement, the consumer's acknowledgement-pending bookkeeping, the pure
   delivery engine, the pure submit model, the pull request with its typed
   statuses, the receive machine that counts one batch, and the message-get,
-  key-value and object-store models. The runtime modules `Runtime/Push.lean`,
+  key-value and object-store models — the object store's `Chunk` leaf adds the
+  streaming chunk framer, incremental SHA-256 and per-chunk digest, and its
+  `Transfer` leaf adds the `Source`/`Sink` seam and the pure upload-record,
+  resume-selection and chunk-info rules. The runtime modules `Runtime/Push.lean`,
   `Flow.lean` and `Pull.lean` are transport-neutral IO loops over caller-supplied
   operations; they name no concrete transport, and `Nats.lean` does not import
   them. The three clients — `Kv.Client`, `Object.Client` and `Admin.Client` —
@@ -627,7 +653,8 @@ The core library does not provide these, and no theorem is about them:
   the KV client covers the bucket lifecycle and status, per-entry TTL writes,
   wildcard pattern watches, bucket purge, key existence and key revisions beside
   enumeration and history; the object client's `Broker` seam is a request, a
-  publish, an acknowledged `publishAck` and a bounded `pullBatch`, and the
+  publish, an acknowledged `publishAck` and a bounded `pullBatch` (with its
+  streaming `Source`/`Sink` callbacks beside it), and the
   administration client's `Host` is one bounded request/reply exchange per
   request, with a listing's pages
   aggregated from the server-reported `offset + limit`; its operation subjects,
@@ -662,10 +689,15 @@ The core library does not provide these, and no theorem is about them:
   tree are the example contracts: the echo example's three real-broker scenarios
   (the round trip, terminal malformed work, and a failed echo publication
   recovered by redelivery), the KV example's thirteen bucket contracts (KV1–KV13),
-  the object example's eight contracts (JO1 and JO3–JO8 against a broker; JO2
-  over a caller-supplied fake), the administration example's twelve contracts
-  (AD1–AD12: stream and consumer lifecycle, list and names, stream and consumer
-  configuration breadth, direct get, message get and delete, stream purge by
+  the object example's thirteen contracts (JO1, JO3–JO11 and JO13 against a
+  broker; JO2 over a caller-supplied fake; JO12's three broker cases —
+  missing-prefix refusal, stored-prefix-at-index-0 refusal with its index-1
+  control, and the untouched-prefix control — and its two fake-`Broker` cases —
+  unsupported-response refusal and listed-prefix control; object resume over generic
+  filtered `STREAM.INFO` and `STREAM.MSG.GET` since the observed server has no
+  dedicated object-store resume endpoint), the administration example's twelve
+  contracts (AD1–AD12: stream and consumer lifecycle, list and names, stream and
+  consumer configuration breadth, direct get, message get and delete, stream purge by
   bounds and by subject filter, account info and limits, and consumer
   pause/resume with structured consumer info), the service example's four scenarios
   (JS1 push completion and
@@ -709,8 +741,9 @@ The core library does not provide these, and no theorem is about them:
   administration client operation, and the server's alternate subject-suffix form
   plus its `max_bytes`, `start_time`, `multi_last`, `up_to_seq`, `up_to_time` and
   `no_hdr` request members stay unmodeled (2.15.3 has no `no_wait` member). The
-  request/reply `STREAM.MSG.GET` that `Object.Client.get` uses to read metadata and
-  chunks (`Nats/JetStream/Object/Client.lean:869`) is unchanged there;
+  request/reply `STREAM.MSG.GET` that `Object.Client` uses to read metadata and
+  chunks (in `get`, `getToSink`, `resumeUpload` and `info`;
+  `Nats/JetStream/Object/Client.lean:1019`, `:1071`, `:1249`, `:1344`) is unchanged;
   `Admin.Client.getMessage` wraps the same leaf, and `Api.Msg`/`Admin.Client.deleteMessage`
   model `STREAM.MSG.DELETE`. `wss://` and TLS
   work is tracked outside this completion phase. No event rate is measured
@@ -752,8 +785,9 @@ H2 non-retaining client streaming (#240, `TransportLeanin` client streaming with
 server-side TLS (#238, `packages/http-server-leanin`) and `Tls.Server`;
 the LeanIn client retries an
 established loss and replays retained state through the shared
-`Nats.Client.Recovery` decisions, while client-certificate authentication is not
-in the tree)
+`Nats.Client.Recovery` decisions, while client-certificate authentication (mTLS)
+is in the tree through the package's `Tls.Config` client identity pair and its
+loopback contracts, not beyond them)
 (`docs/architecture.md`, "Phases").
 
 ## 5. What no theorem here says
@@ -786,9 +820,13 @@ transport package's broker checks are observations of one server build and
 configuration — delivery, request/reply, flush, drain and close against
 `nats-server v2.15.3` — and not guarantees, and the examples' JetStream contract
 runs are observations of that build and its temporary store. Their TLS
-contracts add chain and name refusals, a bounded handshake and a typed stream
-failure against that build, two test-controlled peers and fixture certificates;
-none of them says anything about another server version, a proxy or a trust store.
+contracts add chain and name refusals, a bounded handshake, a typed stream
+failure, mTLS acceptance/refusal, server-name overrides, the refused insecure
+switch, negotiated facts, the `tls_required` plaintext refusal and per-session
+reload against that build, test-controlled loopback peers (including an
+`sc_tls` `Tls.Server` mTLS peer and a counting listener for pre-dial refusals)
+and fixture certificates; none of them says anything about another server
+version, a proxy or a trust store.
 
 No theorem in this repository bridges to a LeanIn axiom or states a LeanIn model
 result: the core package declares no LeanIn dependency, `Nats` and `NatsTest`
@@ -834,11 +872,11 @@ model-to-runtime composition.
   (`Nats/JetStream/Invariants/Delivery.lean:983-984`), so the four-file count names
   it once while a build reports it twice. The
   check counts come from `nix develop -c lake build nats-test` followed by
-  `nix develop -c .lake/build/bin/nats-test`, whose tally is `563 checks passed`; the
-  JetStream subtotal of 267 is the number the twenty-one run modules under
+  `nix develop -c .lake/build/bin/nats-test`, whose tally is `568 checks passed`; the
+  JetStream subtotal of 272 is the number the twenty-one run modules under
   `NatsTest/JetStream/` register (twenty-two imports including the compile-only
   `Umbrellas`) — the original eleven contribute 20, 15, 14, 23, 16, 12, 13, 7, 6,
-  20 and 9, `Msg`, `Account`, `Admin`, `Direct`, `Delivery`, `Submit`,
+  20 and 14, `Msg`, `Account`, `Admin`, `Direct`, `Delivery`, `Submit`,
   `RuntimePush`, `RuntimeFlow` and `RuntimePull` contribute 7, 8, 27, 7, 14, 6, 10,
   11 and 19, and `Service` contributes 3 —
   and it matches the contiguous JetStream block of that run's output.

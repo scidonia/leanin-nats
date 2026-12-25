@@ -60,7 +60,7 @@ are outside this map's scope.
 | [Nats/Client/Session.lean](../Nats/Client/Session.lean) | the pure client session | `connect` (`:556`), `feed` (`:652`), `publish` (`:668`), `request` (`:779`), `close` (`:1171`), `stepInput` (`:1238`) |
 | [Nats/Client/Recovery.lean](../Nats/Client/Recovery.lean) | the shared reconnect policy as total functions over configuration and counts: retry eligibility, attempt accounting, jitter and deadline, the bounded offline writer and the replay order | `Config` (`:41`), `lossDecision` (`:90`), `attemptFailed` (`:123`), `initialFailure` (`:150`), `jitterBound` (`:162`), `retryDelay` (`:169`), `retryDeadline` (`:176`), `pendingDecision` (`:197`), `replayPlan` (`:223`) |
 | [Nats/Client.lean](../Nats/Client.lean) | the model's public names | `Nats.Event` (`:51`) |
-| [Nats/JetStream/](../Nats/JetStream/) | the JetStream layer, its clients and its runtime: policy values, stream and consumer configuration JSON, stream, consumer, message and account administration subjects and typed responses (stream create/info/update/delete/purge/list/names, consumer create/info/delete/pause/resume/list/names with `ConsumerInfo`'s optional `paused`/`pause_remaining`, `STREAM.MSG.DELETE`, and the `$JS.API.INFO` account-info exchange with limits and API statistics), acknowledgement subjects and bodies, the publish acknowledgement, the consumer's ack-pending and redelivery bookkeeping, the pure `Delivery` engine, the pure `Submit` classification and retry model, a pull request with its JSON body and typed statuses, the receive machine that counts a batch, the `STREAM.MSG.GET` and `DIRECT.GET` exchanges, the KV key, wildcard-filter, bucket, purge and mutation values with the pure watch/state model and the transport-neutral KV client (TTL writes, enumeration and key revisions, history, pattern and bucket watches, bucket status and purge, key existence), the object metadata, chunk and digest values with the transport-neutral object client (bucket lifecycle, content, links, seal, metadata update and watch), and the transport-neutral administration client over the closed eighteen-operation administration set | `Nats.JetStream.Config` (`Nats/JetStream/Config.lean`), `Nats.JetStream.Api` (`Nats/JetStream/Api.lean`), `Nats.JetStream.Consumer.step` (`Nats/JetStream/Consumer.lean:78`), `Nats.JetStream.Delivery.step` (`Nats/JetStream/Delivery.lean:317`), `Nats.JetStream.Submit.Route.step` (`Nats/JetStream/Submit.lean:333`), `Nats.JetStream.Fetch.FetchRequest.toJson?` (`Nats/JetStream/Fetch/Json.lean:111`), `Nats.JetStream.Fetch.Receive.step` (`Nats/JetStream/Fetch/Receive.lean:97`), `Nats.JetStream.Get.GetRequest.make?` (`Nats/JetStream/Get.lean:119`), `Nats.JetStream.Api.Stream.StreamPurgeRequest.make?` (`Nats/JetStream/Api/Stream.lean:350`), `Nats.JetStream.Api.Consumer.PauseRequest.make?` (`Nats/JetStream/Api/Consumer.lean:299`), `Nats.JetStream.Api.Msg.MsgDeleteRequest.make?` (`Nats/JetStream/Api/Msg.lean:88`), `Nats.JetStream.Api.Account.InfoRequest` (`Nats/JetStream/Api/Account.lean:333`), `Nats.JetStream.Api.Direct.DirectGetSelector` (`Nats/JetStream/Api/Direct.lean:106`), `Nats.JetStream.Kv.Client.put` (`Nats/JetStream/Kv/Client.lean:635`), `Nats.JetStream.Kv.Watch.Entry` (`Nats/JetStream/Kv/Watch.lean:119`), `Nats.JetStream.Object.Client.put` (`Nats/JetStream/Object/Client.lean:608`), `Nats.JetStream.Object.Meta.metaSubjectFor` (`Nats/JetStream/Object/Meta.lean:158`), `Nats.JetStream.Admin.Client.createStream` (`Nats/JetStream/Admin/Client.lean:178`), the gate `Nats.JetStream.Invariants` (`Nats/JetStream/Invariants.lean:21-27`) |
+| [Nats/JetStream/](../Nats/JetStream/) | the JetStream layer, its clients and its runtime: policy values, stream and consumer configuration JSON, stream, consumer, message and account administration subjects and typed responses (stream create/info/update/delete/purge/list/names, consumer create/info/delete/pause/resume/list/names with `ConsumerInfo`'s optional `paused`/`pause_remaining`, `STREAM.MSG.DELETE`, and the `$JS.API.INFO` account-info exchange with limits and API statistics), acknowledgement subjects and bodies, the publish acknowledgement, the consumer's ack-pending and redelivery bookkeeping, the pure `Delivery` engine, the pure `Submit` classification and retry model, a pull request with its JSON body and typed statuses, the receive machine that counts a batch, the `STREAM.MSG.GET` and `DIRECT.GET` exchanges, the KV key, wildcard-filter, bucket, purge and mutation values with the pure watch/state model and the transport-neutral KV client (TTL writes, enumeration and key revisions, history, pattern and bucket watches, bucket status and purge, key existence), the object metadata, chunk and digest values — with the streaming chunk framer, incremental SHA-256 and transfer values and pure rules — with the transport-neutral object client (bucket lifecycle, whole-buffer and streamed content, object info with chunk listing, resumable upload, links, seal, metadata update and watch), and the transport-neutral administration client over the closed eighteen-operation administration set | `Nats.JetStream.Config` (`Nats/JetStream/Config.lean`), `Nats.JetStream.Api` (`Nats/JetStream/Api.lean`), `Nats.JetStream.Consumer.step` (`Nats/JetStream/Consumer.lean:78`), `Nats.JetStream.Delivery.step` (`Nats/JetStream/Delivery.lean:317`), `Nats.JetStream.Submit.Route.step` (`Nats/JetStream/Submit.lean:333`), `Nats.JetStream.Fetch.FetchRequest.toJson?` (`Nats/JetStream/Fetch/Json.lean:111`), `Nats.JetStream.Fetch.Receive.step` (`Nats/JetStream/Fetch/Receive.lean:97`), `Nats.JetStream.Get.GetRequest.make?` (`Nats/JetStream/Get.lean:119`), `Nats.JetStream.Api.Stream.StreamPurgeRequest.make?` (`Nats/JetStream/Api/Stream.lean:350`), `Nats.JetStream.Api.Consumer.PauseRequest.make?` (`Nats/JetStream/Api/Consumer.lean:299`), `Nats.JetStream.Api.Msg.MsgDeleteRequest.make?` (`Nats/JetStream/Api/Msg.lean:88`), `Nats.JetStream.Api.Account.InfoRequest` (`Nats/JetStream/Api/Account.lean:333`), `Nats.JetStream.Api.Direct.DirectGetSelector` (`Nats/JetStream/Api/Direct.lean:106`), `Nats.JetStream.Kv.Client.put` (`Nats/JetStream/Kv/Client.lean:635`), `Nats.JetStream.Kv.Watch.Entry` (`Nats/JetStream/Kv/Watch.lean:119`), `Nats.JetStream.Object.Client.put` (`Nats/JetStream/Object/Client.lean:644`), `Nats.JetStream.Object.Meta.metaSubjectFor` (`Nats/JetStream/Object/Meta.lean:158`), `Nats.JetStream.Admin.Client.createStream` (`Nats/JetStream/Admin/Client.lean:178`), the gate `Nats.JetStream.Invariants` (`Nats/JetStream/Invariants.lean:21-27`) |
 | [Nats/JetStream/Runtime/](../Nats/JetStream/Runtime/) | the transport-neutral `IO` loops over caller-supplied operations: `Push` (handler tasks with serialized delivery-engine decisions and settlements, an optional joined queue group and an optional finite handler window), `Flow` (flow-control and idle-heartbeat replies, drain, liveness bound and ordered mode over Push) and `Pull` (a bounded completion-paced window, free-capacity fetches and settlement after handler completion) | `Push.Ops` (`Push.lean:150`) with `subscribeWithQueue` (`:164`), `Config.deliverGroup` (`:206`) and `maxInFlight` (`:219`), `Push.run` (`:1634`), `Flow.Ops` (`Flow.lean:163`), `Flow.run` (`:985`), `Pull.Ops` (`Pull.lean:143`), `Pull.run` (`:704`) |
 | [Nats/JetStream/Service.lean](../Nats/JetStream/Service.lean) | the push/pull service binding: one consumer spec, a mode, one handler and the optional result published before its settlement | `Spec` (`:77`), `Mode` (`:92`), `Binding` (`:128`), `run` (`:211`) |
 | [Nats/JetStream/Service/Policy.lean](../Nats/JetStream/Service/Policy.lean) | the delivery policy over a binding: bounded dedupe, bounded retry with a delay and dead-letter publication, with a pure log `Model` and a by-name `Invariants` | `Config` (`:97`), `Policy` (`:149`), `run` (`:277`); `Log.record_bounded` (`Nats/JetStream/Service/Policy/Invariants.lean:96`), `Log.record_lookup_self` (`:103`), `Log.record_lookup_other` (`:114`), registration (`:165-168`) |
@@ -107,16 +107,17 @@ imports are the group's axiom gate and the five top-level model and exchange mod
 two administration leaves bring `Lean.Data.Json` and the shared
 `Nats.JetStream.Api.Error` object into the closure, and the gate's own imports bring
 the consumer model, its result modules, the fetch receive machine and the delivery
-engine; the three clients, the KV watch, the object metadata and chunk modules,
-the message-delete and account-info leaves, and the direct-get leaf are not in
-that closure (the `Api` umbrella compiles them through the checks' coverage
-module). The three runtime loops are not
+engine; the three clients, the KV watch, the object metadata, chunk and
+transfer modules, the message-delete and account-info leaves, and the
+direct-get leaf are not in that closure (the `Api` umbrella compiles those three
+leaves through the checks' coverage module). The three runtime loops are not
 in it either: `Nats.lean`
 imports none of them. `Push` builds on `Nats/JetStream/Delivery`, `Flow` on `Push`, and `Pull` on
 `Delivery` and `Nats/JetStream/Fetch`; beyond those they import only `Nats.Msg`,
 `Nats.Wire`, `Nats.Headers` and Lean's standard library.
 The KV, object and administration clients' `IO` is the caller's callbacks — plus,
-in the object client, the identifier it mints for one put — and no root module
+in the object client, the identifier it mints for one put and its streaming
+`Source`/`Sink` callbacks — and no root module
 imports a transport.
 `Nats/Service/Runtime.lean` imports the model and `Std` only and is not imported by
 `Nats.lean`: no package currently imports it, so the root library carries
@@ -297,23 +298,30 @@ elaborate fails `lake build`.
 contract and live script, the echo and JetStream echo builds, the JetStream
 echo's three live scenarios (the round trip, terminal malformed work, and a
 failed echo publication recovered by redelivery), the JetStream KV example's thirteen
-contracts (KV1–KV13), the object example's eight (JO1 and JO3–JO8 against an
-isolated broker, JO2 over a caller-supplied fake), the administration example's
-build and twelve contracts (AD1–AD12), the service example's build and four live
+contracts (KV1–KV13), the object example's thirteen (JO1, JO3–JO11 and JO13
+against an isolated broker; JO2 over a caller-supplied fake; JO12's three
+broker cases — missing-prefix refusal, stored-prefix-at-index-0 refusal with its
+index-1 control, and the untouched-prefix control — and its two fake-`Broker`
+cases — unsupported-response refusal and listed-prefix control), the
+administration example's build and twelve contracts (AD1–AD12), the service
+example's build and four live
 scenarios (JS1 push completion and acknowledgement, JS2 pull bounded window, JS3
 failed-handler redelivery, JS4 pull failure exit), and the queue, push-window,
 service-micro and dead-letter examples' builds and their thirteen live steps
 (JQ1; PW1 and PW1-CAP; SM1–SM7; and JDP1–JDP3, selectors `duplicate`,
-`dead-letter` and `eviction`) as separate steps (`scripts/check.sh:145-265`).
+`dead-letter` and `eviction`) as separate steps (`scripts/check.sh:179-305`).
 The `leanin-nats-transport` contract drivers are listed explicitly: a partial selector
-list (full list: `scripts/check.sh:74-124,275-295`) — the plain tcp and ws
+list (full list: `scripts/check.sh:79-130,307-330`) — the plain tcp and ws
 channel and client selectors, the client `connection-handle` and `client-handle`
 selectors, the fetch run, the service `service`, `machine`, `drain`, `failure`
 and `service-handle` selectors, the dispatch `ar`, `ha`, `hc`, `hb`, `hw`, `hf`,
 `hq`, `hd` and `ec` selectors, and the broker-backed JetStream driver's selectors
 (`c1`–`c6`, `c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`,
-`push`, `broker`) run by default, while the channel TLS/`wss://` selectors and
-`wsf` probe, the client `tls`/`wss` selectors and the service `tls` selector are
+`push`, `broker`) run by default, while the channel TLS/`wss://` selectors
+(including `tls-mtls`, `tls-server-name`, `tls-insecure-refused`, `tls-facts`,
+`tls-reload`, `wss-server-name` and `wss-mtls`) and `wsf` probe, the client
+`tls`/`wss` selectors (including `tls-required`, `connection-tls-facts`,
+`client-tls-config` and `client-wss-config`) and the service `tls` selector are
 the slow set under `scripts/check-slow.sh`. `nix flake check` sets
 `NATS_LEAN_SANDBOX=1`, so its sandboxed run performs the gate's explicit build
 steps and the pure checks and prints `skipped` for each live step; the workspace

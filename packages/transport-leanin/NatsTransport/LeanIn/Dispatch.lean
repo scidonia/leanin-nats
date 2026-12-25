@@ -205,7 +205,12 @@ def message : Error → String
   | .connect (.timedOut) => "the born-pinned dial deadline expired"
   | .connect (.failed message) => s!"the born-pinned dial failed: {message}"
   | .connect (.local message) => s!"the born-pinned dial was refused locally: {message}"
-  | .tls error => s!"the TLS connection failed: {reprStr error}"
+  | .tls error =>
+    match error with
+    | .connect _ | .timeout | .io _ =>
+        s!"the TLS connection failed: {reprStr error}"
+    | .insecureSkipVerify | .clientIdentityPair | .invalidServerName =>
+        s!"the TLS connection failed: {Tls.Error.message error}"
   | .command error => s!"the session refused the command: {repr error}"
   | .protocol reason => s!"the connection ended on protocol input: {reason}"
   | .connectionLost error => s!"the connection was lost: {causeText error}"
@@ -623,6 +628,8 @@ def ClientError.message : ClientError → String
     | .connect message => s!"the TLS connection was refused: {message}"
     | .timeout => "the TLS stage did not complete within its deadline"
     | .io message => s!"the TLS stream failed: {message}"
+    | .insecureSkipVerify | .clientIdentityPair | .invalidServerName =>
+      Tls.Error.message error
   | .handshake .tlsRequired =>
     "the server requires TLS, but the endpoint did not establish it"
   | .handshake .authRequired =>
@@ -1764,10 +1771,13 @@ private def connectErrorToChannel : WebSocket.ConnectError → Channel.Error
 
 /-- The WebSocket carrier setup on the connection owner lane: one pinned
 `WebSocketLeanin` dial (verified TLS before the Upgrade for `wss://`) over the
-worker's hooks/clock/stop controls. The channel's read stop is separate from
-the wire stop the session's close handshake waits on: close cancels the read
-stop to release a parked view read, while the session's own close frame still
-waits on its captured controls. -/
+worker's hooks/clock/stop controls. For `wss://` the endpoint's `Tls.Config`
+travels in `WebSocket.Config`; the WebSocket adapter validates it, maps the
+client certificate/key pair and applies `serverName` as the effective URL
+authority with a resolver back to the endpoint host. The channel's read stop is
+separate from the wire stop the session's close handshake waits on: close
+cancels the read stop to release a parked view read, while the session's own
+close frame still waits on its captured controls. -/
 private def setupWebSocketChannel (setup : EpisodeSetup) :
     LeanIn.Task.EAsync Channel.Error Channel := do
   let readStop ← bridgeIO (newStop : IO (LeanIn.Task.Task Unit))
@@ -2168,6 +2178,11 @@ private structure ClientImpl where
   owner is its only writer; a caller reads it without the owner, so a terminal
   event stays observable after the owner has stopped. -/
   eventSlot : Std.Mutex (Option ReconnectEvent)
+  /-- The latest attached carrier's negotiated TLS facts, when there is one.
+  The owner is its only writer at attach, loss and terminal; a caller reads it
+  without the owner, so the facts of the attached `tls`/`wss` carrier stay
+  observable lane-free and are cleared while no TLS carrier is attached. -/
+  factsSlot : Std.Mutex (Option Tls.Facts)
   /-- The token the core builds request inboxes from. -/
   inboxId : String
   /-- The client's latched detailed terminal result: the first typed terminal
@@ -2226,6 +2241,8 @@ private structure Spec where
   config : ty → Config
   /-- The single latest unread lifecycle event slot. -/
   eventSlot : ty → Std.Mutex (Option ReconnectEvent)
+  /-- The lane-free slot of the attached carrier's negotiated TLS facts. -/
+  factsSlot : ty → Std.Mutex (Option Tls.Facts)
   /-- The token the core builds request inboxes from. -/
   inboxId : ty → String
   /-- The latched detailed terminal result. -/
@@ -2261,6 +2278,7 @@ private def specImpl : Spec where
   recoveryClock := fun client => client.recoveryClock
   config := fun client => client.config
   eventSlot := fun client => client.eventSlot
+  factsSlot := fun client => client.factsSlot
   inboxId := fun client => client.inboxId
   terminal := fun client => client.terminal
   cleanupOutcome := fun client => client.cleanupOutcome
@@ -2315,6 +2333,15 @@ def config (client : Client) : Config := (spec).config client
 /-- The single latest unread lifecycle event slot. -/
 private def eventSlot (client : Client) : Std.Mutex (Option ReconnectEvent) :=
   (spec).eventSlot client
+
+/-- The lane-free slot of the attached carrier's negotiated TLS facts. -/
+private def factsSlot (client : Client) : Std.Mutex (Option Tls.Facts) :=
+  (spec).factsSlot client
+
+/-- Record the attached carrier's negotiated facts, or clear them when no TLS
+carrier is attached. -/
+private def setTlsFacts (client : Client) (facts? : Option Tls.Facts) : IO Unit :=
+  client.factsSlot.atomically do set facts?
 
 /-- The token the core builds request inboxes from. -/
 private def inboxId (client : Client) : String := (spec).inboxId client
@@ -2856,6 +2883,7 @@ private def finishTerminal (client : Client) (state : Engine) (settle : Engine)
   if state.closed then pure (state, false)
   else do
     let keeper := { state with closed := true, terminal := cause }
+    LeanIn.Task.Async.ofIO (Client.setTlsFacts client none)
     let push ← DispatchRoute.capture
     let causeText := cause.map endCauseText
     let failure := match cause with
@@ -3464,6 +3492,20 @@ private def recoveryConfig (config : Config) : Nats.Client.Recovery.Config :=
     reconnectJitterTlsMs := config.reconnectJitterTlsMs
     reconnectBufferBytes := config.reconnectBufferBytes }
 
+/-- The negotiated TLS facts an established carrier on this endpoint reports:
+`some { serverName := effective server name, verified := true }` for a verified
+`tls://` or `wss://` route, `none` for `tcp://`/`ws://`. `verified = true` is
+derived from the endpoint's effective server name and mandatory-verification
+`sc_tls` handshake completion, not an independently observed flag: pinned
+`sc_tls` v0.9.0 exposes no verified query (sc-tls-lean #27). It is recorded
+only once the episode's channel is attached. -/
+private def endpointTlsFacts? : Endpoint → Option Tls.Facts
+  | .tls host _ tlsConfig _ =>
+    some { serverName := tlsConfig.effectiveServerName host, verified := true }
+  | .wss host _ tlsConfig _ _ =>
+    some { serverName := tlsConfig.effectiveServerName host, verified := true }
+  | .tcp _ _ _ | .ws _ _ _ _ => none
+
 /-- Whether this endpoint's carrier completed verified TLS before the greeting,
 so the session can answer a `tls_required` greeting and declare TLS in
 `CONNECT`. -/
@@ -3472,6 +3514,14 @@ private def endpointTlsEstablished : Endpoint → Bool
   | .wss _ _ _ _ _ => true
   | .tcp _ _ _ => false
   | .ws _ _ _ _ => false
+
+/-- Refuse an invalid TLS endpoint configuration — direct TLS or secure WebSocket —
+before any connection dials, resolves a host, claims a lane or produces any TLS
+byte. A `tcp` or `ws` endpoint needs no TLS configuration and passes. -/
+private def validateEndpointConfig : Endpoint → Except Tls.Error Unit
+  | .tls _ _ tlsConfig _ => tlsConfig.validate
+  | .wss _ _ tlsConfig _ _ => tlsConfig.validate
+  | .tcp _ _ _ | .ws _ _ _ _ => .ok ()
 
 /-- Whether an established carrier failure is terminal rather than a loss the
 policy may retry.
@@ -3582,6 +3632,8 @@ private def attachReplacementEngine (client : Client) (engineCell : EngineCell)
                       carrierTlsEstablished :=
                         endpointTlsEstablished client.config.endpoint } } }
     LeanIn.Task.Async.ofIO (engineCell.write engine)
+    LeanIn.Task.Async.ofIO (Client.setTlsFacts client
+      (endpointTlsFacts? client.config.endpoint))
     pure (some epoch)
 
 /-- One replacement attempt: wait the shared policy's delay on the recovery
@@ -3640,6 +3692,7 @@ private def attemptFailedNow (client : Client) (engine : Engine)
   if engine.closed then pure engine
   else
     let engine := detachEngine engine
+    LeanIn.Task.Async.ofIO (Client.setTlsFacts client none)
     match Nats.Client.Recovery.attemptFailed (recoveryConfig engine.config) engine.attempt with
     | .retry attempt => do
       let engine := { engine with attempt }
@@ -3675,6 +3728,7 @@ private def enterRecovery (client : Client) (engine : Engine)
         reconnecting := true
         attempt := 1
         pending := ByteArray.empty }
+  LeanIn.Task.Async.ofIO (Client.setTlsFacts client none)
   let engine ←
     match old with
     | none => pure engine
@@ -4390,6 +4444,8 @@ private def prepareEpisode (client : Client) (engineCell : EngineCell)
       let engine ← LeanIn.Task.Async.ofIO (engineCell.read)
       let next := { engine with session := state, channel := some channel }
       LeanIn.Task.Async.ofIO (engineCell.write next)
+      LeanIn.Task.Async.ofIO (Client.setTlsFacts client
+        (endpointTlsFacts? setup.endpoint))
       match setup.ready with
       | some ready => ResultCell.offer ready (.ok ())
       | none => pure ()
@@ -4745,39 +4801,42 @@ connection through `setupWebSocketChannel`. -/
 private def runEpisode {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     (client : Client) (engineCell : EngineCell) (setup : EpisodeSetup)
     (record : EpisodeRecord) : LeanIn.Task.Async EpisodeRun := do
-  match setup.endpoint with
-  | .ws _ _ _ _ | .wss _ _ _ _ _ =>
-      let push : LeanIn.Task.Item → BaseIO Unit :=
-        fun item => LeanIn.Sched.Executor.pushPinnedRaw e (clientLane client).worker item
-      let route ← DispatchRoute.capture
-      let handle ← LeanIn.Task.Async.spawn
-        (wsConnectionBody push route client engineCell setup record)
-      match ← LeanIn.Task.Async.await handle with
-      | .ok () => pure (.bodyCompleted none)
-      | .error cause => pure (.bodyCompleted (some cause))
-  | .tcp _ _ _ | .tls _ _ _ _ => do
-      let (host, port) := Channel.endpointHostPort setup.endpoint
-      match ← captureOutcome (LeanIn.Net.Resolver.default.resolveUntracked host port.toNat) with
-      | .error (failure, _) =>
-        pure (.setupFailed (.connect (resolveFailureToNet failure)))
-      | .ok (records, _) =>
-        match records[0]? with
-        | none =>
-          pure (.setupFailed (.connect (.dns s!"the resolver returned no address for {host}")))
-        | some record0 =>
-          let address := record0.address
-          let push : LeanIn.Task.Item → BaseIO Unit :=
-            fun item => LeanIn.Sched.Executor.pushPinnedRaw e (clientLane client).worker item
-          let body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned (Except IO.Error Unit) :=
-            fun pc => (LeanIn.Runtime.PinnedConn.route pc).run
-              (fun c => connectionBody c push client engineCell setup record)
-          let outcome ← (LeanIn.Runtime.connectPinned e address setup.timeoutMs.toUInt32 body :
-            LeanIn.Task.Async
-              (Except LeanIn.Runtime.Io.ConnectFailure (LeanIn.Runtime.PinnedBodyExit Unit)))
-          match outcome with
-          | .error failure => pure (.setupFailed (.connect (connectFailureToNet failure)))
-          | .ok (.done _) => pure (.bodyCompleted none)
-          | .ok (.lost cause) => pure (.bodyCompleted (some cause))
+  match validateEndpointConfig setup.endpoint with
+  | .error error => pure (.setupFailed (.tls error))
+  | .ok () =>
+    match setup.endpoint with
+    | .ws _ _ _ _ | .wss _ _ _ _ _ =>
+        let push : LeanIn.Task.Item → BaseIO Unit :=
+          fun item => LeanIn.Sched.Executor.pushPinnedRaw e (clientLane client).worker item
+        let route ← DispatchRoute.capture
+        let handle ← LeanIn.Task.Async.spawn
+          (wsConnectionBody push route client engineCell setup record)
+        match ← LeanIn.Task.Async.await handle with
+        | .ok () => pure (.bodyCompleted none)
+        | .error cause => pure (.bodyCompleted (some cause))
+    | .tcp _ _ _ | .tls _ _ _ _ => do
+        let (host, port) := Channel.endpointHostPort setup.endpoint
+        match ← captureOutcome (LeanIn.Net.Resolver.default.resolveUntracked host port.toNat) with
+        | .error (failure, _) =>
+          pure (.setupFailed (.connect (resolveFailureToNet failure)))
+        | .ok (records, _) =>
+          match records[0]? with
+          | none =>
+            pure (.setupFailed (.connect (.dns s!"the resolver returned no address for {host}")))
+          | some record0 =>
+            let address := record0.address
+            let push : LeanIn.Task.Item → BaseIO Unit :=
+              fun item => LeanIn.Sched.Executor.pushPinnedRaw e (clientLane client).worker item
+            let body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned (Except IO.Error Unit) :=
+              fun pc => (LeanIn.Runtime.PinnedConn.route pc).run
+                (fun c => connectionBody c push client engineCell setup record)
+            let outcome ← (LeanIn.Runtime.connectPinned e address setup.timeoutMs.toUInt32 body :
+              LeanIn.Task.Async
+                (Except LeanIn.Runtime.Io.ConnectFailure (LeanIn.Runtime.PinnedBodyExit Unit)))
+            match outcome with
+            | .error failure => pure (.setupFailed (.connect (connectFailureToNet failure)))
+            | .ok (.done _) => pure (.bodyCompleted none)
+            | .ok (.lost cause) => pure (.bodyCompleted (some cause))
 
 /-- Whether a failed start may be retried: a greeting that demands a credential
 none was supplied for and a WebSocket protocol, text or bounds refusal cannot
@@ -4785,6 +4844,9 @@ be repaired by dialing the same endpoint again, so they are terminal; every
 other establishment failure is the kind a listener that is not up yet produces. -/
 private def initialRetryEligible : ClientError → Bool
   | .handshake .authRequired => false
+  | .tls .insecureSkipVerify => false
+  | .tls .clientIdentityPair => false
+  | .tls .invalidServerName => false
   | .transport (.websocket (.transport _)) => true
   | .transport (.websocket _) => false
   | .protocol _ => false
@@ -5037,6 +5099,8 @@ private def makeClient (config : Config) (lane : Lane) (tableId : Nat)
     LeanIn.Task.EAsync ClientError Client := do
   let events ← (liftIO (Mailbox.new Nats.Event) :
     LeanIn.Task.EAsync ClientError (Mailbox Nats.Event))
+  let factsSlot ← (liftIO (Std.Mutex.new (none : Option Tls.Facts)) :
+    LeanIn.Task.EAsync ClientError (Std.Mutex (Option Tls.Facts)))
   let cleanup ← (liftIO (ReplayCell.new (Option ClientError)) :
     LeanIn.Task.EAsync ClientError (ReplayCell (Option ClientError)))
   let terminal ← (liftIO (ReplayCell.new (Option ClientError)) :
@@ -5065,6 +5129,7 @@ private def makeClient (config : Config) (lane : Lane) (tableId : Nat)
       recoveryClock
       config
       eventSlot
+      factsSlot
       inboxId := config.inboxId
       terminal
       cleanupOutcome := cleanup
@@ -5114,16 +5179,19 @@ private def startOnInternal {cap : Nat} (e : LeanIn.Runtime.Executor cap) (confi
     if !(LeanIn.Sched.Executor.OwnerToken.same (LeanIn.Sched.Executor.ownerToken e) lane.token) then
       throw .wrongWorker
     else
-      match ← (liftIO (claimLane lane) :
-          LeanIn.Task.EAsync ClientError (Option Nat)) with
-      | none => throw .connectionExists
-      | some tableId =>
-        match ← captureAs
-            (startClient e lane tableId config greetingClockOverride recoveryClockOverride) with
-        | .error error =>
-          liftIO (releaseLane tableId)
-          throw error
-        | .ok client => pure client
+      match validateEndpointConfig config.endpoint with
+      | .error error => throw (.tls error)
+      | .ok () =>
+        match ← (liftIO (claimLane lane) :
+            LeanIn.Task.EAsync ClientError (Option Nat)) with
+        | none => throw .connectionExists
+        | some tableId =>
+          match ← captureAs
+              (startClient e lane tableId config greetingClockOverride recoveryClockOverride) with
+          | .error error =>
+            liftIO (releaseLane tableId)
+            throw error
+          | .ok client => pure client
 
 def startOn {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Config := {})
     (greetingClockOverride : Option LeanIn.Runtime.Clock := none) :
@@ -5613,6 +5681,18 @@ the `block` policy. The value is handed over unchanged. -/
 def nextEvent (client : Client) : LeanIn.Task.EAsync ClientError (Option Nats.Event) := do
   ensureLane client
   LeanIn.Task.EAsync.ofAsync (Mailbox.take client.events)
+
+/-- The negotiated TLS facts of the carrier currently attached to this client,
+read without the owner lane: `some { serverName, verified := true }` after a
+verified `tls://` or `wss://` carrier is attached — naming the effective server
+name — and `none` for `tcp://`/`ws://`, while no TLS carrier is attached, and
+after the connection reached its terminal end. A reconnect replaces the value
+with the replacement carrier's facts. `verified = true` is derived from the
+endpoint's effective server name and mandatory-verification `sc_tls` handshake
+completion, not an independently observed flag: `sc_tls` v0.9.0 exposes no
+verified query (sc-tls-lean #27). -/
+def tlsFacts? (client : Client) : IO (Option Tls.Facts) :=
+  client.factsSlot.atomically do pure (← get)
 
 /-- Pop the latest unread lifecycle event, without waiting.
 
