@@ -1,5 +1,7 @@
 # AD11: Account info and limits match the configured account limits
 
+### AD11 — account info and limits match the configured account limits
+
 - **Actor:** a Lean application using the public
   `Nats.JetStream.Admin.Client` operations `accountInfo` and `accountLimits`
   (with `createStream` and `createConsumer` for the fixture) and the example

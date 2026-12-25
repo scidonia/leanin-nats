@@ -1,5 +1,7 @@
 # AD12: Pause and resume a consumer with structured consumer info
 
+### AD12 — pause and resume a consumer with structured consumer info
+
 - **Actor:** a Lean application using the public
   `Nats.JetStream.Admin.Client` operations `pauseConsumer`, `resumeConsumer`,
   `infoConsumer`, `createStream` and `createConsumer` (with

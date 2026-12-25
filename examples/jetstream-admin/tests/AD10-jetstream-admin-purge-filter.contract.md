@@ -1,5 +1,7 @@
 # AD10: Purge a stream by subject filter and leave nonmatching messages
 
+### AD10 — purge a stream by subject filter and leave nonmatching messages
+
 - **Actor:** a Lean application using the public
   `Nats.JetStream.Admin.Client` operations `purgeStream` and `getMessage` (with
   `createStream` and `infoStream` for the fixture) and the example transport

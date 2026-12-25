@@ -1,5 +1,7 @@
 # AD8: Delete a stored message and surface the typed missing-sequence error
 
+### AD8 — delete a stored message and surface the typed missing-sequence error
+
 - **Actor:** a Lean application using the public
   `Nats.JetStream.Admin.Client` operations `getMessage` and `deleteMessage`
   (with `createStream` and `infoStream` for the fixture) and the example

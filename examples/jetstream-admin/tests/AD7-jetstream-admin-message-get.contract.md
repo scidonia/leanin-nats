@@ -1,5 +1,7 @@
 # AD7: Fetch a stored message by sequence with parsed headers
 
+### AD7 — fetch a stored message by sequence with parsed headers
+
 - **Actor:** a Lean application using the public
   `Nats.JetStream.Admin.Client` operation `getMessage` (with `createStream` and
   `infoStream` for the fixture) and the example transport bridge's

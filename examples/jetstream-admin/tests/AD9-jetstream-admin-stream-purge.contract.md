@@ -1,5 +1,7 @@
 # AD9: Purge a stream by sequence and keep bounds, then full purge
 
+### AD9 — purge a stream by sequence and keep bounds, then full purge
+
 - **Actor:** a Lean application using the public
   `Nats.JetStream.Admin.Client` operations `purgeStream` and `getMessage` (with
   `createStream` and `infoStream` for the fixture) and the example transport
