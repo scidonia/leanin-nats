@@ -24,6 +24,17 @@
   generic `system_response` type and a `success: false` beside an `error`
   decode as `ApiError` failures, and the same delete decoder accepts a success
   beside them.
+
+  The purge checks bind the purge subject and the exact compressed body for
+  each present `seq`, `filter` and `keep` member, including the combined
+  `filter`+`seq` and `filter`+`keep` bodies and the empty full-purge body; the
+  refusal of a request setting both `seq` and `keep`, and of a non-token stream
+  name, is paired with valid bounds being accepted in the same run.  The purge
+  response decode binds `success` and `purged` to their own members, decides a
+  present `error` first whatever the type and success members say, and refuses
+  another operation's type, a missing or non-string type, and missing,
+  wrong-typed or negative members while the same decoder accepts valid
+  responses in the same run.
 -/
 import Nats.JetStream.Api.Stream
 import NatsTest.Harness
@@ -537,6 +548,187 @@ def malformed : IO Result :=
       negative count {negativeCount}, non-boolean success {wrongSuccess}, \
       control {accepted}"
 
+/-! ## Purge -/
+
+/-- The purge subject appends the requested stream name as its final token and
+refuses a name that is not one subject token, while accepting plain names in
+the same run. -/
+def purgeSubject : IO Result :=
+  let name :=
+    "a stream purge subject appends the requested stream name and refuses a non-token name"
+  let orders := (StreamSubject.purge? "ORDERS").toOption
+  let payments := (StreamSubject.purge? "PAYMENTS").toOption
+  let invalid := ["", "OR.DERS", "*", ">", "OR DERS"]
+  let refused := invalid.all fun stream => (StreamSubject.purge? stream).isOk == false
+  let accepted := (StreamSubject.purge? "ORDERS").isOk &&
+    (StreamSubject.purge? "PAYMENTS").isOk
+  check name
+    (orders == some "$JS.API.STREAM.PURGE.ORDERS" &&
+      payments == some "$JS.API.STREAM.PURGE.PAYMENTS" &&
+      refused && accepted)
+    s!"ORDERS {repr orders}, PAYMENTS {repr payments}, \
+      refused {refused}, accepted {accepted}"
+
+/-- Build a purge request and return its subject and exact compressed body. -/
+private def encodePurge? (stream : String) (seq : Option UInt64 := none)
+    (filter : Option String := none) (keep : Option UInt64 := none) :
+    Option (String × String) :=
+  match StreamPurgeRequest.make? stream seq filter keep with
+  | .error _ => none
+  | .ok request => some (request.subject, (StreamPurgeRequest.body request).compress)
+
+/-- A purge request writes only the present members of `seq`, `filter` and
+`keep`, with `seq` and `keep` as unsigned decimals, and an absent option set is
+the empty object. -/
+def purgeRequestBodies : IO Result :=
+  let name := "a stream purge body writes only present seq, filter and keep members"
+  let seqOnly := encodePurge? "ORDERS" (seq := some 3)
+  let filterOnly := encodePurge? "PAYMENTS" (filter := some "orders.*")
+  let keepOnly := encodePurge? "INVOICES" (keep := some 2)
+  let filterSeq := encodePurge? "ORDERS" (seq := some 7) (filter := some "orders.>")
+  let filterKeep := encodePurge? "INVOICES" (filter := some "orders.>") (keep := some 2)
+  let full := encodePurge? "ORDERS"
+  check name
+    (seqOnly == some ("$JS.API.STREAM.PURGE.ORDERS", "{\"seq\":3}") &&
+      filterOnly == some ("$JS.API.STREAM.PURGE.PAYMENTS",
+        "{\"filter\":\"orders.*\"}") &&
+      keepOnly == some ("$JS.API.STREAM.PURGE.INVOICES", "{\"keep\":2}") &&
+      filterSeq == some ("$JS.API.STREAM.PURGE.ORDERS",
+        "{\"filter\":\"orders.>\",\"seq\":7}") &&
+      filterKeep == some ("$JS.API.STREAM.PURGE.INVOICES",
+        "{\"filter\":\"orders.>\",\"keep\":2}") &&
+      full == some ("$JS.API.STREAM.PURGE.ORDERS", "{}"))
+    s!"seq {repr seqOnly}, filter {repr filterOnly}, keep {repr keepOnly}, \
+      filter+seq {repr filterSeq}, filter+keep {repr filterKeep}, full {repr full}"
+
+/-- A purge request refuses a request setting both `seq` and `keep` and a
+stream name that is not one subject token, while valid bounds build in the
+same run. -/
+def purgeRequestRefusals : IO Result :=
+  let name :=
+    "a stream purge request refuses seq with keep and a non-token stream while valid bounds build"
+  let both := (StreamPurgeRequest.make? "ORDERS" (seq := some 3) (keep := some 1)).isOk
+  let badStream := (StreamPurgeRequest.make? "OR.DERS" (seq := some 3)).isOk
+  let seqControl := (StreamPurgeRequest.make? "ORDERS" (seq := some 3)).isOk
+  let keepControl := (StreamPurgeRequest.make? "ORDERS" (keep := some 1)).isOk
+  let filterControl := (StreamPurgeRequest.make? "ORDERS" (filter := some "orders.>")).isOk
+  check name (!both && !badStream && seqControl && keepControl && filterControl)
+    s!"seq with keep {both}, bad stream {badStream}, seq control {seqControl}, \
+      keep control {keepControl}, filter control {filterControl}"
+
+/-- The success `type` value a stream purge response carries. -/
+private def purgeType : String :=
+  "io.nats.jetstream.api.v1.stream_purge_response"
+
+/-- A server-shaped purge success, with a member this layer does not model. -/
+private def purgeSuccessJson : String :=
+  "{\"type\":\"" ++ purgeType ++ "\",\"success\":true,\"purged\":42," ++
+  "\"domain\":\"acc-eu\"}"
+
+/-- A server-shaped purge response reporting `success: false`. -/
+private def purgeFailedJson : String :=
+  "{\"type\":\"" ++ purgeType ++ "\",\"success\":false,\"purged\":7}"
+
+/-- The result `purgeSuccessJson` decodes to. -/
+private def purgeSuccessResult : PurgeResult :=
+  .ok { success := true, purged := 42 }
+
+/-- A purge response binds its `success` flag and `purged` count to their own
+members, for both a successful and a `success: false` response, and ignores a
+member it does not model. -/
+def purgeResponse : IO Result :=
+  let name := "a stream purge response binds its success flag and purged message count"
+  let accepted := (PurgeResult.ofJsonString? purgeSuccessJson).toOption
+  let failed := (PurgeResult.ofJsonString? purgeFailedJson).toOption
+  check name
+    (accepted == some purgeSuccessResult &&
+      failed == some (.ok { success := false, purged := 7 }))
+    s!"success {repr accepted}, success false {repr failed}"
+
+/-- A present `error` decides a purge response's outcome whatever the type,
+`success` and `purged` say, keeping the whole `ApiError`; error envelopes with a
+missing or non-string `type` are refused and the same decoder accepts a
+success in the same run. -/
+def purgeErrorFirst : IO Result :=
+  let name :=
+    "a present error decides a stream purge response whatever its type and success say"
+  let generic :=
+    (PurgeResult.ofJsonString?
+      ("{\"type\":\"io.nats.jetstream.api.v1.system_response\"," ++
+        "\"success\":true,\"purged\":5,\"error\":" ++
+        Json.compress (Lean.toJson noResponders) ++ "}")).toOption
+  let ownType :=
+    (PurgeResult.ofJsonString?
+      ("{\"type\":\"" ++ purgeType ++ "\",\"success\":false,\"purged\":3,\"error\":" ++
+        Json.compress (Lean.toJson streamNotFound) ++ "}")).toOption
+  let missingTypeRefused :=
+    (PurgeResult.ofJsonString?
+      "{\"error\":{\"code\":503,\"description\":\"no responders\"}}").toOption.isNone
+  let typedTypeRefused :=
+    (PurgeResult.ofJsonString? "{\"type\":42,\"error\":{\"code\":503}}").toOption.isNone
+  let control := (PurgeResult.ofJsonString? purgeSuccessJson).toOption
+  check name
+    (generic == some (.error noResponders) &&
+      ownType == some (.error streamNotFound) &&
+      missingTypeRefused && typedTypeRefused &&
+      control == some purgeSuccessResult)
+    s!"generic {repr generic}, own type {repr ownType}, \
+      missing type {missingTypeRefused}, non-string type {typedTypeRefused}, \
+      control {repr control}"
+
+/-- A success response of another operation's type, one with no `type`, and one
+whose `type` is not a string are refused; the same decoder accepts the correct
+type in the same run. -/
+def purgeWrongType : IO Result :=
+  let name := "a stream purge response requires its own success type and a string type member"
+  let otherOperation :=
+    "{\"type\":\"io.nats.jetstream.api.v1.stream_delete_response\"," ++
+      "\"success\":true,\"purged\":1}"
+  let noType := "{\"success\":true,\"purged\":1}"
+  let notAString := "{\"type\":42,\"success\":true,\"purged\":1}"
+  let otherRefused := (PurgeResult.ofJsonString? otherOperation).toOption.isNone
+  let missingRefused := (PurgeResult.ofJsonString? noType).toOption.isNone
+  let typedRefused := (PurgeResult.ofJsonString? notAString).toOption.isNone
+  let accepted := (PurgeResult.ofJsonString? purgeSuccessJson).isOk
+  check name (otherRefused && missingRefused && typedRefused && accepted)
+    s!"other operation {otherRefused}, missing type {missingRefused}, \
+      non-string type {typedRefused}, control {accepted}"
+
+/-- Truncated text, a non-object document, missing `success` or `purged`, a
+non-boolean `success`, a non-integer `purged` and a negative `purged` are
+refused, while the same decoder accepts valid responses in the same run. -/
+def purgeMalformed : IO Result :=
+  let name :=
+    "malformed and wrongly typed stream purge responses are refused while valid ones decode"
+  let truncated :=
+    (PurgeResult.ofJsonString? ("{\"type\":\"" ++ purgeType ++ "\"")).toOption.isNone
+  let notObject := (PurgeResult.ofJsonString? "[]").toOption.isNone
+  let missingSuccess :=
+    (PurgeResult.ofJsonString?
+      ("{\"type\":\"" ++ purgeType ++ "\",\"purged\":1}")).toOption.isNone
+  let missingPurged :=
+    (PurgeResult.ofJsonString?
+      ("{\"type\":\"" ++ purgeType ++ "\",\"success\":true}")).toOption.isNone
+  let stringSuccess :=
+    (PurgeResult.ofJsonString?
+      ("{\"type\":\"" ++ purgeType ++ "\",\"success\":\"yes\",\"purged\":1}")).toOption.isNone
+  let stringPurged :=
+    (PurgeResult.ofJsonString?
+      ("{\"type\":\"" ++ purgeType ++ "\",\"success\":true,\"purged\":\"1\"}")).toOption.isNone
+  let negativePurged :=
+    (PurgeResult.ofJsonString?
+      ("{\"type\":\"" ++ purgeType ++ "\",\"success\":true,\"purged\":-1}")).toOption.isNone
+  let accepted :=
+    (PurgeResult.ofJsonString? purgeSuccessJson).isOk &&
+      (PurgeResult.ofJsonString? purgeFailedJson).isOk
+  check name
+    (truncated && notObject && missingSuccess && missingPurged &&
+      stringSuccess && stringPurged && negativePurged && accepted)
+    s!"truncated {truncated}, not an object {notObject}, \
+      missing success {missingSuccess}, missing purged {missingPurged}, \
+      string success {stringSuccess}, string purged {stringPurged}, \
+      negative purged {negativePurged}, control {accepted}"
+
 /-- Every stream administration check. -/
 def run : IO (List Result) := do
   let subject ← subjects
@@ -555,8 +747,16 @@ def run : IO (List Result) := do
   let otherType ← wrongType
   let error ← errorResponses
   let badInput ← malformed
+  let purgeSub ← purgeSubject
+  let purgeBodies ← purgeRequestBodies
+  let purgeRefused ← purgeRequestRefusals
+  let purgeResult ← purgeResponse
+  let purgeError ← purgeErrorFirst
+  let purgeTypeResult ← purgeWrongType
+  let purgeBadInput ← purgeMalformed
   return [subject, subjectRefused, create, createRefused, update, info, delete, state,
     createResult, createFlag, infoResult, defaults, deleteResult, otherType, error,
-    badInput]
+    badInput, purgeSub, purgeBodies, purgeRefused, purgeResult, purgeError,
+    purgeTypeResult, purgeBadInput]
 
 end NatsTest.JetStream.StreamApi

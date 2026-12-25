@@ -1,7 +1,8 @@
 /-
-  Checks for `Nats.JetStream.Admin.Client`'s message-access operations:
-  `getMessage` over `$JS.API.STREAM.MSG.GET` and `deleteMessage` over
-  `$JS.API.STREAM.MSG.DELETE`.
+  Checks for `Nats.JetStream.Admin.Client`'s message-access and stream-purge
+  operations: `getMessage` over `$JS.API.STREAM.MSG.GET`, `deleteMessage` over
+  `$JS.API.STREAM.MSG.DELETE`, and `purgeStream` over
+  `$JS.API.STREAM.PURGE`.
 
   Every check drives the client over a deterministic fake `Client.Host String`
   that records each exchange and answers a canned `Nats.RequestResult` or fails
@@ -17,7 +18,12 @@
   whole `ApiError`.  Refused inputs make zero exchanges while a valid control
   makes one in the same run; non-UTF-8, non-JSON and wrongly typed replies are
   `.malformed`; a settled request without an answer and a transport failure
-  stay `.request` and `.transport`.
+  stay `.request` and `.transport`.  The purge checks bind each optional bound
+  and filter to its own subject, body and deadline, return the server's purged
+  message count, map `success: false` without an error to `.notDeleted` naming
+  the stream and server refusals to `.apiError` with the whole `ApiError`, and
+  refuse a `seq` with a `keep` and a non-token stream name before the host sees
+  any exchange while a valid call makes one.
 -/
 import Nats.JetStream.Admin.Client
 import Nats.Wire
@@ -73,6 +79,17 @@ private def describeGetResult :
 private def describeDeleteResult :
     Except (Client.Error String) Api.Msg.MsgDeleteResponse → String
   | .ok response => s!"ok success={response.success}"
+  | .error (.invalidRequest message) => s!"invalidRequest ({message})"
+  | .error (.request error) => s!"request ({repr error})"
+  | .error (.transport error) => s!"transport ({repr error})"
+  | .error (.malformed message) => s!"malformed ({message})"
+  | .error (.apiError error) => s!"apiError ({repr error})"
+  | .error (.notDeleted message) => s!"notDeleted ({message})"
+
+/-- The outcome of one `Client.purgeStream` in words, for a failure detail. -/
+private def describePurgeResult :
+    Except (Client.Error String) Api.Stream.StreamPurgeResponse → String
+  | .ok response => s!"ok success={response.success} purged={response.purged}"
   | .error (.invalidRequest message) => s!"invalidRequest ({message})"
   | .error (.request error) => s!"request ({repr error})"
   | .error (.transport error) => s!"transport ({repr error})"
@@ -509,7 +526,219 @@ def deleteMessageRequestAndTransport : IO Result := do
     s!"request {describeDeleteResult requestResult}, \
       transport {describeDeleteResult transportResult}"
 
-/-- Every administration client message-access check. -/
+/-! ## Stream purge -/
+
+/-- The success `type` for `STREAM.PURGE`. -/
+private def purgeType : String :=
+  "io.nats.jetstream.api.v1.stream_purge_response"
+
+/-- A server-shaped purge success carrying the removed message count and a
+member this layer does not model. -/
+private def purgeSuccessJson : String :=
+  "{\"type\":\"" ++ purgeType ++ "\",\"success\":true,\"purged\":7," ++
+  "\"domain\":\"acc-eu\"}"
+
+/-- A server-shaped purge response reporting `success: false`. -/
+private def purgeFailedJson : String :=
+  "{\"type\":\"" ++ purgeType ++ "\",\"success\":false,\"purged\":2}"
+
+/-- Run one `Client.purgeStream` over a scripted fake host and return the
+outcome together with the exchanges it made. -/
+private def runPurgeStream (answer : Nats.RequestResult)
+    (stream : String := "ORDERS") (seq : Option UInt64 := none)
+    (filter : Option String := none) (keep : Option UInt64 := none) :
+    IO (Except (Client.Error String) Api.Stream.StreamPurgeResponse ×
+      List Client.Exchange) := do
+  let exchanges ← IO.mkRef ([] : List Client.Exchange)
+  let client : Client String :=
+    { host := scriptedHost exchanges answer, timeoutMs := 4321 }
+  let result ← Client.purgeStream client stream seq filter keep
+  let recorded ← exchanges.get
+  pure (result, recorded)
+
+/-- `purgeStream` sends one exchange per call on the exact purge subject with
+the caller's present bounds and filter and the client's deadline, and returns
+the server's `success` flag and purged message count. -/
+def purgeStreamSuccess : IO Result := do
+  let name :=
+    "purgeStream sends one purge exchange with the caller's bounds and returns the purged report"
+  let exchanges ← IO.mkRef ([] : List Client.Exchange)
+  let client : Client String :=
+    { host := scriptedHost exchanges (.ok (replyText purgeSuccessJson))
+      timeoutMs := 4321 }
+  let full ← Client.purgeStream client "ORDERS"
+  let seqOnly ← Client.purgeStream client "PAYMENTS" (seq := some 3)
+  let filterOnly ← Client.purgeStream client "INVOICES" (filter := some "orders.>")
+  let filterKeep ←
+    Client.purgeStream client "ORDERS" (filter := some "orders.>") (keep := some 1)
+  let recorded ← exchanges.get
+  let outcomeOk (result : Except (Client.Error String) Api.Stream.StreamPurgeResponse) :
+      Bool :=
+    match result with
+    | .ok response => response.success && response.purged == 7
+    | _ => false
+  let outcomesOk :=
+    outcomeOk full && outcomeOk seqOnly && outcomeOk filterOnly && outcomeOk filterKeep
+  let exchangesOk :=
+    match recorded with
+    | [fullExchange, seqExchange, filterExchange, filterKeepExchange] =>
+      fullExchange.subject == "$JS.API.STREAM.PURGE.ORDERS" &&
+        fullExchange.timeoutMs == 4321 &&
+        String.fromUTF8? fullExchange.payload == some "{}" &&
+        seqExchange.subject == "$JS.API.STREAM.PURGE.PAYMENTS" &&
+        seqExchange.timeoutMs == 4321 &&
+        String.fromUTF8? seqExchange.payload == some "{\"seq\":3}" &&
+        filterExchange.subject == "$JS.API.STREAM.PURGE.INVOICES" &&
+        filterExchange.timeoutMs == 4321 &&
+        String.fromUTF8? filterExchange.payload == some "{\"filter\":\"orders.>\"}" &&
+        filterKeepExchange.subject == "$JS.API.STREAM.PURGE.ORDERS" &&
+        filterKeepExchange.timeoutMs == 4321 &&
+        String.fromUTF8? filterKeepExchange.payload ==
+          some "{\"filter\":\"orders.>\",\"keep\":1}"
+    | _ => false
+  check name (outcomesOk && exchangesOk)
+    s!"outcomes ok {outcomesOk} ({describePurgeResult full}, \
+      {describePurgeResult seqOnly}, {describePurgeResult filterOnly}, \
+      {describePurgeResult filterKeep}), exchanges ok {exchangesOk}, \
+      recorded {recorded.length}"
+
+/-- A purge response carrying `success: false` without an `error` member is
+`.notDeleted` naming the stream, never a successful purge. -/
+def purgeStreamNotDeleted : IO Result := do
+  let name :=
+    "purgeStream reports success false without an error as notDeleted naming the stream"
+  let (result, recorded) ←
+    runPurgeStream (.ok (replyText purgeFailedJson)) "ORDERS" (seq := some 3)
+  let outcomeOk :=
+    match result with
+    | .error (.notDeleted message) =>
+      message.contains "success=false" && message.contains "ORDERS"
+    | _ => false
+  check name (outcomeOk && recorded.length == 1)
+    s!"outcome {describePurgeResult result}, recorded {recorded.length}"
+
+/-- A server refusal maps to `.apiError` carrying the whole `ApiError` in one
+exchange, while a success response is returned in the same run. -/
+def purgeStreamApiErrors : IO Result := do
+  let name :=
+    "purgeStream maps server refusals to apiError with the whole ApiError in one exchange"
+  let sealed : ApiError :=
+    { code := 400, err_code := some 10109, description := some "stream is sealed" }
+  let denyPurge : ApiError :=
+    { code := 500, err_code := some 10110, description := some "stream purge not permitted" }
+  let checkError (json : String) (expected : ApiError) : IO Bool := do
+    let (result, recorded) ←
+      runPurgeStream (.ok (replyText json)) "ORDERS" (seq := some 3)
+    pure <|
+      (match result with
+       | .error (.apiError error) => error == expected
+       | _ => false) &&
+        recorded.length == 1
+  let sealedOk ← checkError (errorResponseJson purgeType sealed) sealed
+  let streamMissingOk ←
+    checkError (errorResponseJson purgeType streamNotFoundError) streamNotFoundError
+  let badRequestOk ←
+    checkError (errorResponseJson systemType badRequestError) badRequestError
+  let deniedOk ← checkError (errorResponseJson systemType denyPurge) denyPurge
+  let genericOk ←
+    checkError (errorResponseJson systemType noRespondersError) noRespondersError
+  let (control, controlExchanges) ←
+    runPurgeStream (.ok (replyText purgeSuccessJson))
+  let controlOk :=
+    (match control with | .ok response => response.success && response.purged == 7 | _ => false) &&
+      controlExchanges.length == 1
+  check name
+    (sealedOk && streamMissingOk && badRequestOk && deniedOk && genericOk && controlOk)
+    s!"sealed {sealedOk}, stream missing {streamMissingOk}, \
+      bad request {badRequestOk}, denied {deniedOk}, generic {genericOk}, \
+      control {controlOk} ({describePurgeResult control})"
+
+/-- A `seq` combined with a `keep` and a stream name that is not one subject
+token are refused with `.invalidRequest` before any exchange, while a valid
+purge on the same counting host makes exactly one exchange in the same run. -/
+def purgeStreamInvalidRequest : IO Result := do
+  let name :=
+    "purgeStream refuses seq with keep and a non-token stream before any exchange"
+  let requests ← IO.mkRef 0
+  let host : Client.Host String :=
+    { request := fun _ => do
+        requests.modify (fun count => count + 1)
+        return .ok (.ok (replyText purgeSuccessJson)) }
+  let client : Client String := { host := host }
+  let both ← Client.purgeStream client "ORDERS" (seq := some 3) (keep := some 1)
+  let badStream ← Client.purgeStream client "OR.DERS" (seq := some 3)
+  let countAfterInvalid ← requests.get
+  let control ← Client.purgeStream client "ORDERS" (seq := some 3)
+  let countAfterControl ← requests.get
+  let invalidOk :=
+    (match both with | .error (.invalidRequest _) => true | _ => false) &&
+      (match badStream with | .error (.invalidRequest _) => true | _ => false)
+  let controlOk :=
+    match control with
+    | .ok response => response.success && response.purged == 7
+    | _ => false
+  check name
+    (invalidOk && countAfterInvalid == 0 && controlOk && countAfterControl == 1)
+    s!"seq with keep {describePurgeResult both}, \
+      bad stream {describePurgeResult badStream}, \
+      invalid exchanges {countAfterInvalid}, control {describePurgeResult control}, \
+      control exchanges {countAfterControl}"
+
+/-- A non-JSON reply, a wrong success type, a missing `purged` member and a
+non-UTF-8 reply are `.malformed`, a settled request without an answer is
+`.request` and a transport failure is `.transport`, while the same client
+returns a response from a valid reply in the same run. -/
+def purgeStreamMalformedAndSeparation : IO Result := do
+  let name :=
+    "purgeStream reports malformed replies and keeps request and transport errors distinct"
+  let (notJson, notJsonExchanges) ←
+    runPurgeStream (.ok (replyText "not json"))
+  let (wrongType, wrongTypeExchanges) ←
+    runPurgeStream (.ok (replyText
+      ("{\"type\":\"io.nats.jetstream.api.v1.stream_delete_response\"," ++
+        "\"success\":true,\"purged\":1}")))
+  let (missingPurged, missingExchanges) ←
+    runPurgeStream (.ok (replyText ("{\"type\":\"" ++ purgeType ++ "\",\"success\":true}")))
+  let (notUtf8, notUtf8Exchanges) ←
+    runPurgeStream (.ok (replyBytes (ByteArray.mk #[0xFF, 0xFE])))
+  let (requestResult, requestExchanges) ← runPurgeStream (.error .timeout)
+  let transportExchanges ← IO.mkRef ([] : List Client.Exchange)
+  let transportClient : Client String :=
+    { host := transportHost transportExchanges "socket closed" }
+  let transportResult ← Client.purgeStream transportClient "ORDERS" (seq := some 3)
+  let transportRecorded ← transportExchanges.get
+  let (control, controlExchanges) ←
+    runPurgeStream (.ok (replyText purgeSuccessJson))
+  let malformedOk :=
+    (match notJson with | .error (.malformed _) => true | _ => false) &&
+      notJsonExchanges.length == 1 &&
+      (match wrongType with | .error (.malformed _) => true | _ => false) &&
+      wrongTypeExchanges.length == 1 &&
+      (match missingPurged with | .error (.malformed _) => true | _ => false) &&
+      missingExchanges.length == 1 &&
+      (match notUtf8 with | .error (.malformed _) => true | _ => false) &&
+      notUtf8Exchanges.length == 1
+  let separationOk :=
+    (match requestResult with
+     | .error (.request .timeout) => true
+     | _ => false) &&
+      requestExchanges.length == 1 &&
+      (match transportResult with
+       | .error (.transport "socket closed") => true
+       | _ => false) &&
+      transportRecorded.length == 1
+  let controlOk :=
+    (match control with | .ok response => response.success && response.purged == 7 | _ => false) &&
+      controlExchanges.length == 1
+  check name (malformedOk && separationOk && controlOk)
+    s!"not json {describePurgeResult notJson}, wrong type {describePurgeResult wrongType}, \
+      missing purged {describePurgeResult missingPurged}, \
+      not UTF-8 {describePurgeResult notUtf8}, \
+      request {describePurgeResult requestResult}, \
+      transport {describePurgeResult transportResult}, \
+      control {describePurgeResult control}"
+
+/-- Every administration client message-access and stream-purge check. -/
 def run : IO (List Result) := do
   let getSuccess ← getMessageSuccess
   let getBodies ← getMessageSelectorBodies
@@ -523,8 +752,14 @@ def run : IO (List Result) := do
   let deleteErrors ← deleteMessageApiErrors
   let deleteMalformed ← deleteMessageMalformed
   let deleteSeparation ← deleteMessageRequestAndTransport
+  let purgeSuccess ← purgeStreamSuccess
+  let purgeNotDeleted ← purgeStreamNotDeleted
+  let purgeErrors ← purgeStreamApiErrors
+  let purgeInvalid ← purgeStreamInvalidRequest
+  let purgeMalformed ← purgeStreamMalformedAndSeparation
   return [getSuccess, getBodies, getInvalid, getErrors, getMalformed,
     getSeparation, deleteSuccess, deleteInvalid, deleteNotDeleted, deleteErrors,
-    deleteMalformed, deleteSeparation]
+    deleteMalformed, deleteSeparation, purgeSuccess, purgeNotDeleted, purgeErrors,
+    purgeInvalid, purgeMalformed]
 
 end NatsTest.JetStream.Admin

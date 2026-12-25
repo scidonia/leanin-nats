@@ -1,7 +1,7 @@
 /-
   The JetStream administration client: stream and consumer create, info,
-  update, delete, list and names, and stream-message get and delete, over a
-  transport-neutral host of bounded request/reply exchanges.
+  update, delete, purge, list and names, and stream-message get and delete,
+  over a transport-neutral host of bounded request/reply exchanges.
 
   The module is transport-neutral.  A `Host` supplies one bounded callback that
   performs a request/reply exchange — subject, payload, timeout — and returns
@@ -89,8 +89,8 @@ namespace Client
 
 The cases stay distinct so a caller can tell a refused input from a transport
 failure, a request that settled without an answer, a reply this layer cannot
-decode, and a server refusal.  `notDeleted` is a delete response that answered
-`success: false`, which is not a deletion. -/
+decode, and a server refusal.  `notDeleted` is a delete or purge response that
+answered `success: false`, which is not a deletion or a purge. -/
 inductive Error (transportError : Type) where
   /-- An input or a name could not be made into a checked request. -/
   | invalidRequest (message : String)
@@ -102,7 +102,7 @@ inductive Error (transportError : Type) where
   | malformed (message : String)
   /-- The server refused the request. -/
   | apiError (error : ApiError)
-  /-- The server answered a delete with `success: false`. -/
+  /-- The server answered a delete or purge with `success: false`. -/
   | notDeleted (message : String)
 
 /-- The settled exchange results before an operation classifies them. -/
@@ -249,6 +249,37 @@ def deleteStream (client : Client transportError) (stream : String) :
         else
           return .error (.notDeleted
             s!"the server reported success=false deleting stream {repr stream}")
+
+/-- Purge a stream and return the broker's purge response.
+
+The exchange is one `$JS.API.STREAM.PURGE.{stream}` request whose body carries
+only the `seq`, `filter` and `keep` members the caller set, so a request with
+no options is the empty object the server treats as a full purge.  A `seq`
+combined with a `keep` is refused as `invalidRequest` before anything is sent,
+because the server refuses a request carrying both bounds.  A response carrying
+`success: false` without an `error` member is `notDeleted`, naming the stream,
+never a successful purge; a server refusal is `apiError` with the whole
+`ApiError`. -/
+def purgeStream (client : Client transportError) (stream : String)
+    (seq : Option UInt64 := none) (filter : Option String := none)
+    (keep : Option UInt64 := none) :
+    IO (Except (Error transportError) Api.Stream.StreamPurgeResponse) := do
+  match Api.Stream.StreamPurgeRequest.make? stream seq filter keep with
+  | .error message => return .error (.invalidRequest message)
+  | .ok request =>
+    match ← requestJson client "the stream purge response" request.subject
+        (Api.Stream.StreamPurgeRequest.body request) with
+    | .error error => return .error error
+    | .ok json =>
+      match Api.Stream.PurgeResult.ofJson? json with
+      | .error message => return .error (.malformed message)
+      | .ok (.error apiError) => return .error (.apiError apiError)
+      | .ok (.ok response) =>
+        if response.success then
+          return .ok response
+        else
+          return .error (.notDeleted
+            s!"the server reported success=false purging stream {repr stream}")
 
 /-- One page of the stream listing. -/
 private def streamListPage (client : Client transportError)
