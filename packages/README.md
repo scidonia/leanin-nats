@@ -193,9 +193,10 @@ with JetStream enabled and a temporary store, and a purge failure (JO2) over a
 caller-supplied fake broker, with no broker process and no port
 (`examples/jetstream-object/README.md`);
 `examples/jetstream-admin/` supplies the LeanIn host for the core administration
-client and three contracts (AD1–AD3) over a stream lifecycle, a consumer
-lifecycle and the list/names pages, each against an isolated `nats-server`
-v2.15.3 with JetStream enabled (`examples/jetstream-admin/README.md`);
+client and six contracts (AD1–AD6) over a stream lifecycle, a consumer
+lifecycle, the list/names pages, stream and consumer configuration breadth and
+direct get, each against an isolated `nats-server` v2.15.3 with JetStream
+enabled (`examples/jetstream-admin/README.md`);
 `examples/jetstream-service/` supplies the caller and the two workers that run
 the service binding's push and pull modes over the LeanIn transport, with four
 real-broker scenarios (JS1 push completion and acknowledgement, JS2 pull bounded
@@ -315,8 +316,8 @@ JetStream echo builds, the JetStream echo's three live scenarios (the round
 trip, terminal malformed work, and a failed echo publication recovered by
 redelivery), the JetStream KV example's ten contracts (KV1–KV10), the object
 example's eight (JO1 and JO3–JO8 against an isolated broker, JO2 over a
-caller-supplied fake), the administration example's build and three contracts
-(AD1–AD3), the service example's build and four live scenarios (JS1 push
+caller-supplied fake), the administration example's build and six contracts
+(AD1–AD6), the service example's build and four live scenarios (JS1 push
 completion and acknowledgement, JS2 pull bounded window, JS3 failed-handler
 redelivery, JS4 pull failure exit), the queue, push-window, service-micro and
 dead-letter examples' builds and their thirteen live steps (JQ1; PW1 and

@@ -23,7 +23,7 @@ auth-nkey live script, the echo and JetStream echo builds, the JetStream echo's
 three live scenarios (JE1–JE3), the JetStream KV example's ten contracts
 (KV1–KV10), the object example's eight (JO1 and JO3–JO8 against an isolated
 broker, JO2 over a caller-supplied fake), the administration example's build and
-three contracts (AD1–AD3), the service example's build and four live scenarios
+six contracts (AD1–AD6), the service example's build and four live scenarios
 (JS1 push completion and acknowledgement, JS2 pull bounded window, JS3
 failed-handler redelivery, JS4 pull failure exit), the queue, push-window,
 service-micro and dead-letter examples' builds, and their thirteen live steps —

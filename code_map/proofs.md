@@ -308,19 +308,19 @@ these state one model's bookkeeping, one receive path's bound or one delivery
 engine's transition rather than a numbered behavioural invariant of the plain
 client. All six are registered at `Nats/JetStream/Invariants.lean:21-27` and each
 has a concrete witness beside it; the delivery theorem is also registered beside
-its model (`Nats/JetStream/Invariants/Delivery.lean:947-948`), so a build reports
+its model (`Nats/JetStream/Invariants/Delivery.lean:983-984`), so a build reports
 it twice while this list counts it once.
 
 | result | declaration | what it states | witness |
 | --- | --- | --- | --- |
-| well-formedness | `step_preserves_wellFormed` (`Nats/JetStream/Invariants/ConsumerWellFormed.lean:92`) | every `Consumer.step` preserves `State.wellFormed`, so no two pending deliveries share a stream sequence after any delivery, acknowledgement or policy transition | example `:129`: two pending sequences, an explicit acknowledgement of one, and the resulting one-record state still well formed |
+| well-formedness | `step_preserves_wellFormed` (`Nats/JetStream/Invariants/ConsumerWellFormed.lean:92`) | every `Consumer.step` preserves `State.wellFormed`, so no two pending deliveries share a stream sequence after any delivery, acknowledgement or policy transition | example `:137`: two pending sequences, an explicit acknowledgement of one, and the resulting one-record state still well formed |
 | explicit settlement | `explicit_ack_membership_iff` (`ConsumerAck.lean:35`) | under `explicit`, the post-state pending list holds exactly the pre-state records whose stream sequence differs from the acknowledged one | example `:100`: sequences 1 and 2 pending, acknowledgement of 1 leaves only the original sequence-2 record |
 | cumulative settlement | `all_ack_membership_iff` (`ConsumerAck.lean:56`) | under `all`, the post-state pending list holds exactly the pre-state records whose stream sequence is strictly later than the acknowledged one | example `:127`: sequences 1–3 pending, acknowledgement of 2 leaves only the original sequence-3 record |
 | redelivery refresh | `redelivery_replaces_one_pending_record` (`ConsumerRedelivery.lean:43`) | under `explicit`, a delivery for an already pending sequence refreshes that record, so the sequence occurs exactly once and the incoming record is pending afterwards | example `:110`: sequence 7 at delivery count 1 replaced by the same sequence at count 2 under a new acknowledgement subject |
 
-The statements quantify over `Consumer.step` (`Nats/JetStream/Consumer.lean:67`),
-`State` and `Delivery` (`:37`, `:27`) in the same module, not over a second model of
-the transition. `State.wellFormed` (`:44`) is
+The statements quantify over `Consumer.step` (`Nats/JetStream/Consumer.lean:70`),
+`State` and `Delivery` (`:39`, `:29`) in the same module, not over a second model of
+the transition. `State.wellFormed` (`:46`) is
 `(state.ackPending.map Delivery.streamSeq).Nodup`. All four rest only on axioms
 within the gate's allowlist `{propext, Classical.choice, Quot.sound}`: the proofs use
 `propext` and `Quot.sound` (`all_ack_membership_iff` uses only `propext`), and none
@@ -361,11 +361,11 @@ rather than in the consumer's result modules:
 
 | result | declaration | what it states | witness |
 | --- | --- | --- | --- |
-| invariant and exact settlements | `Delivery.step_preserves_delivery_invariant_and_exact_settlements_advance_floor` (`Nats/JetStream/Invariants/Delivery.lean:778`) | one `Event` preserves `State.wellFormed`; under `AckPolicy.none` the state is unchanged; an `explicit` or `all` acknowledgement, a `term`, and max-deliver exhaustion settle their addressed delivery and advance the floor over the ordered prefix of delivered sequences no longer pending, while a negative or working acknowledgement leaves the floor and frontier in place | example `:1069`: an acknowledgement, a term and an exhaustion each settle sequence 11, advance the floor to it and leave the sequence-12 frontier entry; an `all` acknowledgement settles only sequence 12 and keeps the floor behind pending sequence 11 |
+| invariant and exact settlements | `Delivery.step_preserves_delivery_invariant_and_exact_settlements_advance_floor` (`Nats/JetStream/Invariants/Delivery.lean:778`) | one `Event` preserves `State.wellFormed`; under `AckPolicy.none` the state is unchanged; an `explicit` or `all` acknowledgement, a `term`, and max-deliver exhaustion settle their addressed delivery and advance the floor over the ordered prefix of delivered sequences no longer pending, while a negative or working acknowledgement leaves the floor and frontier in place | example `:1105`: an acknowledgement, a term and an exhaustion each settle sequence 11, advance the floor to it and leave the sequence-12 frontier entry; an `all` acknowledgement settles only sequence 12 and keeps the floor behind pending sequence 11 |
 
-The statement quantifies over `Delivery.step` (`Nats/JetStream/Delivery.lean:310`)
-and that module's `State` (`:101`) and `Event`, not over a second model of the
-transition. `State.wellFormed` (`:119`) is the pending-set invariant: distinct pending
+The statement quantifies over `Delivery.step` (`Nats/JetStream/Delivery.lean:312`)
+and that module's `State` (`:103`) and `Event`, not over a second model of the
+transition. `State.wellFormed` (`:121`) is the pending-set invariant: distinct pending
 stream sequences, a finite `maxAckPending` bound, a strictly increasing frontier
 above the floor, every pending sequence in the frontier, and a pending head when the
 frontier is nonempty. The theorem is gated with the other five at
@@ -524,7 +524,7 @@ build, so they do not change the 164. The service gate's 38 are the
 thirteen service results above plus its fifteen wildcard-routing, six subject and four
 wildcard-cover names. The JetStream gate's 6 are the four consumer results above, the
 fetch receive bound and the delivery-engine result; the delivery theorem is also
-audited beside its model (`Nats/JetStream/Invariants/Delivery.lean:947-948`), so a
+audited beside its model (`Nats/JetStream/Invariants/Delivery.lean:983-984`), so a
 build reports it twice while the 164 counts it once. The wildcard-routing names are
 served by the LeanIn transport's
 `Nats.Transport.LeanIn.Service.startWildcard`; the cover results remain unserved,
@@ -565,9 +565,9 @@ C31's other half is structural: the three separate sample-assertion modules are 
 and the suite is one entry point over one harness. `NatsTest/Main.lean:8-16` imports
 the eight check groups — wire, `INFO`, auth, the machine, the client model, JetStream,
 the JWT handshake and the service model — and `NatsTest/Main.lean:21-28` runs them.
-`NatsTest.JetStream` imports seventeen check modules — sixteen that run and the
-compile-only umbrella (`NatsTest/JetStream.lean:7-23`) — and its `run` calls each
-run module's checks (`:28-47`); the client model is six modules under
+`NatsTest.JetStream` imports nineteen check modules — eighteen that run and the
+compile-only umbrella (`NatsTest/JetStream.lean:7-25`) — and its `run` calls each
+run module's checks (`:30-51`); the client model is six modules under
 `NatsTest.Client`.
 
 ## The fixed `INFO` object and the credentials payload (C35–C36)
