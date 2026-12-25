@@ -28,14 +28,30 @@
   misplaced `>`, non-whole wildcards, non-key characters) through the same
   predicate and mapper; the watch target check maps key, pattern and bucket
   targets for two buckets and pins the refusal of malformed patterns and keys.
+
+  The bucket-purge checks pin the exact `$JS.API.STREAM.PURGE.KV_<bucket>`
+  subject, `$KV.<bucket>.>` filter and `{"filter":"$KV.<bucket>.>"}` body for
+  two buckets while refusing names that are not single stream tokens, and drive
+  the response decoder through `success: true` (`.ok purged`), `success: false`
+  (`.notPurged purged`), a present `error` with its whole `ApiError` whatever
+  the `type` says, and wrong-typed, missing or malformed members and types.
+  The client check drives `Client.purgeBucket` over deterministic fake
+  `Client.Host String` values: the invalid-name refusal makes zero exchanges,
+  the successful purge makes exactly one exchange carrying the exact subject,
+  body, no header block and the client deadline and returns the server's
+  count, and `notPurged`, `apiError`, `malformed`, `request` and `transport`
+  each stay their own typed outcome.
 -/
 import Nats.JetStream.Kv
+import Nats.JetStream.Kv.Client
+import Nats.JetStream.Kv.Purge
 import Nats.JetStream.Kv.Watch
 import NatsTest.Harness
 
 namespace NatsTest.JetStream.Kv
 
 open NatsTest
+open Lean
 open Nats
 open Nats.Wire
 open Nats.Headers
@@ -469,6 +485,282 @@ def watchTargetPattern : IO Result :=
     s!"mapping failures {repr mappingFailures}, refusals ok {refusalsOk}, \
       exact pattern matches key {exactPatternMatchesKey}"
 
+/-! ## Bucket purge -/
+
+/-- A bucket maps to `$JS.API.STREAM.PURGE.KV_<bucket>` with the
+`$KV.<bucket>.>` filter and the `{"filter":"$KV.<bucket>.>"}` body for two
+buckets whose names differ; a bucket whose stream name is not a single subject
+token is refused with a message naming the stream-name requirement. -/
+def bucketPurgeRequest : IO Result :=
+  let name :=
+    "a bucket purge requests STREAM.PURGE on KV_<bucket> with the bucket subject filter body"
+  let orders : Except String BucketPurgeRequest := BucketPurgeRequest.make? "orders"
+  let events : Except String BucketPurgeRequest := BucketPurgeRequest.make? "events"
+  let ordersOk :=
+    match orders with
+    | .error _ => false
+    | .ok request =>
+      request.subject == "$JS.API.STREAM.PURGE.KV_orders" &&
+        request.filter == "$KV.orders.>" &&
+        request.body.compress == "{\"filter\":\"$KV.orders.>\"}" &&
+        (request.body.getObjVal? "filter").toOption == some (Json.str "$KV.orders.>")
+  let eventsOk :=
+    match events with
+    | .error _ => false
+    | .ok request =>
+      request.subject == "$JS.API.STREAM.PURGE.KV_events" &&
+        request.filter == "$KV.events.>" &&
+        request.body.compress == "{\"filter\":\"$KV.events.>\"}" &&
+        (request.body.getObjVal? "filter").toOption == some (Json.str "$KV.events.>")
+  let refused : List String :=
+    [ "bad.bucket", "bad bucket", "a*b", "a>b", "a\nb", "a\tb" ]
+  let refusalFailures := refused.filterMap fun bucket =>
+    match BucketPurgeRequest.make? bucket with
+    | .error message =>
+      if message.contains "stream name" then none
+      else some s!"{repr bucket} refused with unrelated message: {message}"
+    | .ok request => some s!"{repr bucket} accepted as {repr request}"
+  check name
+    (ordersOk && eventsOk && refusalFailures.isEmpty)
+    s!"orders {repr orders}, events {repr events}, \
+      refusal failures {repr refusalFailures}, orders ok {ordersOk}, \
+      events ok {eventsOk}"
+
+/-- The API error a generic `system_response` carries. -/
+private def purgeNoResponders : ApiError :=
+  { code := 503, err_code := some 10039, description := some "no responders" }
+
+/-- The API error a purge of a missing stream carries. -/
+private def purgeStreamNotFound : ApiError :=
+  { code := 404, err_code := some 10059, description := some "stream not found" }
+
+/-- A stream-purge response decodes its `type`, `success` and `purged` into the
+distinct `.ok` and `.notPurged` outcomes, and a present `error` decides the
+outcome with its whole `ApiError` whatever the `type` says; missing or
+wrong-typed members, a wrong or non-string `type`, malformed JSON and a
+non-object document are refused. -/
+def bucketPurgeResult : IO Result :=
+  let name :=
+    "a stream purge response decodes ok and notPurged and keeps an error whole, refusing malformed shapes"
+  let responseType := "io.nats.jetstream.api.v1.stream_purge_response"
+  let okJson :=
+    "{\"type\":\"" ++ responseType ++ "\",\"success\":true,\"purged\":7}"
+  let zeroJson :=
+    "{\"type\":\"" ++ responseType ++ "\",\"success\":true,\"purged\":0}"
+  let notPurgedJson :=
+    "{\"type\":\"" ++ responseType ++ "\",\"success\":false,\"purged\":3}"
+  let genericErrorJson :=
+    "{\"type\":\"io.nats.jetstream.api.v1.system_response\"," ++
+    "\"error\":{\"code\":503,\"err_code\":10039,\"description\":\"no responders\"}}"
+  let ownTypeErrorJson :=
+    "{\"type\":\"" ++ responseType ++ "\",\"success\":false,\"purged\":5," ++
+    "\"error\":{\"code\":404,\"err_code\":10059,\"description\":\"stream not found\"}}"
+  let classified : List (String × BucketPurgeResult) :=
+    [ (okJson, .ok 7)
+    , (zeroJson, .ok 0)
+    , (notPurgedJson, .notPurged 3)
+    , (genericErrorJson, .error purgeNoResponders)
+    , (ownTypeErrorJson, .error purgeStreamNotFound) ]
+  let classificationFailures := classified.filterMap fun (json, expected) =>
+    match BucketPurgeResult.ofJsonString? json with
+    | .ok actual =>
+      if actual == expected then none
+      else some s!"{json} -> {repr actual}, expected {repr expected}"
+    | .error message => some s!"{json} refused: {message}"
+  let malformed : List String :=
+    [ "not json"
+    , "[]"
+    , "null"
+    , "{\"success\":true,\"purged\":1}"
+    , "{\"type\":42,\"success\":true,\"purged\":1}"
+    , "{\"type\":42,\"error\":{\"code\":503,\"description\":\"no responders\"}}"
+    , "{\"error\":{\"code\":503,\"description\":\"no responders\"}}"
+    , "{\"type\":\"" ++ responseType ++ "\",\"purged\":1}"
+    , "{\"type\":\"" ++ responseType ++ "\",\"success\":\"yes\",\"purged\":1}"
+    , "{\"type\":\"" ++ responseType ++ "\",\"success\":true}"
+    , "{\"type\":\"" ++ responseType ++ "\",\"success\":true,\"purged\":-1}"
+    , "{\"type\":\"" ++ responseType ++ "\",\"success\":true,\"purged\":\"1\"}"
+    , "{\"type\":\"" ++ responseType ++ "\",\"success\":true,\"purged\":true}"
+    , "{\"type\":\"" ++ responseType ++ "\",\"success\":true,\"purged\":1,\"error\":42}"
+    , "{\"type\":\"io.nats.jetstream.api.v1.stream_delete_response\",\"success\":true,\"purged\":1}"
+    , "{\"type\":\"" ++ responseType ++ "\",\"success\":true,\"purged\":1" ]
+  let malformedFailures := malformed.filterMap fun json =>
+    match BucketPurgeResult.ofJsonString? json with
+    | .error _ => none
+    | .ok actual => some s!"{json} decoded as {repr actual}"
+  let control :=
+    match BucketPurgeResult.ofJsonString? okJson with
+    | .ok actual => actual == .ok 7
+    | .error _ => false
+  check name
+    (classificationFailures.isEmpty && malformedFailures.isEmpty && control)
+    s!"classification failures {repr classificationFailures}, \
+      malformed failures {repr malformedFailures}, control {control}"
+
+/-- A reply message carrying `text` as its payload; the fake host observes no
+subject other than the exchange's own. -/
+private def purgeReplyMessage (text : String) : Nats.Msg :=
+  { subject := viewOfString "reply", payload := viewOfString text }
+
+/-- A fake host that records each exchange and answers a fixed request result. -/
+private def purgeScriptedHost (exchanges : IO.Ref (List Client.Exchange))
+    (answer : Nats.RequestResult) : Client.Host String :=
+  { request := fun exchange => do
+      exchanges.modify (fun recorded => recorded ++ [exchange])
+      return .ok answer
+    pullBatch := fun _ _ _ _ =>
+      return .error "unexpected pull" }
+
+/-- A fake host that records each exchange and fails it at the transport. -/
+private def purgeTransportHost (exchanges : IO.Ref (List Client.Exchange))
+    (error : String) : Client.Host String :=
+  { request := fun exchange => do
+      exchanges.modify (fun recorded => recorded ++ [exchange])
+      return .error error
+    pullBatch := fun _ _ _ _ =>
+      return .error "unexpected pull" }
+
+/-- The outcome of one `Client.purgeBucket` in words, for a failure detail. -/
+private def describePurgeBucketResult :
+    Except (Client.PurgeBucketError String) Nat → String
+  | .ok purged => s!"ok {purged}"
+  | .error (.invalidRequest message) => s!"invalidRequest ({message})"
+  | .error (.request error) => s!"request ({repr error})"
+  | .error (.transport error) => s!"transport ({repr error})"
+  | .error (.malformed message) => s!"malformed ({message})"
+  | .error (.apiError error) => s!"apiError ({repr error})"
+  | .error (.notPurged purged message) =>
+    s!"notPurged {purged} ({message})"
+
+/-- Run one `Client.purgeBucket` over a scripted fake host and return the
+outcome together with the exchanges it made. -/
+private def runPurgeBucket (answer : Nats.RequestResult) :
+    IO (Except (Client.PurgeBucketError String) Nat × List Client.Exchange) := do
+  let exchanges ← IO.mkRef ([] : List Client.Exchange)
+  let client : Client String := { host := purgeScriptedHost exchanges answer }
+  let result ← Client.purgeBucket client "orders"
+  let recorded ← exchanges.get
+  pure (result, recorded)
+
+/-- `Client.purgeBucket` sends one exchange on `$JS.API.STREAM.PURGE.KV_<bucket>`
+with the filter body and no headers, returns the server's count on `.ok`, makes
+zero exchanges for an invalid bucket name, and keeps `.notPurged`, `.apiError`,
+`.malformed`, `.request` and `.transport` as distinct typed outcomes, one
+exchange each. -/
+def purgeBucketClient : IO Result := do
+  let name :=
+    "purgeBucket sends the filter request and keeps ok, notPurged, apiError, malformed, request and transport distinct"
+  let responseType := "io.nats.jetstream.api.v1.stream_purge_response"
+  -- An invalid bucket name makes no exchange at all.
+  let requests ← IO.mkRef 0
+  let countingHost : Client.Host String :=
+    { request := fun _ => do
+        requests.modify (fun count => count + 1)
+        return .error "unexpected request"
+      pullBatch := fun _ _ _ _ =>
+        return .error "unexpected pull" }
+  let countingClient : Client String := { host := countingHost }
+  let firstInvalid ← Client.purgeBucket countingClient "bad.bucket"
+  let secondInvalid ← Client.purgeBucket countingClient "bad bucket"
+  let invalidOk :=
+    (match firstInvalid with
+     | .error (.invalidRequest _) => true
+     | _ => false) &&
+      (match secondInvalid with
+       | .error (.invalidRequest _) => true
+       | _ => false)
+  let invalidCount ← requests.get
+  let invalidOk := invalidOk && invalidCount == 0
+  -- A successful purge is one exchange with the exact subject, body, no
+  -- headers and the client's deadline, returning the server's count.
+  let exchanges ← IO.mkRef ([] : List Client.Exchange)
+  let okText :=
+    "{\"type\":\"" ++ responseType ++ "\",\"success\":true,\"purged\":4}"
+  let okClient : Client String :=
+    { host := purgeScriptedHost exchanges (.ok (purgeReplyMessage okText))
+      timeoutMs := 1234 }
+  let okResult ← Client.purgeBucket okClient "orders"
+  let okOutcome :=
+    match okResult with
+    | .ok 4 => true
+    | _ => false
+  let recorded ← exchanges.get
+  let exchangeOk :=
+    match recorded with
+    | [exchange] =>
+      exchange.subject == "$JS.API.STREAM.PURGE.KV_orders" &&
+        exchange.timeoutMs == 1234 &&
+        exchange.headers == none &&
+        String.fromUTF8? exchange.payload ==
+          some "{\"filter\":\"$KV.orders.>\"}"
+    | _ => false
+  let okOk := okOutcome && exchangeOk
+  -- success: false is a typed failure carrying the reported count.
+  let notPurgedText :=
+    "{\"type\":\"" ++ responseType ++ "\",\"success\":false,\"purged\":2}"
+  let (notPurgedResult, notPurgedExchanges) ←
+    runPurgeBucket (.ok (purgeReplyMessage notPurgedText))
+  let notPurgedOk :=
+    match notPurgedResult with
+    | .error (.notPurged 2 message) =>
+      message.contains "success false" && notPurgedExchanges.length == 1
+    | _ => false
+  -- A server refusal keeps its whole ApiError.
+  let apiErrorText :=
+    "{\"type\":\"" ++ responseType ++ "\"," ++
+    "\"error\":{\"code\":404,\"err_code\":10059,\"description\":\"stream not found\"}}"
+  let (apiErrorResult, apiErrorExchanges) ←
+    runPurgeBucket (.ok (purgeReplyMessage apiErrorText))
+  let apiErrorOk :=
+    match apiErrorResult with
+    | .error (.apiError error) =>
+      error == purgeStreamNotFound && apiErrorExchanges.length == 1
+    | _ => false
+  -- Malformed JSON and a wrong success type are malformed replies.
+  let (malformedJsonResult, malformedJsonExchanges) ←
+    runPurgeBucket (.ok (purgeReplyMessage "not json"))
+  let (wrongTypeResult, wrongTypeExchanges) ←
+    runPurgeBucket (.ok (purgeReplyMessage
+      ("{\"type\":\"io.nats.jetstream.api.v1.stream_delete_response\"," ++
+      "\"success\":true,\"purged\":1}")))
+  let malformedOk :=
+    (match malformedJsonResult with
+     | .error (.malformed _) => true
+     | _ => false) &&
+      malformedJsonExchanges.length == 1 &&
+      (match wrongTypeResult with
+       | .error (.malformed _) => true
+       | _ => false) &&
+      wrongTypeExchanges.length == 1
+  -- A request settlement without an answer is `.request`.
+  let (requestResult, requestExchanges) ← runPurgeBucket (.error .timeout)
+  let requestOk :=
+    match requestResult with
+    | .error (.request .timeout) => requestExchanges.length == 1
+    | _ => false
+  -- A transport failure is `.transport`.
+  let transportExchanges ← IO.mkRef ([] : List Client.Exchange)
+  let transportClient : Client String :=
+    { host := purgeTransportHost transportExchanges "socket closed" }
+  let transportResult ← Client.purgeBucket transportClient "orders"
+  let transportRecorded ← transportExchanges.get
+  let transportOk :=
+    (match transportResult with
+     | .error (.transport "socket closed") => true
+     | _ => false) &&
+      transportRecorded.length == 1
+  check name
+    (invalidOk && okOk && notPurgedOk && apiErrorOk && malformedOk &&
+      requestOk && transportOk)
+    s!"invalid {invalidOk} (count {invalidCount}), ok {okOk} (outcome \
+      {okOutcome}, exchange {exchangeOk}, recorded count {recorded.length}), \
+      notPurged {notPurgedOk} ({describePurgeBucketResult notPurgedResult}), \
+      apiError {apiErrorOk} ({describePurgeBucketResult apiErrorResult}), \
+      malformed {malformedOk} ({describePurgeBucketResult malformedJsonResult}, \
+      {describePurgeBucketResult wrongTypeResult}), request {requestOk} \
+      ({describePurgeBucketResult requestResult}), transport {transportOk} \
+      ({describePurgeBucketResult transportResult})"
+
 /-- Every KV check. -/
 def run : IO (List Result) := do
   let keyGrammarCheck ← keyGrammar
@@ -483,9 +775,13 @@ def run : IO (List Result) := do
   let mutationHeadersWithTtlCheck ← mutationHeadersWithTtl
   let wildcardFilterCheck ← wildcardFilterGrammar
   let watchTargetPatternCheck ← watchTargetPattern
+  let bucketPurgeRequestCheck ← bucketPurgeRequest
+  let bucketPurgeResultCheck ← bucketPurgeResult
+  let purgeBucketClientCheck ← purgeBucketClient
   return [keyGrammarCheck, bucketMappingCheck, createCheck, updateCheck,
     deleteCheck, purgeCheck, mutationSubjectCheck, ttlWireCheck,
     putHeadersCheck, mutationHeadersWithTtlCheck, wildcardFilterCheck,
-    watchTargetPatternCheck]
+    watchTargetPatternCheck, bucketPurgeRequestCheck, bucketPurgeResultCheck,
+    purgeBucketClientCheck]
 
 end NatsTest.JetStream.Kv

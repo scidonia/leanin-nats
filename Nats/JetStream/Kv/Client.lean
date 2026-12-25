@@ -31,6 +31,10 @@
     decides the outcome;
   * a purge is a publish carrying `KV-Operation: PURGE` and `Nats-Rollup: sub`,
     so the stream keeps only the purge marker under the key;
+  * a bucket purge is one `$JS.API.STREAM.PURGE.KV_<bucket>` request carrying
+    the bucket's `$KV.<bucket>.>` subject filter, which removes every stored
+    message under the bucket, including delete and purge markers, while the
+    stream, its configuration and its consumers remain;
   * history reads a key's retained revisions through a caller-named ephemeral
     pull consumer, bounded by the consumer's `num_pending` at its info
     response, one no-wait single-message pull per revision;
@@ -59,8 +63,8 @@
   pull.  The client owns the sequencing and the classification; a transport
   adapter owns the socket and the connection lifecycle.
 
-  Every write, read, bucket create, bucket delete and consumer administration
-  request is exactly one host exchange; a bucket info is a bounded sequence of
+  Every write, read, bucket create, bucket delete, bucket purge and consumer
+  administration request is exactly one host exchange; a bucket info is a bounded sequence of
   filtered, offset-paged info requests, and a bucket update is one info read
   followed by one update request.  There is no retry, no other implicit read
   before a write, and no fallback route.  A history is a bounded sequence of
@@ -84,6 +88,7 @@ import Nats.JetStream.Fetch
 import Nats.JetStream.Get
 import Nats.JetStream.Ack
 import Nats.JetStream.Kv
+import Nats.JetStream.Kv.Purge
 import Nats.JetStream.Kv.Watch
 
 namespace Nats
@@ -193,7 +198,9 @@ different absences: the first is the server's `(404, 10037)` answer, and the
 second is the stored `KV-Operation` marker the get actually returned.  A
 delete keeps the key's history under a `DEL` tombstone, and a purge removes
 the key's older revisions and leaves only its `PURGE` marker; neither tombstone
-is a value, so both are reported as `deleted`. -/
+is a value, so both are reported as `deleted`.  A bucket purge removes every
+message under the bucket, including both kinds of marker, so a key in a purged
+bucket reports `noMessage` rather than `deleted`. -/
 inductive Missing where
   /-- No message exists on the key's subject: the server's `(404, 10037)`. -/
   | noMessage (error : ApiError)
@@ -395,6 +402,28 @@ inductive DeleteBucketError (transportError : Type) where
   /-- The server answered the delete with `success: false`. -/
   | notDeleted (message : String)
 
+/-- Why a bucket purge produced no purged message count.
+
+A reply saying `success: false` is not a purge, so it is its own case carrying
+the count the server reported; a server refusal keeps its whole `ApiError`, and
+a malformed reply is not read as either.  A transport failure and a request
+failure each keep their own case, and an invalid bucket or stream name is
+refused before any exchange. -/
+inductive PurgeBucketError (transportError : Type) where
+  /-- The bucket name could not be made into a stream-purge subject. -/
+  | invalidRequest (message : String)
+  /-- The core's request settled without an answer. -/
+  | request (error : Nats.RequestError)
+  /-- The transport failed the exchange. -/
+  | transport (error : transportError)
+  /-- The reply was not a decodable stream-purge response. -/
+  | malformed (message : String)
+  /-- The server refused the stream purge. -/
+  | apiError (error : ApiError)
+  /-- The server answered the purge with `success: false`, reporting
+  `purged` messages, which is not a purge. -/
+  | notPurged (purged : Nat) (message : String)
+
 /-- The settled exchange results before an operation classifies them.
 
 This is private because it is the shared plumbing of the public outcome types,
@@ -439,6 +468,11 @@ private def toUpdateBucket : ExchangeError transportError → UpdateBucketError 
 
 /-- The exchange outcome as a bucket-delete outcome. -/
 private def toDeleteBucket : ExchangeError transportError → DeleteBucketError transportError
+  | .transport error => .transport error
+  | .request error => .request error
+
+/-- The exchange outcome as a bucket-purge outcome. -/
+private def toPurgeBucket : ExchangeError transportError → PurgeBucketError transportError
   | .transport error => .transport error
   | .request error => .request error
 
@@ -639,8 +673,11 @@ def compareAndUpdate (client : Client transportError) (bucket key : String)
 The exchange is one publish to the key's subject carrying `KV-Operation: DEL`
 and an empty payload.  The tombstone keeps the key's place in the subject and
 its history; a later get returns the tombstone, which this client reports as
-`GetError.missing` with `Missing.deleted`.  The acknowledgement is the
-successful deletion's storage confirmation. -/
+`GetError.missing` with `Missing.deleted`, and `keys` omits the key.  This is
+the delete half of the tombstone policy: the `DEL` marker stays as the key's
+latest message and in its history until a later put, a key purge or a bucket
+purge.  The acknowledgement is the successful deletion's storage
+confirmation. -/
 def delete (client : Client transportError) (bucket key : String) :
     IO (Except (MutationError transportError) Ack.PubAck) :=
   publishMutation client (.delete bucket key) ByteArray.empty
@@ -652,8 +689,10 @@ The exchange is one publish to the key's subject carrying
 asks the stream to remove the subject's earlier revisions, so the marker is the
 only message left under the key; a later get reports it as `GetError.missing`
 with `Missing.deleted` rather than as a value, and history lists it as the
-key's sole remaining revision with its `.purge` entry kind.  The
-acknowledgement is the purge's storage confirmation. -/
+key's sole remaining revision with its `.purge` entry kind.  This is the key
+purge half of the tombstone policy: the `PURGE` marker remains under the key,
+while a bucket purge removes it too.  The acknowledgement is the purge's
+storage confirmation. -/
 def purge (client : Client transportError) (bucket key : String) :
     IO (Except (MutationError transportError) Ack.PubAck) :=
   publishMutation client (.purge bucket key) ByteArray.empty
@@ -703,7 +742,9 @@ The exchange is one `$JS.API.STREAM.MSG.GET.KV_<bucket>` request with
 server's `(404, 10037)` no-message answer is `GetError.missing` with
 `Missing.noMessage`; a stored `KV-Operation: DEL` tombstone and a stored
 `KV-Operation: PURGE` marker are both `GetError.missing` with
-`Missing.deleted`, never a value.
+`Missing.deleted`, never a value.  After a bucket purge the markers are gone
+too, so a key that was deleted or key-purged before the bucket purge reads as
+`Missing.noMessage`, not `Missing.deleted`.
 `.streamNotFound`, `.badRequest` and any other API error keep their own cases
 with the whole `ApiError`.  Malformed headers/JSON, a request
 timeout/no-responders/closed outcome and a transport failure are their own
@@ -1092,6 +1133,48 @@ def deleteBucket (client : Client transportError) (bucket : String) :
             return .error (.notDeleted
               "the server answered the stream delete with success false")
 
+/-- Purge every stored message in a bucket and return the purged count.
+
+The exchange is one `$JS.API.STREAM.PURGE.KV_<bucket>` request whose body is
+`{"filter":"$KV.<bucket>.>"}`, so only the bucket's own subjects are purged.
+The server removes every stored message under the bucket, including `DEL`
+tombstones and `PURGE` markers, while the stream, its configuration and its
+consumers remain; the `purged` count the server reported is returned on
+success.
+
+This is the bucket-purge third of the tombstone policy: a key `delete` leaves
+its `DEL` marker as the latest message and in history, and a key `purge` rolls
+the key's older revisions up leaving only its `PURGE` marker; a bucket purge
+erases all of a bucket's messages and markers and leaves no per-key tombstone
+behind.  Afterward a key that was never written, deleted or key-purged reads
+the same way: `get` reports `Missing.noMessage` with the server's `(404,
+10037)`, `history` is empty, `keys` is empty, and a later put works.
+
+A reply with `success: false` is `PurgeBucketError.notPurged` carrying the
+reported count rather than a purge, a server refusal keeps the whole `ApiError`
+under `.apiError`, and a malformed reply, a request failure and a transport
+failure each keep their own case.  A bucket whose stream name is not a single
+subject token is `.invalidRequest` before any exchange. -/
+def purgeBucket (client : Client transportError) (bucket : String) :
+    IO (Except (PurgeBucketError transportError) Nat) := do
+  match BucketPurgeRequest.make? bucket with
+  | .error message => return .error (.invalidRequest message)
+  | .ok purgeRequest =>
+    match ← request client purgeRequest.subject
+        (BucketPurgeRequest.body purgeRequest).compress.toUTF8 none with
+    | .error error => return .error (ExchangeError.toPurgeBucket error)
+    | .ok message =>
+      match responseText "the stream purge response" message with
+      | .error text => return .error (.malformed text)
+      | .ok text =>
+        match BucketPurgeResult.ofJsonString? text with
+        | .error message => return .error (.malformed message)
+        | .ok (.error apiError) => return .error (.apiError apiError)
+        | .ok (.ok purged) => return .ok purged
+        | .ok (.notPurged purged) =>
+          return .error (.notPurged purged
+            "the server answered the stream purge with success false")
+
 /-! ## Consumer administration -/
 
 /-- Create the named ephemeral pull consumer a history read or a watch runs
@@ -1345,7 +1428,8 @@ consumer is the caller's named ephemeral pull consumer with a key filter and
 `deliver_policy: all`, so the info response's `num_pending` bounds the snapshot:
 later appends are not included, and the read stops at that count.  The entries
 are the key's revisions in broker delivery order, each typed as a put, delete
-or purge by its stored header.
+or purge by its stored header.  A bucket purge removes every stored message
+under the bucket, markers included, so a purged bucket's history is empty.
 
 A client-supplied consumer name is required: the administration API addresses
 named consumers and this client has no name generator or mutable identity
@@ -1463,7 +1547,8 @@ writes are outside this operation's guarantee.
 Each subject's latest retained operation decides whether the key is live: a
 `KV-Operation: DEL` tombstone and a `PURGE` marker both leave the key out, and a
 put under the same subject after either marker is a later sequence and makes
-the key live again.  The names are unique and their order is not promised.  The
+the key live again.  A bucket purge removes every retained message under the
+bucket, markers included, so a purged bucket has no keys.  The names are unique and their order is not promised.  The
 bucket prefix is removed and the rest is the key, so a dotted key keeps its
 suffix unchanged; a delivered subject outside the bucket's filter or carrying a
 suffix the key grammar refuses is `KeysError.read`.

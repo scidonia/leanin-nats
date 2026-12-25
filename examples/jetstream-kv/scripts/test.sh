@@ -15,6 +15,7 @@
 #   KV10               bucket info/counts, history/age update, storage refusal, delete: JetStreamKvKV10Contract.lean
 #   KV11               per-entry TTL readable then expiring to no-message; no-TTL control survives: JetStreamKvKV11Contract.lean
 #   KV12               pattern watches a.* and a.> deliver matching keys in stream order, exclude deeper/sibling keys: JetStreamKvKV12Contract.lean
+#   KV13               bucket purge returns stored count, erases markers, keeps stream/config/consumers: JetStreamKvKV13Contract.lean
 #
 # The broker is `nats-server -js` with a store directory under this run's
 # temporary directory, listening on a kernel-chosen loopback port.  The store
@@ -29,7 +30,7 @@
 #
 # Run from the flake's shell:
 #
-#   nix develop -c bash examples/jetstream-kv/scripts/test.sh [KV2|KV3|KV4|KV5|KV6|KV7|KV8|KV9|KV10|KV11|KV12]
+#   nix develop -c bash examples/jetstream-kv/scripts/test.sh [KV2|KV3|KV4|KV5|KV6|KV7|KV8|KV9|KV10|KV11|KV12|KV13]
 set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -49,8 +50,9 @@ case "$selector" in
   KV10) driver="JetStreamKvKV10Contract.lean"; target="jetstream-kv-kv10-contract" ;;
   KV11) driver="JetStreamKvKV11Contract.lean"; target="jetstream-kv-kv11-contract" ;;
   KV12) driver="JetStreamKvKV12Contract.lean"; target="jetstream-kv-kv12-contract" ;;
+  KV13) driver="JetStreamKvKV13Contract.lean"; target="jetstream-kv-kv13-contract" ;;
   *)
-    echo "unknown scenario selector '$selector': expected KV1, KV2, KV3, KV4, KV5, KV6, KV7, KV8, KV9, KV10, KV11 or KV12" >&2
+    echo "unknown scenario selector '$selector': expected KV1, KV2, KV3, KV4, KV5, KV6, KV7, KV8, KV9, KV10, KV11, KV12 or KV13" >&2
     exit 2
     ;;
 esac

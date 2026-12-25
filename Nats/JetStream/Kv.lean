@@ -26,11 +26,23 @@
   * A purge carries `KV-Operation: PURGE` and `Nats-Rollup: sub`, which removes
     the key's older revisions as well and keeps only the purge marker for the
     subject.
+  * A bucket purge is a filtered stream purge (`$JS.API.STREAM.PURGE.KV_<bucket>`
+    over `$KV.<bucket>.>`): it removes every stored message under the bucket,
+    including delete tombstones and purge markers, while the stream, its
+    configuration and its consumers remain.  It leaves no per-key marker, so
+    a key reads as never written rather than deleted.
   * A write may carry `Nats-TTL: <duration>` to give that stored message a
     per-entry time-to-live, when the bucket's stream permits it
     (`allow_msg_ttl`).  The duration is a Go-style positive duration with a
     one-second minimum; this layer encodes it in seconds, as a whole-second
     count or a decimal fraction.  A delete and a purge carry no TTL.
+
+  Those are the three tombstone policies: a delete keeps the key's `DEL`
+  marker as its latest message and in history, a key purge rolls the subject
+  up to its `PURGE` marker, and a bucket purge erases all of the bucket's
+  messages and markers.  The bucket-purge request and response model live in
+  `Nats.JetStream.Kv.Purge` and the operation is `Client.purgeBucket` in
+  `Nats.JetStream.Kv.Client`.
 
   The expected-sequence header is the JetStream optimistic-concurrency header;
   the operation header, the rollup and `Nats-TTL` are the KV layer's.  The
