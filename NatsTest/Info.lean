@@ -58,9 +58,9 @@ def skipsANestedDecoy : IO Result :=
     fun info => s!"{repr info}"
 
 def skipsAnArrayBeforeAKey : IO Result :=
-  expect "an array member is skipped whole, commas and braces inside it included"
+  expect "a known connect_urls array before max_payload is skipped over by the key scan, commas inside it included, and parsed as data"
     "{\"connect_urls\":[\"a:1\",\"b:2\"],\"max_payload\":7}"
-    (fun info => info.maxPayload == some 7)
+    (fun info => info.maxPayload == some 7 && info.connectUrls == some ["a:1", "b:2"])
     fun info => s!"{repr info}"
 
 def survivesAnEscapedQuote : IO Result :=
