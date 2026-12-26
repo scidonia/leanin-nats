@@ -39,7 +39,7 @@ two is bridged by witnesses and checks, not by a theorem.
 **Strict consumption, total splitter, refinement (C32–C34).** A successful `decode`
 leaves strictly fewer bytes than it read (`:324`). The size bound the view decoder
 returns with its own suffix is what makes the private splitter `takeFrames`
-(`Nats/Connection.lean:562`) a total definition and not a `partial` one.
+(`Nats/Connection.lean:732`) a total definition and not a `partial` one.
 `feed_refines_decoded_frames`
 (`:870`) says that for arbitrary bytes on a nonterminal connection, the frames `feed`
 applies are exactly the frames a `DecodeTrace` takes, that an unfinished suffix stays
@@ -274,10 +274,11 @@ the theorem state the property a reader had in mind.
 
 ## 2. What is checked
 
-568 checks are registered across nine groups and run by `nats-test`
-(`NatsTest/Main.lean:22-32`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
-(`NatsTest/Info.lean:113`), 66 credentials (`NatsTest/Auth.lean:694`), 81 machine
-(`NatsTest/Connection.lean:1090`), 65 client-model checks
+605 checks are registered across ten groups and run by `nats-test`
+(`NatsTest/Main.lean:22-38`): 31 wire (`NatsTest/Wire.lean:303`), 32 `INFO`
+(`NatsTest/Info.lean:202`), 66 credentials (`NatsTest/Auth.lean:694`), 87 machine
+(`NatsTest/Connection.lean:1161`), 13 cluster (`NatsTest/Cluster.lean:157`),
+65 client-model checks
 (`NatsTest/Client.lean:17-24`) — 19 headers, 3 inbound, 5 subject, 6 queue, 8 request
 and 24 session — 28 recovery checks (`NatsTest/Recovery.lean:194`) — 272 JetStream
 checks (`NatsTest/JetStream.lean:7-57`) — 20 stream config, 15 consumer config, 14
@@ -292,8 +293,8 @@ Each drives a public function with literal bytes, JSON or a scripted state and
 asserts on the exact value or the ordered effects; none opens a socket, reads a
 file or consults a wall clock, and the runtime checks use check-supplied operations,
 fakes and clocks rather than a broker. The per-group entries above are their
-measured counts and total 568, matching the runner's tally of 568 checks in nine
-groups, including the `NatsTest.Recovery` group's 28 checks.
+registered counts, totaling 605 in ten groups, including the `NatsTest.Recovery`
+group's 28 checks.
 
 The service model now has its own group. `NatsTest/Service.lean` drives the pure
 `Nats.Service.Session` from the public side with literal header blocks and payloads:
@@ -311,17 +312,23 @@ Checking establishes a different thing from proving. A check covers the bytes it
 passes; a theorem covers every input its statement quantifies over. The two are kept
 for what each does best:
 
-- exact command bytes for `CONNECT` composition (`NatsTest/Connection.lean:205-334`) and
-  the greeting checks, refusal and verified-carrier acceptance (`:300-334`);
+- exact command bytes for `CONNECT` composition (`NatsTest/Connection.lean:220-327`) and
+  the greeting checks, refusal and verified-carrier acceptance (`:328-363`);
 - the frame shapes and incomplete-versus-malformed distinction (`NatsTest/Wire.lean:97-211`);
-- the `INFO` reader's treatment of unknown members, nested decoys and wrong types
-  (`NatsTest/Info.lean:38-111`);
+- the `INFO` reader's treatment of unknown members, nested decoys and wrong types,
+  and `connect_urls` read as a string list with absent/empty/whitespace cases and
+  wrong-type, escape, trailing-comma and unterminated refusals
+  (`NatsTest/Info.lean:38-200`);
+- the cluster pool's address parsing (plain `host:port` and bracketed IPv6),
+  malformed refusals, ordered deduplication, advertised-before-seeds known order,
+  latest-advertisement replacement and cyclic next-server selection
+  (`NatsTest/Cluster.lean:21-154`);
 - the credentials parser's block structure, base32/CRC refusals, JWT subject rules and
   the public NKey encoder vectors (`NatsTest/Auth.lean:298-690`);
 - the machine's whole caller flows: handshake, delivery routing, flush order, every
   `-ERR` class, close and drain, and header-bearing publishes (the exact `HPUB`, the
   missing-capability refusal, the combined header-plus-payload limit at and over the
-  boundary, and the encoder refusal) (`NatsTest/Connection.lean:146-1089`);
+  boundary, and the encoder refusal) (`NatsTest/Connection.lean:146-1158`);
 - the client model's header block and refusals, its canonical encoder (statusless and
   statused forms, an empty description, empty values, invalid status/fields, parse round
   trip and `encodedSize` agreement), the checked from-pairs builder in
@@ -342,14 +349,14 @@ for what each does best:
 - the ownership boundary from the public side: a literal three-frame read whose fields
   are the expected ranges of each message's frame (`decodeSliceOwnsMessages`,
   `NatsTest/Wire.lean:243`), a delivery keeping the decoded frame's bytes
-  (`aDeliveryKeepsTheDecodedFramesBytes`, `NatsTest/Connection.lean:1043`), and a
+  (`aDeliveryKeepsTheDecodedFramesBytes`, `NatsTest/Connection.lean:1114`), and a
   message followed into a queue and a request settlement
   (`queuedAndSettledMessagesKeepTheirFrames`, `NatsTest/Client/Session.lean:778`).
 
-The escaping in `escapeJson` (`Nats/Connection.lean:193-209`) is covered by
-`connectEscapesQuotesAndBackslashesInAuthValues` (`NatsTest/Connection.lean:276`): a
+The escaping in `escapeJson` (`Nats/Connection.lean:239-255`) is covered by
+`connectEscapesQuotesAndBackslashesInAuthValues` (`NatsTest/Connection.lean:283`): a
 token holding a quote and a backslash must produce the exact `CONNECT` effect carrying
-`\"` and `\\` and leave the connection connected (`:282-285`).
+`\"` and `\\` and leave the connection connected (`:288-292`).
 
 Every universal theorem in the map now has a concrete witness; a fixed-input
 evaluation is its own instance. The [proof map](proofs.md) resolves each path to its
@@ -372,9 +379,9 @@ to `PING\r\nBOGUS\r\n` and shows the ping's effects followed by exactly one clos
 so its witness set is 3 of 3.
 
 C33 is a definition rather than a proposition, so it has no witness to instantiate; its
-totality is the accepted termination proof of `takeFrames` (`Nats/Connection.lean:562`).
+totality is the accepted termination proof of `takeFrames` (`Nats/Connection.lean:732`).
 The concrete evidence for what the splitter does with complete, incomplete and malformed
-reads is the C34 witnesses (`:1076-1113`) and the connection checks.
+reads is the C34 witnesses (`:1271-1308`) and the connection checks.
 
 ## 4. What the core does not provide
 
@@ -560,10 +567,16 @@ The core library does not provide these, and no theorem is about them:
   driver's focused `worker-local`, `worker-reconnect` and `worker-carriers`
   selectors pin the worker identity, per-worker reconnect and the worker's own
   `tls://`/`wss://` carriers. Its JetStream adapter/runtime are in the tree
-  over the core session models.
+  over the core session models. The standalone cluster driver's `cluster`
+  selector (CD1–CD5) runs in the slow set and covers the pool and current server
+  from `INFO.connect_urls`, a live two-node failover with subscription delivery,
+  multi-seed order, later-`INFO` pool update and caller close/drain no failover
+  (`packages/transport-leanin/tests/L8-client-cluster-failover.contract.md`); its
+  focused `cluster cd1`–`cluster cd5` selectors run one scenario each.
 - **Reconnect and replay's runtime.** The core supplies the model, not the loop: the
-  machine retains the subscription table and outbound policy as state
-  (`Nats/Connection.lean:12-17,80-84`), and the client session supplies the loss,
+  machine retains the subscription table, outbound policy and the advertised
+  `connect_urls` list as state (`Nats/Connection.lean:346-377`), and the client
+  session supplies the loss,
   offline-command and replay operations the carrier clients perform — `onLoss` resets the
   connection-local state and reports `.reconnect`, `publishWhileReconnecting` and
   `requestWhileReconnecting` admit an offline command at the pending threshold or refuse
@@ -572,9 +585,34 @@ The core library does not provide these, and no theorem is about them:
   states the retry, wait, pending-writer and replay-order decisions. What the core does
   not contain is the runtime: no socket, timer, carrier write or retry loop, and the
   buffered bytes themselves live in the transport that will carry them.
+- **Cluster pool maintenance and failover.** The core parses `INFO.connect_urls`
+  into `Nats.Info.Info.connectUrls : Option (List String)` (`Nats/Info.lean:391`)
+  and carries the latest list in `Nats.Connection.State.connectUrls`
+  (`Nats/Connection.lean:377`, set by `handshake` and `update` and cleared by
+  `disconnect`); `Nats.Cluster` supplies the pure address parsing, ordered `Pool`
+  and `nextAfter` selection, and the core never dials or follows an advertised
+  address. The core holds no theorem or new axiom over these values: the parser
+  and pool are covered by pure checks in `NatsTest/Info.lean`,
+  `NatsTest/Connection.lean` and `NatsTest/Cluster.lean`. The LeanIn transport
+  owns the runtime: `Connection.Config.seeds`
+  (`packages/transport-leanin/NatsTransport/LeanIn/Connection.lean:266`), the
+  lane-free `Connection.serverPool` (`:394`) and `Connection.currentEndpoint?`
+  (`:403`), pool observation from the greeting, every later/async `INFO` and a
+  replacement greeting, selection of the next known server on initial retry, an
+  established loss and a failed replacement attempt under the unchanged
+  `Nats.Client.Recovery` policy, and terminal caller `close`/`drain` with no
+  failover. Advertised `connect_urls` are client TCP listener addresses and
+  `ws_connect_urls` is not parsed, so a `ws`/`wss` route that dials an advertised
+  address may fail behind a ws/wss-only ingress or a distinct WS port and fall
+  through the pool and seeds. The live contracts CD1–CD5
+  (`packages/transport-leanin/tests/L8-client-cluster-failover.contract.md`,
+  `cluster` selector over a two-node `nats-server` 2.15.3 cluster and controlled
+  loopback peers, `tcp` only) are the boundary evidence; `scripts/check.sh:93`
+  builds the standalone cluster driver and `scripts/check.sh:331` runs its
+  `cluster` selector in the slow block.
 - **Request/reply through a connection.** The `Nats.Connection` caller commands are
   exactly `publish`, `subscribe`, `unsubscribe`, `flush` and `close`
-  (`Nats/Connection.lean:628-722`). A request is a pure model instance above the
+  (`Nats/Connection.lean:798-923`). A request is a pure model instance above the
   connection (`Nats/Client/Request.lean`), matched by its exact inbox or its sid. `CONNECT`
   advertises `no_responders` whenever the server announced headers (`:23-29`,
   `:252-258`), so a request to a subject nobody subscribes to settles as
@@ -583,7 +621,7 @@ The core library does not provide these, and no theorem is about them:
   both outcomes against a real server.
 - **TLS.** An `INFO` requiring TLS ends the connection with a cause only when the
   carrier established no verified TLS (`Nats.Connection.tlsDemandUnmet`,
-  `Nats/Connection.lean:361`); a verified `wss://` or direct `tls://` carrier answers
+  `Nats/Connection.lean:437`); a verified `wss://` or direct `tls://` carrier answers
   the same greeting, and `CONNECT` then declares `tls_required:true`. A plaintext
   carrier declares `tls_required:false`, and the core itself holds no certificate, key
   or cipher. A plaintext carrier whose greeting sets `tls_required` is refused
@@ -625,7 +663,7 @@ The core library does not provide these, and no theorem is about them:
   signer and the seed-only NKey, seeded JWT and bearer JWT credentials; `sig` is
   whatever the injected signer returns for a seeded or NKey credential, while a bearer
   JWT sends none and needs no signer. A signing credential with no signer refuses rather
-  than send an empty signature (`Nats/Connection.lean:272-285`).
+  than send an empty signature (`Nats/Connection.lean:316-333`).
 - **A dedicated adapter-package broker contract.** The JetStream
   layer under `Nats/JetStream/`
   holds the stream and consumer configuration values (including the stream's
@@ -715,7 +753,7 @@ The core library does not provide these, and no theorem is about them:
   broker with `SIGKILL`. JSB1 and JSB2 are focused library-caller scenarios of
   the binding and the grouped and bounded push window; they are not gate steps.
   The `INFO` reader
-  does parse the `jetstream` flag (`Nats/Info.lean:320,402`), but neither
+  does parse the `jetstream` flag (`Nats/Info.lean:386,474`), but neither
   `Nats.Connection`, the client model nor the JetStream value and model modules
   read it. The core supplies the JetStream models and the transport-neutral
   `Push`, `Flow` and `Pull` loops; the LeanIn package supplies the `Submit`
@@ -871,8 +909,11 @@ model-to-runtime composition.
   summary; the delivery theorem is registered a second time beside its model
   (`Nats/JetStream/Invariants/Delivery.lean:983-984`), so the four-file count names
   it once while a build reports it twice. The
-  check counts come from `nix develop -c lake build nats-test` followed by
-  `nix develop -c .lake/build/bin/nats-test`, whose tally is `568 checks passed`; the
+  check counts are the registered checks under `NatsTest/`: 31 wire, 32 `INFO`,
+  66 credentials, 87 machine, 13 cluster, 65 client-model, 28 recovery, 272
+  JetStream, 2 JWT handshake and 9 service, totaling 605 across ten groups
+  (`nix develop -c lake build nats-test`, then `nix develop -c
+  .lake/build/bin/nats-test` prints one line per check); the
   JetStream subtotal of 272 is the number the twenty-one run modules under
   `NatsTest/JetStream/` register (twenty-two imports including the compile-only
   `Umbrellas`) — the original eleven contribute 20, 15, 14, 23, 16, 12, 13, 7, 6,

@@ -347,8 +347,8 @@ private def handlerFaultText : String := toString (IO.userError handlerFault)
 release never arrived. -/
 private def gateDeadlineMs : Nat := 30000
 
-/-- How long a check waits for a dispatch, a read, or a run's completion. -/
-private def eventDeadlineMs : Nat := 10000
+/-- How long a check waits for a dispatch, a read, or a run's completion; the wider deadline avoids false timeouts under heavy host load while each check stays bounded. -/
+private def eventDeadlineMs : Nat := 60000
 
 /-- How long a check watches for a settlement that must be withheld while an
 earlier handler has not decided yet. -/

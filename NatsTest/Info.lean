@@ -58,9 +58,9 @@ def skipsANestedDecoy : IO Result :=
     fun info => s!"{repr info}"
 
 def skipsAnArrayBeforeAKey : IO Result :=
-  expect "an array member is skipped whole, commas and braces inside it included"
+  expect "a known connect_urls array before max_payload is skipped over by the key scan, commas inside it included, and parsed as data"
     "{\"connect_urls\":[\"a:1\",\"b:2\"],\"max_payload\":7}"
-    (fun info => info.maxPayload == some 7)
+    (fun info => info.maxPayload == some 7 && info.connectUrls == some ["a:1", "b:2"])
     fun info => s!"{repr info}"
 
 def survivesAnEscapedQuote : IO Result :=
@@ -109,6 +109,95 @@ def refusesAnEscape : IO Result :=
   expectError "a string with an escape is refused rather than decoded by guesswork"
     "{\"server_id\":\"a\\\\b\"}"
 
+def readsConnectUrls : IO Result :=
+  expect "connect_urls is read as a list of strings"
+    "{\"connect_urls\":[\"127.0.0.1:4222\",\"127.0.0.1:4223\"]}"
+    (fun info => info.connectUrls == some ["127.0.0.1:4222", "127.0.0.1:4223"])
+    fun info => s!"{repr info}"
+
+def connectUrlsMayBeEmpty : IO Result :=
+  expect "an empty connect_urls array is an empty list, not an absent member"
+    "{\"connect_urls\":[]}"
+    (fun info => info.connectUrls == some [])
+    fun info => s!"{repr info}"
+
+def connectUrlsMayBeAbsent : IO Result :=
+  expect "an absent connect_urls member is none"
+    "{}"
+    (fun info => info.connectUrls == none)
+    fun info => s!"{repr info}"
+
+def connectUrlsToleratesWhitespace : IO Result :=
+  expect "whitespace around connect_urls and its entries is insignificant"
+    "{ \"connect_urls\" : [ \"a:1\" , \"b:2\" ] }"
+    (fun info => info.connectUrls == some ["a:1", "b:2"])
+    fun info => s!"{repr info}"
+
+def connectUrlsEmptyWithWhitespace : IO Result :=
+  expect "an empty connect_urls array with whitespace is an empty list"
+    "{ \"connect_urls\" : [   ] }"
+    (fun info => info.connectUrls == some [])
+    fun info => s!"{repr info}"
+
+def skipsAnUnknownArrayBeforeAKey : IO Result :=
+  expect "an unknown array member is still skipped whole"
+    "{\"future_urls\":[\"a:1\",\"b:2\"],\"max_payload\":7}"
+    (fun info => info.maxPayload == some 7 && info.connectUrls == none)
+    fun info => s!"{repr info}"
+
+def refusesConnectUrlsAsAString : IO Result :=
+  expectError "connect_urls that is a string is an error"
+    "{\"connect_urls\":\"a:1\"}"
+
+def refusesConnectUrlsAsAnObject : IO Result :=
+  expectError "connect_urls that is an object is an error"
+    "{\"connect_urls\":{\"a\":\"b\"}}"
+
+def refusesConnectUrlsAsANumber : IO Result :=
+  expectError "connect_urls that is a number is an error"
+    "{\"connect_urls\":1}"
+
+def refusesANonStringConnectUrl : IO Result :=
+  expectError "a connect_urls array holding a non-string element is an error"
+    "{\"connect_urls\":[\"a:1\",2]}"
+
+def refusesAnEscapedConnectUrl : IO Result :=
+  expectError "an escaped connect_urls entry is refused rather than decoded by guesswork"
+    "{\"connect_urls\":[\"a\\\\b\"]}"
+
+def refusesAnUnterminatedConnectUrlsArray : IO Result :=
+  expectError "an unterminated connect_urls array is an error"
+    "{\"connect_urls\":[\"a:1\"]"
+
+def refusesATrailingCommaInConnectUrls : IO Result :=
+  expectError "a trailing comma in connect_urls is an error"
+    "{\"connect_urls\":[\"a:1\",]}"
+
+def refusesATrailingCommaWithWhitespaceInConnectUrls : IO Result :=
+  expectError "a trailing comma with whitespace in connect_urls is an error"
+    "{\"connect_urls\":[ \"a:1\" , ]}"
+
+def refusesALeadingCommaInConnectUrls : IO Result :=
+  expectError "a leading comma in connect_urls is an error"
+    "{\"connect_urls\":[,]}"
+
+def refusesARepeatedCommaInConnectUrls : IO Result :=
+  expectError "a repeated comma in connect_urls is an error"
+    "{\"connect_urls\":[\"a:1\",,]}"
+
+def decodeStringArrayRequiresTheWholeValue : IO Result :=
+  let name := "decodeStringArray consumes the whole raw value"
+  match Nats.Info.decodeStringArray (bytes "[\"a:1\"] x") with
+  | .error _ => check name true
+  | .ok strings => check name false s!"expected an error, got {repr strings}"
+
+def aWrongTypedConnectUrlsErrorNamesInfo : IO Result :=
+  let name := "a malformed connect_urls error names INFO"
+  match Nats.Info.parse (bytes "{\"connect_urls\":\"a:1\"}") with
+  | .error message =>
+    check name (message.startsWith "INFO:") s!"the error was {repr message}"
+  | .ok info => check name false s!"expected an error, got {repr info}"
+
 /-- Every check in this module. -/
 def run : IO (List Result) :=
   [ readsEveryFieldTheClientActsOn
@@ -125,6 +214,24 @@ def run : IO (List Result) :=
   , refusesTrailingBytes
   , refusesNonObject
   , refusesAnEscape
+  , readsConnectUrls
+  , connectUrlsMayBeEmpty
+  , connectUrlsMayBeAbsent
+  , connectUrlsToleratesWhitespace
+  , connectUrlsEmptyWithWhitespace
+  , skipsAnUnknownArrayBeforeAKey
+  , refusesConnectUrlsAsAString
+  , refusesConnectUrlsAsAnObject
+  , refusesConnectUrlsAsANumber
+  , refusesANonStringConnectUrl
+  , refusesAnEscapedConnectUrl
+  , refusesAnUnterminatedConnectUrlsArray
+  , refusesATrailingCommaInConnectUrls
+  , refusesATrailingCommaWithWhitespaceInConnectUrls
+  , refusesALeadingCommaInConnectUrls
+  , refusesARepeatedCommaInConnectUrls
+  , decodeStringArrayRequiresTheWholeValue
+  , aWrongTypedConnectUrlsErrorNamesInfo
   ].mapM id
 
 end NatsTest.Info

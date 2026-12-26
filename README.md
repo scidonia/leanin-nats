@@ -17,6 +17,10 @@ and their witnesses:
   frame once, and every message field is a view of that copy.
 - `Nats.Info` reads the options object a server sends first: the fields a client
   has to respect, with unknown members skipped whole rather than searched for.
+  It also reads the top-level `connect_urls` array as data — a list of
+  `"host:port"` strings, or `none` when the member is absent — refusing a
+  wrong-typed or malformed member; the core never dials or follows an advertised
+  address.
 - `Nats.Auth` reads a credentials file's JWT and user NKey seed, validates the
   seed's base32 encoding and its CRC16 checksum, extracts the JWT's user
   subject for the file, encodes a 32-byte user public key as the canonical NKey
@@ -29,9 +33,17 @@ and their witnesses:
   transport would carry out — bytes to send, a message to deliver, a flush
   acknowledged, a recoverable server error reported, the connection closed —
   with the subscription table, the flush correlation, the payload limit, the
-  phase itself, and the carrier's verified-TLS fact held as data. That fact
-  decides whether a greeting's TLS demand is answerable and whether `CONNECT`
-  declares `tls_required` (`Nats/Connection.lean:361`).
+  phase itself, the carrier's verified-TLS fact held as data, and the latest
+  `INFO.connect_urls` list carried as data: the greeting sets it, a later `INFO`
+  replaces it when the member is present and keeps the last list when it is
+  omitted, and a disconnect clears it. That TLS fact decides whether a greeting's
+  TLS demand is answerable and whether `CONNECT` declares `tls_required`
+  (`Nats/Connection.lean:437`); the machine never dials or follows an advertised
+  address.
+- `Nats.Cluster` is the pure server pool a transport uses: `Address` parsing for
+  `host:port` and bracketed IPv6, an ordered deduplicated `Pool` over advertised
+  addresses and configured seeds, and cyclic next-server selection that prefers
+  another known server when one exists. It names no `IO` and holds no socket.
 - `Nats.Headers` and `Nats.Msg` read and write the header block an `HMSG` carries — the
   `NATS/1.0` line, an optional three-digit status and ordered `key: value`
   fields — keeping exact bytes and duplicate order, refusing a malformed or
@@ -135,8 +147,8 @@ and their witnesses:
   seam is a request, a publish, an acknowledged `publishAck` and a bounded
   `pullBatch`, and the administration client's `Host` is one bounded
   request/reply exchange. The root names the group's axiom gate, `Delivery`,
-  `Submit`, `Get`, `Kv` and `Object` (`Nats.lean:30-35`) and imports the two
-  administration leaves (`Nats.lean:28-29`); `Get`, `Api.Stream`,
+  `Submit`, `Get`, `Kv` and `Object` (`Nats.lean:31-36`) and imports the two
+  administration leaves (`Nats.lean:29-30`); `Get`, `Api.Stream`,
   `Api.Consumer`, `Api.Msg`, `Api.Account` and `Api.Direct` are the JSON-bearing
   modules, and `Api.Stream`/`Api.Consumer` bring their configuration records into
   the closure while `Api.Msg`, `Api.Account` and `Api.Direct` are compiled
@@ -343,7 +355,7 @@ core's existing path, with no `CONNECT` written (pinned by the `tls-required`
 selector, C23).
 The core itself speaks no TLS. It records the carrier's verified-TLS fact and
 refuses a server `INFO` that demands TLS only when the carrier did not
-establish it (`Nats/Connection.lean:361`), so a direct TLS listener and a
+establish it (`Nats/Connection.lean:437`), so a direct TLS listener and a
 TLS-terminating ingress in front of a plaintext listener are both reachable
 while the core holds no certificate or cipher. The LeanIn client retries an
 established loss and replays retained state from the same decisions, which the
@@ -359,19 +371,33 @@ transport-free: `Nats.Client.Session.onLoss` and `replayOnRecovery` are the loss
 and replay operations, no publish bytes are retained in the core — the
 transport's bounded writer holds them — and nothing there opens a socket or
 reads a clock. The package's observed broker evidence is the channel, client,
-service, dispatch and JetStream drivers over a loopback `nats-server` 2.15.3
-and controlled loopback peers. Its slow set adds the channel direct-TLS and
+service, dispatch, JetStream and standalone cluster drivers over a loopback
+`nats-server` 2.15.3 and controlled loopback peers. The transport accepts
+additional seeds in `Connection.Config.seeds` and maintains the server pool
+from configured seeds and `INFO.connect_urls`: `Connection.serverPool` returns
+the known endpoints in selection order (latest advertised addresses first,
+configured seeds appended as fallback, deduplicated) and
+`Connection.currentEndpoint?` reports the attached carrier's endpoint. On an
+established carrier loss or a retry-eligible failed attempt the client selects
+the next known server under the unchanged `Nats.Client.Recovery` budget and
+delay, while a caller's `Connection.close` or `Connection.drain` stays terminal
+with no failover. Advertised `connect_urls` are client TCP listener addresses
+and `ws_connect_urls` is not parsed: a `ws`/`wss` route that dials an advertised
+address may fail behind a ws/wss-only ingress or a distinct WS port and then
+falls through the known pool and seeds; the live cluster contracts run over
+plaintext `tcp`. Its slow set adds the channel direct-TLS and
 `wss://` selectors (including `tls-mtls`, `tls-server-name`,
 `tls-insecure-refused`, `tls-facts`, `tls-reload`, `wss-server-name` and
 `wss-mtls`), the client `tls`/`wss` selectors including the ported
 TLS2/3/5/8/9 relations and the new `tls-required`, `connection-tls-facts`,
-`client-tls-config` and `client-wss-config` selectors, the service `tls`
+`client-tls-config` and `client-wss-config` selectors, the client cluster
+discovery and failover selector (`cluster`, CD1–CD5), the service `tls`
 selector and the channel `wsf` framing probe; these are observations of that
 build, those peers and those fixtures, not a promise about other versions,
 proxies or trust stores. In the
 core package, the responder's serving `IO` lives in a transport-neutral runtime
 `Nats/Service/Runtime.lean:1-459` and in a handler's `respond` field; that
-runtime is outside `Nats.lean`'s import graph (`Nats.lean:10-35`). No package
+runtime is outside `Nats.lean`'s import graph (`Nats.lean:10-36`). No package
 currently imports it. `packages/transport-leanin` serves the core's service
 session models through its `Nats.Transport.LeanIn.Service` routes with five
 entry points — `start` and `startMachine` for exact subject keys,
@@ -502,7 +528,7 @@ contract and lifecycle results, fifteen the wildcard-routing model's, eight the
 message-ownership results of the receive and hand-over path, six the carrier-TLS
 handshake results, four the wildcard-cover results, four the JetStream consumer
 model's, one the fetch receiver's batch bound, and one the delivery engine's
-pending-set invariant and exact-settlement rule — and `nats-test` runs 568
+pending-set invariant and exact-settlement rule — and `nats-test` runs 605
 checks, 272 of them in the JetStream group. The six JetStream names are registered at
 `Nats/JetStream/Invariants.lean:21-27`; the delivery theorem also has an audit
 beside its own model (`Nats/JetStream/Invariants/Delivery.lean:983-984`), so a
@@ -512,9 +538,11 @@ the default `Nats` build, so a broken proof fails `lake build`.
 The test library and the test executable are default targets, so `lake build`
 also compiles the checks, but it does not run them: a check whose assertion
 fails is reported when `nats-test` runs, which `scripts/packages-build.sh` and
-`nix flake check` make it do. Those 568 checks cover the protocol, the machine,
-the client model (including the 19 header checks with the builder and merge
-helpers), the recovery policy, the auth handshake and the service model,
+`nix flake check` make it do. Those 605 checks cover the protocol, the machine,
+the cluster pool (address parsing, ordered deduplication, latest-advertisement
+replacement and next-server selection), the client model (including the 19
+header checks with the builder and merge helpers), the recovery policy, the
+auth handshake and the service model,
 and the JetStream group's twenty-one run modules (twenty-two imports including
 the compile-only `Umbrellas`): the original eleven model modules, now
 `StreamConfig` (20), `ConsumerConfig` (15), `Ack` (14), `StreamApi` (23),
@@ -532,10 +560,10 @@ their exchanges are exercised by the example packages' contracts, which run
 against a broker or a caller-supplied fake, and the administration client's
 operation mappings are also checked over a deterministic fake `Host` in
 `Admin` (27).
-The 568 and 272 figures are the rebuilt runner's tally
-(`nix develop -c lake build nats-test`, then
-`nix develop -c .lake/build/bin/nats-test`: `568 checks passed`), and the
-JetStream subtotal is the sum of that group's twenty-one check modules; the 164
+The 605 and 272 figures are the registered check counts (`nix develop -c lake
+build nats-test`, then `nix develop -c .lake/build/bin/nats-test` prints one
+line per check), and the JetStream subtotal is the sum of that group's
+twenty-one check modules; the 164
 names are counted from the four `#assert_core_axioms` registration files rather
 than read from a build summary, and `code_map/boundaries.md` prints the counting
 command. The policy log's three results are registered in a fifth file that the
@@ -590,7 +618,7 @@ nix develop -c bash scripts/check-slow.sh          # the gate plus the slow TLS/
 nix flake check                                    # builds + pure checks in a sandbox; live examples: workspace gate
 ```
 
-`scripts/check.sh` runs the core suite, the LeanIn package's five contract
+`scripts/check.sh` runs the core suite, the LeanIn package's six contract
 drivers and default selectors, `packages/auth/scripts/test.sh` (pure and live),
 the auth-nkey pure checks, flow contract and live script, the echo and JetStream
 echo builds, the JetStream echo's three live scenarios — the round trip,
@@ -610,8 +638,9 @@ check` sets `NATS_LEAN_SANDBOX=1`: its sandboxed run performs the gate's
 explicit build steps and the pure checks and prints `skipped` for each live
 step, while the workspace gate runs those steps. A live step whose script
 builds its example is therefore skipped whole.
-The `leanin-nats-transport` package is explicit in the script: it builds its five
-contract drivers and names their selectors, so its plain TCP and WebSocket
+The `leanin-nats-transport` package is explicit in the script: it builds its six
+contract drivers (channel, client, service, dispatch, JetStream and standalone
+cluster) and names their selectors, so its plain TCP and WebSocket
 channel selectors, its client selectors (`tcp`, `ws`, `lifecycle`, `errors`,
 `cross-call`, `released-loop`, `connection-handle` and `client-handle`, plus
 the `fetch` run), the service `service`, `machine`, `drain`, `failure` and
@@ -619,7 +648,8 @@ the `fetch` run), the service `service`, `machine`, `drain`, `failure` and
 `hq`, `hd` and `ec`
 selectors, and the broker-backed JetStream driver's selectors (`c1`–`c6`, `c7a`,
 `c7b`, `c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`,
-`broker`) run by default. The service rows stay at `service` 51, `machine` 13,
+`broker`) run by default; the standalone cluster driver's `cluster` selector
+(CD1–CD5) runs in the slow set. The service rows stay at `service` 51, `machine` 13,
 `drain` 27, `failure` 25, `wildcard` 9 and `overlap` 9 (relations plus the
 result row), and the dispatch rows at `ar` 6, `ha` 5, `hc` 2, `hb` 3, `hw` 4,
 `hf` 5, `hq` 4, `hd` 3 and `ec` 4. The new handle selectors
@@ -631,7 +661,8 @@ replacement deadlines on plaintext `tcp`), `worker-local`, `worker-reconnect`
 and `worker-carriers`; the service driver has `wildcard`, `overlap`, `c2`,
 `service-without-hp4`, `wconn` and `topology`; and the dispatch driver has
 `hoff`, `shared`, `worker-source`, `pull-worker`, `hoff-owner`, `hoff-destroy`,
-`pull-close`, `return-queued`, `compiled-loop` and `compiled-local`.
+`pull-close`, `return-queued`, `compiled-loop` and `compiled-local`, and the
+cluster driver has focused `cluster cd1`–`cluster cd5` selectors.
 `compiled-loop` evaluates ten relations over the elaborated
 `NatsTransport.LeanIn.Dispatch` module environment rather than source text
 (including the compiled `wsConnectionBody`/`wsConnectionReader` machines and the
@@ -660,8 +691,11 @@ The slow set under
 and `wss://` selectors, including the channel `tls-mtls`, `tls-server-name`,
 `tls-insecure-refused`, `tls-facts`, `tls-reload`, `wss-server-name` and
 `wss-mtls` selectors and the client `tls-required`, `connection-tls-facts`,
-`client-tls-config` and `client-wss-config` selectors, the service `tls` selector
-and the channel `wsf` framing probe. The service `failure` selector also carries
+`client-tls-config` and `client-wss-config` selectors, the client cluster
+discovery and failover selector (`cluster`: pool contents and current server,
+live two-node failover with subscription delivery, multi-seed order,
+later-`INFO` pool update and caller close/drain, CD1–CD5), the service `tls`
+selector and the channel `wsf` framing probe. The service `failure` selector also carries
 C13, the five service routes over a loopback `ws://` websocket listener, and the
 slow `tls` selector carries WS2, the same five routes over a loopback `wss://`
 TLS websocket listener, beside the unchanged TLS7 rows. The LeanIn boundary's
@@ -696,9 +730,10 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 | `flake.nix`, `flake.lock` | Lean 4.35.0 from nixpkgs, a C compiler, OpenSSL for the auth-nkey signer bridge and the directly required `sc_tls` v0.9.0 OpenSSL bridge, libuv for LeanIn's `netuv`, `nats-server` and `natscli` for the transport broker checks and the live auth checks, and the three pinned source inputs — `sc-http-lean` v0.29.0 at `b3e08795ea06af0ec02ef3d3d0487270b57b829f` (`flake.lock` `narHash` `sha256-7aCe5oUtkRWTzvbo6P0Ay10dWgZiLVqSNXF4OmvgKgM=`, `lastModified` `1798153503`), the `sc-tls-lean-v09` source (`sc_tls` v0.9.0 at `d6496a88f9a08288b9fb418a40144095175deb86`; `flake.lock` `narHash` `sha256-oKPMT2TZASCy22XdjVZKJT50BmMJaFegE943k+SwqGA=`, `lastModified` `1798128037`) and `leanin` v0.34.0 at `49e73fd50da0d53ab2f9dbf07b659b24ef84397d` |
 | `lakefile.toml` | package `leanin-nats`: library `Nats`, test library `NatsTest`, executable `nats-test` |
 | `Nats/Wire.lean` | the protocol's byte format: `ClientCommand` encoding, the reference `ServerMessage` decoder, the view decoder and the grown receive buffer |
-| `Nats/Info.lean` | the `INFO` options object: nonce, payload limit, protocol generation, and the flags a client refuses to ignore |
+| `Nats/Info.lean` | the `INFO` options object: nonce, payload limit, protocol generation, the advertised `connect_urls` array carried as data, and the flags a client refuses to ignore |
 | `Nats/Auth.lean` | a credentials file: the JWT, the user NKey seed, their validation, the canonical user public NKey encoding, and the `CONNECT` authentication fields (token, user/password, nkey+sig, seeded jwt+sig, bearer jwt) |
-| `Nats/Connection.lean` | the protocol machine: phases, subscription table, flush correlation, payload limit, error classification, view deliveries |
+| `Nats/Connection.lean` | the protocol machine: phases, subscription table, flush correlation, payload limit, the carried `connect_urls` list, error classification, view deliveries |
+| `Nats/Cluster.lean` | the pure cluster pool: `Address` parsing for `host:port` and bracketed IPv6, the deduplicated `Pool` over advertised addresses and configured seeds, and cyclic next-server selection |
 | `Nats/Headers.lean`, `Nats/Headers/Builder.lean` | the `HMSG` header block as ranges of the header view, with its canonical encoder: `NATS/1.0`, optional status, ordered fields, `HeaderError`, status 503; the pure checked `HeaderBlock.fromPairs` and exact-byte merge helpers are in `Nats/Headers/Builder.lean` |
 | `Nats/Msg.lean` | a delivered message: subject, reply, parsed header block and payload, every byte field a view of the message's own frame |
 | `Nats/Subject.lean` | the name grammar: publish and subscription subjects, queue groups, inboxes |
@@ -754,10 +789,13 @@ The format is the one documented at
   the buffer belongs to the transport that reads it, not to the codec.
 - **`CONNECT` and `INFO` carry JSON as text**, and `Nats.Info` is a reader of
   that one object rather than a JSON parser. A member the client does not know
-  is skipped whole — `connect_urls` is an array, and a nested object is legal —
-  so a search for `"max_payload"` cannot read another member's number. A known
-  member with the wrong type is an error rather than a default: putting a wrong
-  limit in `CONNECT` is worse than refusing the server.
+  is skipped whole — an unknown array member and a nested object are legal — so
+  a search for `"max_payload"` cannot read another member's number.
+  `connect_urls` is a known top-level member read as data: an array of JSON
+  strings, with absent `none`, empty `some []`, and a wrong type, wrong element,
+  escaped entry, trailing comma or unterminated array refused as a malformed
+  `INFO`. A known member with the wrong type is an error rather than a default:
+  putting a wrong limit in `CONNECT` is worse than refusing the server.
 - **The machine is data, not a loop over a socket.** `Nats.Connection` takes a
   state and either server bytes or a caller command and returns the next state
   and the effects a transport would carry out. Only a transport blocks, which
@@ -779,8 +817,16 @@ The format is the one documented at
   observes both outcomes against a real server.
 - **A later `INFO` is normal traffic.** The protocol lets a server re-send it
   whenever something changes, so the machine applies the payload limit it
-  carries instead of failing. It never follows an advertised address: the URL
-  members are not read at all.
+  carries instead of failing. When the frame carries `connect_urls` the machine
+  replaces the advertised address list it holds as data; a frame omitting the
+  member keeps the last list, and a disconnect clears it. The core never dials
+  or follows an advertised address: the LeanIn transport builds a server pool
+  from configured seeds and these advertisements, selects the next known server
+  on an established loss or a retry-eligible failed attempt, and leaves caller
+  `close`/`drain` terminal. `ws_connect_urls` and `ldm` are not read. Advertised
+  `connect_urls` are client TCP listener addresses, so a `ws`/`wss` route dialing
+  one may fail behind a ws/wss-only ingress or a distinct WS port and fall
+  through the known pool and seeds; the live cluster contracts cover `tcp`.
 - **A close waits for the flushes it is owed.** With a flush outstanding,
   `close` enters `draining` rather than tearing down: the machine keeps
   answering the server and delivering to live sids, refuses new commands, and
@@ -1065,11 +1111,13 @@ the later ones build on the earlier ones.
    `tls-insecure-refused`, `tls-facts`, `tls-reload`, `wss-server-name` and
    `wss-mtls` selectors, the client `tls`/`wss` selectors with the ported
    TLS2/3/5/8/9 relations and the new `tls-required`, `connection-tls-facts`,
-   `client-tls-config` and `client-wss-config` selectors, and the service `tls`
+   `client-tls-config` and `client-wss-config` selectors, the client cluster
+   discovery and failover selector (`cluster`, CD1–CD5), and the service `tls`
    selector (TLS7 plus the WS2 wss service routes). TLS2/3/5 are kept-as
    and ported, TLS7 is ported to the service driver, and TLS8/9 are ported with
    the `.transport` nested-cause category rename. The repository's
-   `scripts/check.sh` builds its five contract drivers and runs a partial
+   `scripts/check.sh` builds its six contract drivers (channel, client, service,
+   dispatch, JetStream and standalone cluster) and runs a partial
    selector list (full list: `scripts/check.sh:79-130,307-330`), keeping those
    TLS and `wss://` selectors in the slow set. The channel driver's WebSocket
    adapter contracts are `ws3` and the eight `ws18`–`ws25` contracts (focused,
@@ -1080,10 +1128,12 @@ the later ones build on the earlier ones.
    pruned with the hand-written RFC 6455 pump. The LeanIn client retries an
    established loss and replays retained state on every carrier it builds, and
    its `reconnect-replay` selector covers all four of its carriers. The phase is
-   not closed: no dev machine has reached a cluster through `wss`, and no
-   direct-TLS or `wss://` observation covers a general server, proxy or trust
-   store; client certificates (mTLS) are covered by loopback contracts against
-   `nats-server` 2.15.3 and controlled peers, not beyond them.
+   not closed: the cluster pool and failover contracts CD1–CD5 run over plaintext
+   `tcp` (a live two-node cluster and controlled peers), no dev machine has
+   reached a cluster through `wss`, and no direct-TLS or `wss://` observation
+   covers a general server, proxy or trust store; client certificates (mTLS) are
+   covered by loopback contracts against `nats-server` 2.15.3 and controlled
+   peers, not beyond them.
 
 The JetStream runtime is built on plain NATS, after these four phases rather than
 as a replacement for them: a client has to carry ordinary messages first.

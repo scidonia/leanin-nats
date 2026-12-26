@@ -188,3 +188,13 @@ system libraries. -/
 lean_exe «nats-transport-leanin-contract-dispatch» where
   root := `NatsTransportLeanInTest.ContractDispatch
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-! ## The cluster discovery and failover contract driver
+
+Like the other contract drivers, the cluster driver is non-default: it is
+built and run by target name once its root module is present, and it carries
+the same system libraries. -/
+
+lean_exe «nats-transport-leanin-contract-cluster» where
+  root := `NatsTransportLeanInTest.ContractCluster
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

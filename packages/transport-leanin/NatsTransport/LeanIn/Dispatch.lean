@@ -2,6 +2,7 @@ import Nats.Client
 import Nats.Client.Session
 import Nats.Client.Recovery
 import Nats.Connection
+import Nats.Cluster
 import Nats.Headers
 import Nats.Msg
 import Nats.JetStream.Fetch.Json
@@ -510,7 +511,8 @@ namespace Nats.Transport.LeanIn.WorkerEngine
 
 The endpoint is the channel's own `Endpoint`, so host, port, read size and the
 direct-TLS trust configuration are stated once and in the layer that uses them;
-this module adds no URL parser and no second copy of those fields. The
+this module adds no URL parser and no second copy of those fields. `seeds` adds
+further seed routes after `endpoint`, deduplicated by host:port. The
 credential and the signer are the core connection's values, and `inboxId` is the
 token the core builds request inboxes from. `connectTimeoutMs` bounds the wait
 for the server's greeting, so a listener that accepts and never speaks does not
@@ -518,6 +520,11 @@ hang `start`. -/
 structure Config where
   /-- Where and how to connect. -/
   endpoint : Endpoint := .tcp "127.0.0.1" 4222
+  /-- Additional seed routes after `endpoint`, in list order. The effective
+  seeds are `endpoint :: seeds`, deduplicated by host:port with the first
+  configured `Endpoint` shape kept; seeds remain in the known server pool as the
+  fallback after advertised addresses. -/
+  seeds : List Endpoint := []
   /-- The credential `CONNECT` carries, when there is one. -/
   credential : Option Nats.Connection.Credential := none
   /-- The signer that answers a greeting's nonce. -/
@@ -1820,6 +1827,50 @@ private def endpointReadSize : Endpoint → UInt64
 
 end Channel
 
+/-- The cluster address of an endpoint: its host and port. -/
+private def endpointAddress (endpoint : Endpoint) : Nats.Cluster.Address :=
+  let (host, port) := Channel.endpointHostPort endpoint
+  { host, port }
+
+/-- A copy of `template` with its host and port replaced by `address`; the
+template's scheme, TLS configuration, WebSocket target and read size are kept. -/
+private def endpointWithAddress (template : Endpoint) (address : Nats.Cluster.Address) :
+    Endpoint :=
+  match template with
+  | .tcp _ _ readSize => .tcp address.host address.port readSize
+  | .tls _ _ tlsConfig readSize => .tls address.host address.port tlsConfig readSize
+  | .ws _ _ target readSize => .ws address.host address.port target readSize
+  | .wss _ _ tlsConfig target readSize =>
+    .wss address.host address.port tlsConfig target readSize
+
+/-- Keep the first endpoint for each host:port address, preserving list order. -/
+private def dedupeEndpoints (endpoints : List Endpoint) : List Endpoint :=
+  let rec go (seen : List Nats.Cluster.Address) : List Endpoint → List Endpoint
+    | [] => []
+    | endpoint :: rest =>
+      let address := endpointAddress endpoint
+      if seen.contains address then go seen rest
+      else endpoint :: go (address :: seen) rest
+  go [] endpoints
+
+/-- The effective configured seeds: `config.endpoint` first, then `config.seeds`
+in list order, deduplicated by host:port with the first configured `Endpoint`
+shape kept. -/
+private def effectiveSeedEndpoints (config : Config) : List Endpoint :=
+  dedupeEndpoints (config.endpoint :: config.seeds)
+
+/-- Resolve a pool's known addresses to endpoints in selection order: the latest
+advertised addresses first, configured seeds appended as fallback. An address
+matching a configured seed keeps that seed's `Endpoint` shape; any other address
+is derived from `template`, the route that advertised it. -/
+private def resolvedKnownEndpoints (config : Config) (pool : Nats.Cluster.Pool)
+    (template : Endpoint) : List Endpoint :=
+  let seeds := effectiveSeedEndpoints config
+  pool.known.map fun address =>
+    match seeds.find? (fun seed => endpointAddress seed == address) with
+    | some seed => seed
+    | none => endpointWithAddress template address
+
 /-- One public request call waiting for its own handle's settlement. -/
 private structure RequestWaiter where
   /-- The handle the session allocated for this request. -/
@@ -1860,6 +1911,15 @@ private structure PullEntry where
   /-- Shared announced/in-flight/closed state. -/
   state : Std.Mutex PullState
 
+/-- The observable route state: the known server endpoints in selection order and
+the endpoint of the currently attached carrier, when one is attached. -/
+private structure RouteState where
+  /-- The known server endpoints in selection order (latest advertised addresses
+  first, configured seeds appended as fallback), deduplicated by host:port. -/
+  servers : List Endpoint := []
+  /-- The attached carrier's endpoint, or `none` while no carrier is attached. -/
+  current : Option Endpoint := none
+
 /-- Everything the live client keeps between transitions: the core session, the
 subscriptions' mailboxes, the pull subscriptions, the public calls waiting on
 the session's settlements, and the terminal state. -/
@@ -1885,8 +1945,18 @@ private structure Engine where
   first terminal path records it; later cleanup never replaces it. -/
   terminal : Option ClientError := none
   /-- The configuration this client was built from. A replacement dials the
-  retained endpoint and reads the retry, jitter and buffer policy from it. -/
+  selected endpoint and reads the retry, jitter and buffer policy from it. -/
   config : Config
+  /-- The known server addresses: the latest advertised `connect_urls` and the
+  configured seeds. -/
+  pool : Nats.Cluster.Pool := {}
+  /-- The known server endpoints in selection order, resolved from `pool`. -/
+  servers : List Endpoint := []
+  /-- The endpoint a replacement episode targets, initially the first effective
+  seed and later the selected pool entry. -/
+  selected : Endpoint := .tcp "127.0.0.1" 4222
+  /-- The endpoint of the currently attached carrier, when one is attached. -/
+  attached : Option Endpoint := none
   /-- The current carrier, when a connection is attached. It is absent while a
   replacement is awaited and after a failed attempt. -/
   channel : Option Channel := none
@@ -1919,6 +1989,43 @@ private def EngineCell.read (cell : EngineCell) : IO Engine :=
 
 private def EngineCell.write (cell : EngineCell) (engine : Engine) : IO Unit :=
   cell.state.atomically do set engine
+
+/-- Build the initial engine state for a connection: the pool holds the
+effective seed addresses, the known servers are the deduplicated effective seed
+endpoints, the selected endpoint is the first seed (`config.endpoint`), and no
+carrier is attached. -/
+private def initialEngine (config : Config) (session : Nats.Client.Session.State) :
+    Engine :=
+  let seeds := effectiveSeedEndpoints config
+  { session := session
+    config := config
+    pool := Nats.Cluster.Pool.fromSeeds (seeds.map endpointAddress)
+    servers := seeds
+    selected := config.endpoint
+    attached := none }
+
+/-- Resolve one pool address to an endpoint: a configured seed keeps its
+configured shape, an entry in the resolved known servers keeps the shape it was
+resolved with, and any other address is derived from `template`, the route that
+advertised it. -/
+private def endpointForAddress (engine : Engine) (address : Nats.Cluster.Address)
+    (template : Endpoint) : Endpoint :=
+  match (effectiveSeedEndpoints engine.config).find?
+      (fun seed => endpointAddress seed == address) with
+  | some seed => seed
+  | none =>
+    match engine.servers.find?
+        (fun server => endpointAddress server == address) with
+    | some server => server
+    | none => endpointWithAddress template address
+
+/-- Select the cyclic next known server after `current` in the engine's pool:
+prefer a different known server when one exists, and keep the current
+selection when the pool knows no address. -/
+private def selectNextEndpoint (engine : Engine) (current : Endpoint) : Engine :=
+  match engine.pool.nextAfter (some (endpointAddress current)) with
+  | some address => { engine with selected := endpointForAddress engine address current }
+  | none => engine
 
 /-- How one owner event left the active owner: keep going, the terminal state
 was latched for phase-two cleanup, or recovery requested a redial. -/
@@ -2183,6 +2290,11 @@ private structure ClientImpl where
   without the owner, so the facts of the attached `tls`/`wss` carrier stay
   observable lane-free and are cleared while no TLS carrier is attached. -/
   factsSlot : Std.Mutex (Option Tls.Facts)
+  /-- The observable route state: the known server endpoints in selection order
+  and the endpoint of the currently attached carrier. The owner is its only
+  writer at attach, observation, loss and terminal; a caller reads it without
+  the owner, so the pool and current endpoint stay observable lane-free. -/
+  routeSlot : Std.Mutex RouteState
   /-- The token the core builds request inboxes from. -/
   inboxId : String
   /-- The client's latched detailed terminal result: the first typed terminal
@@ -2243,6 +2355,8 @@ private structure Spec where
   eventSlot : ty → Std.Mutex (Option ReconnectEvent)
   /-- The lane-free slot of the attached carrier's negotiated TLS facts. -/
   factsSlot : ty → Std.Mutex (Option Tls.Facts)
+  /-- The lane-free slot of the known servers and attached endpoint. -/
+  routeSlot : ty → Std.Mutex RouteState
   /-- The token the core builds request inboxes from. -/
   inboxId : ty → String
   /-- The latched detailed terminal result. -/
@@ -2279,6 +2393,7 @@ private def specImpl : Spec where
   config := fun client => client.config
   eventSlot := fun client => client.eventSlot
   factsSlot := fun client => client.factsSlot
+  routeSlot := fun client => client.routeSlot
   inboxId := fun client => client.inboxId
   terminal := fun client => client.terminal
   cleanupOutcome := fun client => client.cleanupOutcome
@@ -2338,10 +2453,20 @@ private def eventSlot (client : Client) : Std.Mutex (Option ReconnectEvent) :=
 private def factsSlot (client : Client) : Std.Mutex (Option Tls.Facts) :=
   (spec).factsSlot client
 
+/-- The lane-free slot of the known server endpoints and attached endpoint. -/
+private def routeSlot (client : Client) : Std.Mutex RouteState :=
+  (spec).routeSlot client
+
 /-- Record the attached carrier's negotiated facts, or clear them when no TLS
 carrier is attached. -/
 private def setTlsFacts (client : Client) (facts? : Option Tls.Facts) : IO Unit :=
   client.factsSlot.atomically do set facts?
+
+/-- Publish the engine's route state into its observable slot: the known server
+endpoints in selection order and the attached carrier's endpoint, when any. -/
+private def syncRouteState (client : Client) (engine : Engine) : IO Unit :=
+  client.routeSlot.atomically do
+    set ({ servers := engine.servers, current := engine.attached } : RouteState)
 
 /-- The token the core builds request inboxes from. -/
 private def inboxId (client : Client) : String := (spec).inboxId client
@@ -2374,6 +2499,20 @@ private def finished (client : Client) : ReplayCell Unit :=
   (spec).finished client
 
 end Client
+
+/-- Observe an advertisement: parse the valid `host:port` entries (invalid ones
+are skipped), replace the pool's advertised addresses, resolve the known servers
+against the configured seeds with `template` as the advertising route, and
+publish the result in the route slot. The engine's attached endpoint is left as
+it was. -/
+private def observeConnectUrls (client : Client) (engine : Engine)
+    (urls : List String) (template : Endpoint) : IO Engine := do
+  let advertised := urls.filterMap Nats.Cluster.parseAddress?
+  let pool := engine.pool.observeAdvertised advertised
+  let servers := resolvedKnownEndpoints engine.config pool template
+  let engine := { engine with pool := pool, servers := servers }
+  Client.syncRouteState client engine
+  pure engine
 
 /-- One worker's entry in the program-owned lane table: the key read from
 `Ctx.currentOwnerLane?`, the claim id that identifies this connection, and the
@@ -2882,8 +3021,9 @@ private def finishTerminal (client : Client) (state : Engine) (settle : Engine)
     LeanIn.Task.Async (Engine × Bool) := do
   if state.closed then pure (state, false)
   else do
-    let keeper := { state with closed := true, terminal := cause }
+    let keeper := { state with closed := true, terminal := cause, attached := none }
     LeanIn.Task.Async.ofIO (Client.setTlsFacts client none)
+    LeanIn.Task.Async.ofIO (Client.syncRouteState client keeper)
     let push ← DispatchRoute.capture
     let causeText := cause.map endCauseText
     let failure := match cause with
@@ -3540,8 +3680,8 @@ private def carrierTerminal : ClientError → Bool
 
 /-- Reset only the connection-local session state for another attempt. The
 retained subscriptions, live requests and queued offline flushes stay; the
-parser buffer and the INFO-derived policy are cleared so the next attempt
-parses its own greeting. -/
+parser buffer, the INFO-derived policy and the carried advertised address list
+are cleared so the next attempt parses its own greeting. -/
 private def detachSession (session : Nats.Client.Session.State) :
     Nats.Client.Session.State :=
   { session with
@@ -3551,16 +3691,19 @@ private def detachSession (session : Nats.Client.Session.State) :
             policy := {}
             buffer := Nats.Wire.Buffer.empty
             missedPings := 0
-            carrierTlsEstablished := false } }
+            carrierTlsEstablished := false
+            connectUrls := [] } }
 
-/-- Stop carrying a current connection: forget the carrier, advance the
-connection identity, and reset the connection-local session state. Retained
-interests, live requests and queued offline flushes stay. -/
+/-- Stop carrying a current connection: forget the carrier and its attached
+endpoint, advance the connection identity, and reset the connection-local
+session state. Retained interests, live requests and queued offline flushes
+stay. -/
 private def detachEngine (engine : Engine) : Engine :=
   { engine with
       channel := none
       epoch := engine.epoch + 1
-      session := detachSession engine.session }
+      session := detachSession engine.session
+      attached := none }
 
 /-- Whether the client's terminal result is latched; the reader stops once it
 is. -/
@@ -3612,10 +3755,12 @@ private def greetingDeadline (client : Client) (epoch : Nat) :
   pure ()
 
 /-- Attach a replacement episode's carrier to the retained engine state: record
-the new connection identity and its carrier TLS fact and return the epoch the
-reader and greeting deadline tag their events with. -/
+the new connection identity, the episode's endpoint as attached, its carrier TLS
+fact and the route slot, and return the epoch the reader and greeting deadline
+tag their events with. The observed server pool is retained. -/
 private def attachReplacementEngine (client : Client) (engineCell : EngineCell)
-    (attempt : Nat) (channel : Channel) : LeanIn.Task.Async (Option Nat) := do
+    (attempt : Nat) (endpoint : Endpoint) (channel : Channel) :
+    LeanIn.Task.Async (Option Nat) := do
   let engine ← LeanIn.Task.Async.ofIO (engineCell.read)
   if engine.closed || !engine.reconnecting || engine.attempt != attempt then
     pure none
@@ -3625,15 +3770,15 @@ private def attachReplacementEngine (client : Client) (engineCell : EngineCell)
       { engine with
           channel := some channel
           epoch
+          attached := some endpoint
           session :=
             { engine.session with
                 connection :=
                   { engine.session.connection with
-                      carrierTlsEstablished :=
-                        endpointTlsEstablished client.config.endpoint } } }
+                      carrierTlsEstablished := endpointTlsEstablished endpoint } } }
     LeanIn.Task.Async.ofIO (engineCell.write engine)
-    LeanIn.Task.Async.ofIO (Client.setTlsFacts client
-      (endpointTlsFacts? client.config.endpoint))
+    LeanIn.Task.Async.ofIO (Client.setTlsFacts client (endpointTlsFacts? endpoint))
+    LeanIn.Task.Async.ofIO (Client.syncRouteState client engine)
     pure (some epoch)
 
 /-- One replacement attempt: wait the shared policy's delay on the recovery
@@ -3664,14 +3809,14 @@ private def takeRedialRequest (client : Client) : IO Bool :=
 /-- Wait one recovery retry delay on the configured recovery clock, then tell
 the connection loop this attempt may dial. A terminal client stops the wait
 without sending. The retry loop itself dials each episode. -/
-private def recoveryDriver (client : Client) (attempt : Nat) :
+private def recoveryDriver (client : Client) (endpoint : Endpoint) (attempt : Nat) :
     LeanIn.Task.Async Unit := do
   if (← LeanIn.Task.Async.ofIO (ReplayCell.peek client.terminal)).isSome then pure ()
   else
     let config := client.config
     let policy := recoveryConfig config
     let clock := client.recoveryClock
-    let tls := endpointTlsEstablished config.endpoint
+    let tls := endpointTlsEstablished endpoint
     let jitter ← LeanIn.Task.Async.ofIO
       (clock.jitterBelow (Nats.Client.Recovery.jitterBound policy tls))
     let now ← LeanIn.Task.Async.ofIO clock.nowMs
@@ -3685,17 +3830,20 @@ private def recoveryDriver (client : Client) (attempt : Nat) :
 
 /-- Record a failed replacement attempt and decide what follows it.
 
-The shared policy either announces and starts the next attempt or ends the
-client as `noServers` with the number of attempts made. -/
+The failed attempt is detached, and when the shared policy allows another
+attempt the next known server after the failed endpoint is selected before the
+next retry delay. The policy either announces and starts the next attempt or
+ends the client as `noServers` with the number of attempts made. -/
 private def attemptFailedNow (client : Client) (engine : Engine)
     (cause : ClientError) : LeanIn.Task.Async Engine := do
   if engine.closed then pure engine
   else
     let engine := detachEngine engine
     LeanIn.Task.Async.ofIO (Client.setTlsFacts client none)
+    LeanIn.Task.Async.ofIO (Client.syncRouteState client engine)
     match Nats.Client.Recovery.attemptFailed (recoveryConfig engine.config) engine.attempt with
     | .retry attempt => do
-      let engine := { engine with attempt }
+      let engine := selectNextEndpoint { engine with attempt } engine.selected
       pushEvent client (.reconnecting attempt cause)
       requestRedial client
       pure engine
@@ -3705,7 +3853,8 @@ private def attemptFailedNow (client : Client) (engine : Engine)
       pure keeper
 
 /-- Enter recovery for an established carrier loss: reset the session, keep the
-retained state, announce attempt 1 and start its driver.
+retained state, select the next known server after the lost endpoint, announce
+attempt 1 and start its driver.
 
 `Session.onLoss` retains the interests, live requests and queued flushes and
 reports each in-flight flush as `flushClosed`; those effects settle the callers'
@@ -3720,15 +3869,20 @@ private def enterRecovery (client : Client) (engine : Engine)
       | .reconnect _ => false
       | _ => true)
   let old := engine.channel
+  let lost := engine.attached.getD engine.selected
+  let next := selectNextEndpoint engine lost
   let engine :=
     { engine with
         session := applied.state
+        selected := next.selected
         channel := none
         epoch := engine.epoch + 1
         reconnecting := true
         attempt := 1
-        pending := ByteArray.empty }
+        pending := ByteArray.empty
+        attached := none }
   LeanIn.Task.Async.ofIO (Client.setTlsFacts client none)
+  LeanIn.Task.Async.ofIO (Client.syncRouteState client engine)
   let engine ←
     match old with
     | none => pure engine
@@ -4108,6 +4262,19 @@ private def pumpStep (client : Client) (engine : Engine) (bytes : ByteArray) :
         (some (.handshake error)) engine.mailboxes
       pure (keeper, true)
     | .ok outcome =>
+      -- Observe the advertised pool this read carried before the effect walk can
+      -- settle a caller's flush waiter, so a flush whose PONG answers it is a
+      -- valid pool-observation barrier. The guard avoids re-parsing/rebuilding on
+      -- every ordinary read; greeting-phase observation still updates or clears
+      -- advertised membership even when the carried list is unchanged.
+      let engine ←
+        if outcome.state.connection.connectUrls != engine.session.connection.connectUrls
+            || engine.session.connection.phase == .awaitingInfo then
+          let template := engine.attached.getD engine.selected
+          LeanIn.Task.Async.ofIO
+            (observeConnectUrls client engine
+              outcome.state.connection.connectUrls template)
+        else pure engine
       -- A read whose effects end in `reconnect` is a session-level request for
       -- a replacement — the parser's malformed remainder, a stale connection,
       -- or a retried authorization failure — and this client answers it
@@ -4442,7 +4609,11 @@ private def prepareEpisode (client : Client) (engineCell : EngineCell)
     | .error error => pure (.error error)
     | .ok state =>
       let engine ← LeanIn.Task.Async.ofIO (engineCell.read)
-      let next := { engine with session := state, channel := some channel }
+      let attachedEngine := { engine with attached := some setup.endpoint }
+      let observed ← LeanIn.Task.Async.ofIO
+        (observeConnectUrls client attachedEngine state.connection.connectUrls
+          setup.endpoint)
+      let next := { observed with session := state, channel := some channel }
       LeanIn.Task.Async.ofIO (engineCell.write next)
       LeanIn.Task.Async.ofIO (Client.setTlsFacts client
         (endpointTlsFacts? setup.endpoint))
@@ -4451,7 +4622,8 @@ private def prepareEpisode (client : Client) (engineCell : EngineCell)
       | none => pure ()
       pure (.ok (some next.epoch))
   else do
-    let epoch? ← attachReplacementEngine client engineCell setup.attempt channel
+    let epoch? ← attachReplacementEngine client engineCell setup.attempt setup.endpoint
+      channel
     pure (.ok epoch?)
 
 /-- The next owner step for an engine already persisted to its cell. -/
@@ -4853,20 +5025,20 @@ private def initialRetryEligible : ClientError → Bool
   | .cleanupFailed primary _ => initialRetryEligible primary
   | _ => true
 
-/-- Enter the initial-retry state for a retry-eligible first failure: announce
-attempt 1, schedule its retry wait, and resolve the start's ready cell so the
-caller receives a live client. -/
+/-- Enter the initial-retry state for a retry-eligible first failure: select the
+next known seed after the failed initial endpoint, announce attempt 1, schedule
+its retry wait, and resolve the start's ready cell so the caller receives a live
+client. -/
 private def enterInitialRetry (client : Client) (engineCell : EngineCell)
     (ready : ResultCell (Except ClientError Unit)) (error : ClientError) :
     LeanIn.Task.Async Unit := do
-  let engine : Engine :=
-    { session := initialState client.config false
-      config := client.config
-      reconnecting := true
-      attempt := 1 }
+  let base := initialEngine client.config (initialState client.config false)
+  let chosen := selectNextEndpoint base client.config.endpoint
+  let engine : Engine := { chosen with reconnecting := true, attempt := 1 }
   LeanIn.Task.Async.ofIO (engineCell.write engine)
+  LeanIn.Task.Async.ofIO (Client.syncRouteState client engine)
   pushEvent client (.reconnecting 1 error)
-  LeanIn.Task.background (recoveryDriver client 1)
+  LeanIn.Task.background (recoveryDriver client engine.selected 1)
   ResultCell.offer ready (.ok ())
 
 /-- One replacement episode: build a fresh setup for the attempt, run the
@@ -4877,18 +5049,20 @@ private def runReplacementEpisode {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     (client : Client) (engineCell : EngineCell) (attempt : Nat) :
     LeanIn.Task.Async Bool := do
   let config := client.config
+  let engine0 ← LeanIn.Task.Async.ofIO (engineCell.read)
+  let selected := engine0.selected
   let hooks ← LeanIn.Task.Async.ofIO LeanIn.Runtime.Hooks.new
   let clock := LeanIn.Runtime.Clock.live hooks
   let prefaceDeadlineMs ←
-    match config.endpoint with
+    match selected with
     | .tls _ _ _ _ => do
       let started ← LeanIn.Task.Async.ofIO client.recoveryClock.nowMs
       pure (some (started + config.connectTimeoutMs) : Option Nat)
     | _ => pure (none : Option Nat)
   let setup : EpisodeSetup :=
-    { endpoint := config.endpoint
+    { endpoint := selected
       timeoutMs := config.connectTimeoutMs
-      readSize := Channel.endpointReadSize config.endpoint
+      readSize := Channel.endpointReadSize selected
       prefaceDeadlineMs
       initial := false
       attempt
@@ -4902,7 +5076,7 @@ private def runReplacementEpisode {cap : Nat} (e : LeanIn.Runtime.Executor cap)
   match ← runEpisode e client engineCell setup record with
   | .setupFailed error =>
     let engine ← LeanIn.Task.Async.ofIO (engineCell.read)
-    let mapped := channelErrorToClient config.endpoint error
+    let mapped := channelErrorToClient selected error
     let keeper ← attemptFailedNow client engine mapped
     LeanIn.Task.Async.ofIO (engineCell.write keeper)
     if keeper.closed then do
@@ -4911,14 +5085,14 @@ private def runReplacementEpisode {cap : Nat} (e : LeanIn.Runtime.Executor cap)
       pure true
     else do
       LeanIn.Task.Async.ofIO (clearRedialRequest client)
-      LeanIn.Task.background (recoveryDriver client keeper.attempt)
+      LeanIn.Task.background (recoveryDriver client keeper.selected keeper.attempt)
       pure false
   | .bodyCompleted closeError? =>
     let report? ← LeanIn.Task.Async.ofIO (EpisodeRecord.read record)
     let engine ← LeanIn.Task.Async.ofIO (engineCell.read)
     match report? with
     | some (.setupFailed error) =>
-      let mapped := channelErrorToClient config.endpoint error
+      let mapped := channelErrorToClient selected error
       let keeper ← attemptFailedNow client engine mapped
       LeanIn.Task.Async.ofIO (engineCell.write keeper)
       if keeper.closed then do
@@ -4927,7 +5101,7 @@ private def runReplacementEpisode {cap : Nat} (e : LeanIn.Runtime.Executor cap)
         pure true
       else do
         LeanIn.Task.Async.ofIO (clearRedialRequest client)
-        LeanIn.Task.background (recoveryDriver client keeper.attempt)
+        LeanIn.Task.background (recoveryDriver client keeper.selected keeper.attempt)
         pure false
     | some .terminalClosed =>
       completeTerminal client engine closeError?
@@ -4935,7 +5109,7 @@ private def runReplacementEpisode {cap : Nat} (e : LeanIn.Runtime.Executor cap)
       pure true
     | some .redial =>
       LeanIn.Task.Async.ofIO (clearRedialRequest client)
-      LeanIn.Task.background (recoveryDriver client engine.attempt)
+      LeanIn.Task.background (recoveryDriver client engine.selected engine.attempt)
       pure false
     | some (.initialHandshakeFailed _) =>
       completeTerminal client engine closeError?
@@ -4974,7 +5148,7 @@ private partial def clientDriverLoop {cap : Nat} (e : LeanIn.Runtime.Executor ca
       else do
         let redial ← LeanIn.Task.Async.ofIO (takeRedialRequest client)
         if redial then
-          LeanIn.Task.background (recoveryDriver client keeper.attempt)
+          LeanIn.Task.background (recoveryDriver client keeper.selected keeper.attempt)
         clientDriverLoop e client engineCell
     | .retryDue attempt =>
       let engine ← LeanIn.Task.Async.ofIO (engineCell.read)
@@ -4997,7 +5171,7 @@ private partial def clientDriverLoop {cap : Nat} (e : LeanIn.Runtime.Executor ca
         else do
           let redial ← LeanIn.Task.Async.ofIO (takeRedialRequest client)
           if redial then
-            LeanIn.Task.background (recoveryDriver client keeper.attempt)
+            LeanIn.Task.background (recoveryDriver client keeper.selected keeper.attempt)
           clientDriverLoop e client engineCell
     | .bytes _ _ => clientDriverLoop e client engineCell
     | .greetingDeadline _ => clientDriverLoop e client engineCell
@@ -5082,7 +5256,7 @@ private def clientDriverStart {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     | some .redial =>
       let engine ← LeanIn.Task.Async.ofIO (engineCell.read)
       LeanIn.Task.Async.ofIO (clearRedialRequest client)
-      LeanIn.Task.background (recoveryDriver client engine.attempt)
+      LeanIn.Task.background (recoveryDriver client engine.selected engine.attempt)
       clientDriverLoop e client engineCell
     | none =>
       let engine ← LeanIn.Task.Async.ofIO (engineCell.read)
@@ -5101,6 +5275,9 @@ private def makeClient (config : Config) (lane : Lane) (tableId : Nat)
     LeanIn.Task.EAsync ClientError (Mailbox Nats.Event))
   let factsSlot ← (liftIO (Std.Mutex.new (none : Option Tls.Facts)) :
     LeanIn.Task.EAsync ClientError (Std.Mutex (Option Tls.Facts)))
+  let routeSlot ← (liftIO (Std.Mutex.new
+      ({ servers := effectiveSeedEndpoints config, current := none } : RouteState)) :
+    LeanIn.Task.EAsync ClientError (Std.Mutex RouteState))
   let cleanup ← (liftIO (ReplayCell.new (Option ClientError)) :
     LeanIn.Task.EAsync ClientError (ReplayCell (Option ClientError)))
   let terminal ← (liftIO (ReplayCell.new (Option ClientError)) :
@@ -5130,6 +5307,7 @@ private def makeClient (config : Config) (lane : Lane) (tableId : Nat)
       config
       eventSlot
       factsSlot
+      routeSlot
       inboxId := config.inboxId
       terminal
       cleanupOutcome := cleanup
@@ -5159,9 +5337,10 @@ private def startClient {cap : Nat} (e : LeanIn.Runtime.Executor cap)
   liftIO (registerLaneConnection tableId client)
   let ready ← (liftIO (ResultCell.new (α := Except ClientError Unit)) :
     LeanIn.Task.EAsync ClientError (ResultCell (Except ClientError Unit)))
-  let engineCell ← (liftIO (EngineCell.new
-      ({ session := initialState config false, config, epoch := 1 } : Engine)) :
+  let initial := initialEngine config (initialState config false)
+  let engineCell ← (liftIO (EngineCell.new initial) :
     LeanIn.Task.EAsync ClientError EngineCell)
+  liftIO (Client.syncRouteState client initial)
   LeanIn.Task.EAsync.ofAsync (LeanIn.Task.background
     (clientDriverStart e client engineCell ready greetingClockOverride))
   let _ ← (ResultCell.await ready : LeanIn.Task.EAsync ClientError Unit)
@@ -5693,6 +5872,23 @@ completion, not an independently observed flag: `sc_tls` v0.9.0 exposes no
 verified query (sc-tls-lean #27). -/
 def tlsFacts? (client : Client) : IO (Option Tls.Facts) :=
   client.factsSlot.atomically do pure (← get)
+
+/-- The known server endpoints in selection order, read without the owner lane:
+the latest advertised `connect_urls` first, configured seeds appended as
+fallback, deduplicated by host:port. An advertised address resolves to an
+endpoint derived from the advertising route's scheme, TLS configuration, target
+and read size; a configured seed address keeps the configured seed `Endpoint`
+shape. The slot is initialized from the configured seeds and retained after a
+carrier loss and after the terminal end. -/
+def serverPool (client : Client) : IO (List Endpoint) :=
+  client.routeSlot.atomically do pure (← get).servers
+
+/-- The endpoint of the currently attached carrier, read without the owner lane:
+`some` after an initial establishment and after a replacement carrier attaches,
+`none` before attach, while reconnecting between carriers, after a failed
+attempt and after the terminal end. -/
+def currentEndpoint? (client : Client) : IO (Option Endpoint) :=
+  client.routeSlot.atomically do pure (← get).current
 
 /-- Pop the latest unread lifecycle event, without waiting.
 

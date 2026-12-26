@@ -17,7 +17,7 @@ builds without a network beyond the flake's own inputs. Optional packages under
 `packages/` declare their own dependencies — a runtime, a crypto library, an
 HTTP library, a TLS stream — and the core never imports them;
 `scripts/check.sh` is the gate: it runs the core suite, the LeanIn package's
-five contract drivers and their default selectors, `packages/auth/scripts/test.sh`
+six contract drivers and their default selectors, `packages/auth/scripts/test.sh`
 (pure and live), the auth-nkey pure checks, the auth-nkey flow contract, the
 auth-nkey live script, the echo and JetStream echo builds, the JetStream echo's
 three live scenarios (JE1–JE3), the JetStream KV example's thirteen contracts
@@ -36,8 +36,9 @@ JQ1; PW1 and PW1-CAP; SM1–SM7; and JDP1–JDP3, whose selectors are `duplicate
 its sandboxed run performs the gate's explicit build steps and the pure checks,
 and prints `skipped` for each live step; a live step whose script builds its
 example is skipped whole, and the workspace gate runs those steps. The
-`leanin-nats-transport` package is listed explicitly: the script builds its five
-contract drivers (channel, client, service, dispatch and JetStream) and names
+`leanin-nats-transport` package is listed explicitly: the script builds its six
+contract drivers (channel, client, service, dispatch, JetStream and standalone
+cluster) and names
 their selectors, so its plain TCP and WebSocket channel selectors, the client
 `tcp`, `ws`, `lifecycle`, `errors`, `cross-call`, `released-loop`,
 `connection-handle` and `client-handle` selectors plus the `fetch` run, the
@@ -50,15 +51,15 @@ by default. The compiled-machine capability selectors `handler-publish`,
 `handler-await` and `handler-http` are named commands on the service driver
 outside that default gate loop, because `scripts/check.sh` is not edited; they
 are pinned by C14–C16 in `packages/transport-leanin/tests/L4-machine-handler.contract.md`.
-The slow set holds its channel and client TLS and `wss://` selectors, the
-service `tls` selector (TLS7 plus the WS2 wss service routes) and the channel
-`wsf` framing probe: they generate
-certificates or start real brokers or test-controlled loopback peers, so
-`scripts/check-slow.sh` (or `NATS_LEAN_SLOW=1` with `scripts/check.sh`) runs
-them and the default gate skips them. The slow set includes the channel
-`tls-mtls`, `tls-server-name`, `tls-insecure-refused`, `tls-facts`,
-`tls-reload`, `wss-server-name` and `wss-mtls` selectors and the client
-`tls-required`, `connection-tls-facts`, `client-tls-config` and
+The slow set holds its channel and client TLS and `wss://` selectors, the client
+cluster discovery and failover selector (`cluster`, CD1–CD5), the service `tls`
+selector (TLS7 plus the WS2 wss service routes) and the channel `wsf` framing
+probe: they generate certificates or start real brokers or test-controlled
+loopback peers, so `scripts/check-slow.sh` (or `NATS_LEAN_SLOW=1` with
+`scripts/check.sh`) runs them and the default gate skips them. The slow set
+includes the channel `tls-mtls`, `tls-server-name`, `tls-insecure-refused`,
+`tls-facts`, `tls-reload`, `wss-server-name` and `wss-mtls` selectors and the
+client `tls-required`, `connection-tls-facts`, `client-tls-config` and
 `client-wss-config` selectors. The LeanIn boundary's observed coverage
 is the channel `tls1`–`tls8`, `wss1`–`wss3` and `wsf` selectors, the channel
 `tls-mtls` (TLS10–TLS11), `tls-server-name` (TLS12), `tls-insecure-refused`
@@ -199,12 +200,22 @@ Lake manifest and the root flake's `leanin`, `sc-http-lean` and
 into. When a package adds a dependency, that dependency belongs in the flake's
 check inputs and in that package's manifest, never in the core.
 
-`packages/transport-leanin` runs in that gate: `scripts/check.sh` builds its five contract drivers and runs a partial selector
+`packages/transport-leanin` runs in that gate: `scripts/check.sh` builds its six contract drivers and runs a partial selector
 list (full list: `scripts/check.sh:79-130,307-330`); its TLS and `wss://`
 selectors (including `tls-mtls`, `tls-server-name`, `tls-insecure-refused`,
 `tls-facts`, `tls-reload`, `wss-server-name`, `wss-mtls`, `tls-required`,
-`connection-tls-facts`, `client-tls-config` and `client-wss-config`), service
-`tls` and channel `wsf` are in the slow set.
+`connection-tls-facts`, `client-tls-config` and `client-wss-config`), the client
+cluster discovery and failover selector (`cluster`, CD1–CD5), service `tls` and
+channel `wsf` are in the slow set.
+`Nats.Connection` parses and carries `INFO.connect_urls` as data and never follows
+an advertised address; the LeanIn transport maintains the seed and advertised
+server pool (`Connection.Config.seeds`, `Connection.serverPool`,
+`Connection.currentEndpoint?`) and follows it for failover under the shared
+recovery policy, while caller `close`/`drain` stay terminal. Advertised
+`connect_urls` are client TCP listener addresses (`ws_connect_urls` is not
+parsed), so a `ws`/`wss` route dialing an advertised address may fail behind a
+ws/wss-only ingress or distinct WS port and fall through the pool and seeds; the
+live cluster contracts CD1–CD5 run over plaintext `tcp`.
 `packages/transport-leanin/tests/L0-pin-migration.contract.md` M7 pins the
 three sc-http-lean requirements and the flake/manifest staging for them; M2–M5
 retain their selector accounting, and the focused `ws3`/`ws18`–`ws25` selectors
@@ -309,15 +320,16 @@ says which instrument produced it.
   contract steps — including the service example's JS1–JS4 and the queue,
   push-window, service-micro and dead-letter examples' JQ1, PW1/PW1-CAP, SM1–SM7
   and JDP1–JDP3 — are run by `scripts/check.sh`, as is the `leanin-nats-transport`
-  package: its five contract drivers are explicit in the script rather than
+  package: its six contract drivers are explicit in the script rather than
   derived, and its plain TCP/WebSocket channel and client selectors, fetch run,
   service selectors, dispatch selectors (`ar`, `ha`, `hc`, `hb`, `hw`, `hf`,
   `hq`, `hd`, `ec`) and the broker-backed JetStream driver's selectors (`c1`–`c6`,
   `c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`,
-  `broker`)   are in the default set. The slow set under `scripts/check-slow.sh`
+  `broker`) are in the default set. The slow set under `scripts/check-slow.sh`
   is LeanIn's channel and client TLS/`wss://` selectors (including the
   mTLS, server-name, insecure-refusal, facts, reload, `tls_required` and
-  TLS/WSS configuration selectors), the service `tls` selector and the channel
+  TLS/WSS configuration selectors), the client cluster discovery and failover
+  selector (`cluster`, CD1–CD5), the service `tls` selector and the channel
   `wsf` framing probe; `nix flake check` builds the
   packages, the gate's explicit example builds and the pure checks in a sandbox
   and prints `skipped` for each live step, while the live example scenarios run
@@ -384,7 +396,7 @@ says which instrument produced it.
   packages, example builds and the pure checks in a sandbox and prints `skipped`
   for each live step, while the live example scenarios run in the workspace gate
   (the check workflow runs it too).
-- The core suite has 568 checks, including the 19 header checks
+- The core suite has 605 checks, including the 19 header checks
   (`NatsTest/Client/Headers.lean`) covering `HeaderBlock.fromPairs`, the
   exact-byte merge helpers and canonical encoding. The transport package's
   `connection-handle`, `client-handle` and `service-handle` selectors run in

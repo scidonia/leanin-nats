@@ -12,10 +12,10 @@ Everything described here is pure data and functions, except a service handler's
 `Nats.JetStream.Service.Policy.run` (the dedupe store's `IO` behind a mutex),
 `Nats.Service.Micro.build` with its injectable `Clock`, the JetStream runtime's
 three `IO` loops, and the three JetStream clients' caller-supplied callbacks.
-Neither the protocol, the client model, the JetStream value and model modules,
+Neither the protocol, the cluster pool, the client model, the JetStream value and model modules,
 the policy `Model` and `Invariants`, nor the micro encoders name `IO`, read a
 clock, spawn a thread, open a socket or touch a file (`Nats/Wire.lean:1-22`, `Nats/Auth.lean:1-35`,
-`Nats/Connection.lean:1-48`, `Nats/Headers.lean:1-29`, `Nats/Headers/Builder.lean:1-8`,
+`Nats/Cluster.lean:1-16`, `Nats/Connection.lean:1-59`, `Nats/Headers.lean:1-29`, `Nats/Headers/Builder.lean:1-8`,
 `Nats/Client/Session.lean:1-78`, `Nats/Service/Session.lean:1-43`,
 `Nats/JetStream/Consumer.lean:1-29`, `Nats/JetStream/Delivery.lean:1-67`,
 `Nats/JetStream/Submit.lean:1-45`). In the core,
@@ -45,9 +45,10 @@ are outside this map's scope.
 | module | role | entry points |
 | --- | --- | --- |
 | [Nats/Wire.lean](../Nats/Wire.lean) | the protocol's byte format and the view decoder | `encode` (`Nats/Wire.lean:710`), `decode` (`Nats/Wire.lean:922`), `decodeSlice` (`:997`), `ownFrame` (`:529`), `rebase` (`:536`), `Buffer` (`:1120`) |
-| [Nats/Info.lean](../Nats/Info.lean) | the `INFO` options object | `Nats.Info.parse` (`Nats/Info.lean:408`) |
+| [Nats/Info.lean](../Nats/Info.lean) | the `INFO` options object and its carried `connect_urls` array | `Nats.Info.parse` (`Nats/Info.lean:480`) |
 | [Nats/Auth.lean](../Nats/Auth.lean) | credentials and `CONNECT` auth fields | `Nats.Auth.parseCreds` (`Nats/Auth.lean:334`), `Nats.Auth.jwtAuth` (`Nats/Auth.lean:444`) |
-| [Nats/Connection.lean](../Nats/Connection.lean) | the protocol machine | `Nats.Connection.start` (`:335`), `tlsDemandUnmet` (`:361`), `handshake` (`:375`), `deliver` (`:424`), `feed` (`:578`), `publish` (`:628`) |
+| [Nats/Connection.lean](../Nats/Connection.lean) | the protocol machine, including the carried `connect_urls` list | `Nats.Connection.start` (`:411`), `tlsDemandUnmet` (`:437`), `handshake` (`:451`), `update` (`:642`), `deliver` (`:504`), `feed` (`:748`), `publish` (`:798`) |
+| [Nats/Cluster.lean](../Nats/Cluster.lean) | the pure server pool: address parsing, ordered deduplication, latest-advertisement replacement and cyclic next-server selection | `Address` (`Nats/Cluster.lean:24`), `parseAddress?` (`:97`), `dedupe` (`:109`), `Pool` (`:123`), `Pool.known` (`:133`), `Pool.fromSeeds` (`:138`), `Pool.observeAdvertised` (`:144`), `Pool.nextAfter` (`:168`) |
 | [Nats/Headers.lean](../Nats/Headers.lean) | the `HMSG` header block as ranges of the header view, and its canonical encoder | `Nats.Headers.parseHeaders` (`:371`), `HeaderBlock.encode` (`:520`), `HeaderBlock.encodedSize` (`:397`), `isNoResponders` (`:259`) |
 | [Nats/Headers/Builder.lean](../Nats/Headers/Builder.lean) | the pure checked from-pairs header builder and exact-byte-key default merge helpers | `HeaderBlock.fromPairs` (`:55`), `HeaderBlock.mergeFields` (`:68`), `Nats.Headers.mergeHeaders` (`:80`) |
 | [Nats/Msg.lean](../Nats/Msg.lean) | a delivered message, every byte field a view of its own frame | `Nats.Msg` (`:37`) |
@@ -82,7 +83,7 @@ are outside this map's scope.
 | [Nats/Connection/Invariants/DeliveryOwnership.lean](../Nats/Connection/Invariants/DeliveryOwnership.lean) | the connection delivery carries the message's views | `deliver_emits_exact_views_after_sub_lookup` (`:9`) |
 | [Nats/Connection/Invariants.lean](../Nats/Connection/Invariants.lean) | the axiom gate command and connection registrations | `#assert_core_axioms` (`:48`), its thirteen registrations (`:85-219`) |
 | [Nats/Client/Invariants/](../Nats/Client/Invariants/) | theorems about the client model | the gated client-model and ownership results; `QueueOwnership.deliverTo_queue_retains_exact_msg` (`QueueOwnership.lean:37`), `RequestOwnership.deliverTo_request_settlement_preserves_msg` (`RequestOwnership.lean:29`) |
-| [NatsTest/](../NatsTest/Harness.lean) | the checks | `NatsTest.check` (`NatsTest/Harness.lean:18`), one `run` per module, `main` (`NatsTest/Main.lean:20`) |
+| [NatsTest/](../NatsTest/Harness.lean) | the checks | `NatsTest.check` (`NatsTest/Harness.lean:18`), one `run` per module, `main` (`NatsTest/Main.lean:22`) |
 
 The import graph runs one way from bytes to the session. `Nats.Info` imports
 `Nats.Wire`, `Nats.Auth` imports `Nats.Info`, `Nats.Connection` imports
@@ -94,16 +95,18 @@ the facade. The service model's modules take only the wire, subject and header t
 `Nats/Service/Handler` imports `Nats/Wire`, `Nats/Subject` and `Nats/Headers`,
 and `Nats/Service/Session` imports the handler and `Nats/Headers`, so the
 responder side holds no connection and no client session.
-`Nats.lean:10-35` imports the core modules together with the four invariant roots,
-including `Nats.Headers.Builder` at `:16` so the root library exports it. The
+`Nats.lean:10-36` imports the core modules together with the four invariant roots,
+including `Nats.Cluster` at `:15` and `Nats.Headers.Builder` at `:17` so the root
+library exports them. `Nats.Cluster` imports nothing: it is pure data and total
+functions over addresses and pools, consumed by the LeanIn transport. The
 JetStream configuration and administration modules are one-way leaves: they import
 `Nats.Subject`, `Nats.Wire` and each other where their subjects and bytes need them;
-the root imports the two administration leaves (`Nats.lean:28-29`), so the stream and
+the root imports the two administration leaves (`Nats.lean:29-30`), so the stream and
 consumer configuration records, the shared API error, `Nats.JetStream.Types` and the
 acknowledgement module are all in the root's closure. The root's other JetStream
 imports are the group's axiom gate and the five top-level model and exchange modules
 — `Nats/JetStream/Delivery`, `Nats/JetStream/Submit`, `Nats/JetStream/Get`,
-`Nats/JetStream/Kv` and `Nats/JetStream/Object` (`Nats.lean:30-35`). `Get` and the
+`Nats/JetStream/Kv` and `Nats/JetStream/Object` (`Nats.lean:31-36`). `Get` and the
 two administration leaves bring `Lean.Data.Json` and the shared
 `Nats.JetStream.Api.Error` object into the closure, and the gate's own imports bring
 the consumer model, its result modules, the fetch receive machine and the delivery
@@ -136,7 +139,7 @@ same theorem for its own frame walk; and `Nats/Client/Session.lean:84` imports
 the machine bundle for the phase facts its accounting lemmas use. That is what
 lets a production definition's termination be discharged by a proved bound
 rather than an assumption. The library root's imports of `Nats.lean:14`,
-`Nats.lean:25`, `Nats.lean:27` and `Nats.lean:30` are the other direction: the gate
+`Nats.lean:26`, `Nats.lean:28` and `Nats.lean:31` are the other direction: the gate
 runs because the root imports all four gate modules. The connection gate imports the
 two result bundles, the INFO witness bundle and the six ownership bundles
 (`Nats/Connection/Invariants.lean:29-38`), the client gate the
@@ -177,8 +180,12 @@ result and the delivery engine's result module
    supply (`tlsDemandUnmet`, `:361`; `handshake`, `:375`). Otherwise it is answered
    with `CONNECT` built by `connectOptions` (`:246-260`), whose `tls_required` is the
    carrier's fact. A later
-   `INFO` goes through `update`, which applies the payload limit it carries and
-   rebuilds nothing (`Nats/Connection.lean:476-485`).
+   `INFO` goes through `update`, which applies the payload limit it carries, replaces
+   the carried `connect_urls` list when the member is present or keeps it when the
+   member is omitted, and rebuilds nothing (`Nats/Connection.lean:642-656`). The core
+   never dials or follows an advertised address; the LeanIn transport builds the
+   server pool from `Nats.Cluster` and the advertised list (`Connection.Config.seeds`,
+   `Connection.serverPool`, `Connection.currentEndpoint?`).
 6. **Credentials.** Credential text → `Nats.Auth.parseCreds` → a `Creds` value; a
    chosen `Nats.Connection.Credential` becomes `CONNECT` auth fields through
    `Nats.Auth`'s four constructors (`Nats/Auth.lean:334-351,353-364`,
@@ -279,8 +286,8 @@ nix develop -c bash scripts/check.sh
 ```
 
 `lake build` is enough to run the axiom gate: `Nats.lean:14` imports
-`Nats.Connection.Invariants`, `Nats.lean:25` imports `Nats.Client.Invariants`,
-`Nats.lean:27` imports `Nats.Service.Invariants` and `Nats.lean:30` imports
+`Nats.Connection.Invariants`, `Nats.lean:26` imports `Nats.Client.Invariants`,
+`Nats.lean:28` imports `Nats.Service.Invariants` and `Nats.lean:31` imports
 `Nats.JetStream.Invariants`,
 and the gate is an elaborator command that runs whenever a module listing its
 names is elaborated (`Nats/Connection/Invariants.lean:16-27`,
@@ -293,7 +300,7 @@ check whose assertion fails is reported only by `nats-test`, the run
 elaborate fails `lake build`.
 
 `scripts/check.sh` is the workspace gate: it runs the core suite, the
-`leanin-nats-transport` package's five contract drivers and their default selectors,
+`leanin-nats-transport` package's six contract drivers and their default selectors,
 `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure checks, flow
 contract and live script, the echo and JetStream echo builds, the JetStream
 echo's three live scenarios (the round trip, terminal malformed work, and a
@@ -321,7 +328,8 @@ and `service-handle` selectors, the dispatch `ar`, `ha`, `hc`, `hb`, `hw`, `hf`,
 (including `tls-mtls`, `tls-server-name`, `tls-insecure-refused`, `tls-facts`,
 `tls-reload`, `wss-server-name` and `wss-mtls`) and `wsf` probe, the client
 `tls`/`wss` selectors (including `tls-required`, `connection-tls-facts`,
-`client-tls-config` and `client-wss-config`) and the service `tls` selector are
+`client-tls-config` and `client-wss-config`), the client cluster discovery and
+failover selector (`cluster`, CD1–CD5) and the service `tls` selector are
 the slow set under `scripts/check-slow.sh`. `nix flake check` sets
 `NATS_LEAN_SANDBOX=1`, so its sandboxed run performs the gate's explicit build
 steps and the pure checks and prints `skipped` for each live step; the workspace

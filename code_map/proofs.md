@@ -130,7 +130,7 @@ separate declarations `Nats.Msg` (`Nats/Msg.lean:37`), `Nats.Options`
 (`Nats/Subscription.lean:46`), `Nats.Subscription` (`:83`), `Nats.Event`
 (`Nats/Client.lean:51`), `Nats.RequestError` (`Nats/Request.lean:23`) and
 `Nats.Headers.HeaderError` (`Nats/Headers.lean:230`). `Nats.Subscription` and
-`Nats.Connection.Subscription` (`Nats/Connection.lean:90`) are distinct structures, not
+`Nats.Connection.Subscription` (`Nats/Connection.lean:100`) are distinct structures, not
 an alias and a copy.
 
 ### The inbound payload limit (C40–C41)
@@ -478,7 +478,7 @@ the command directly, but the default build does not import it: its block
    `throwError`, so the module — and therefore `lake build` — fails (`:70-81`).
 
 Because it is an elaborator command, it runs when a module listing names is elaborated,
-and `Nats.lean:14`, `Nats.lean:25`, `Nats.lean:27` and `Nats.lean:30` import the four
+and `Nats.lean:14`, `Nats.lean:26`, `Nats.lean:28` and `Nats.lean:31` import the four
 gate modules, so the default library build cannot skip any of them. A gate that no
 default target imported would be inert; this one is in the default target. The command
 takes names, not a module, so each audited theorem is listed explicitly in one of the
@@ -647,7 +647,7 @@ No theorem in this repository bridges to a LeanIn axiom or states a LeanIn
 model result, so `#assert_core_axioms` is not extended: the core package
 declares no LeanIn dependency (`lakefile.toml`; `lake-manifest.json` packages
 list empty), `Nats` and `NatsTest` import no LeanIn module, and the gate modules
-are imported at `Nats.lean:14`, `:25`, `:27` and `:30`. The transport package's
+are imported at `Nats.lean:14`, `:26`, `:28` and `:31`. The transport package's
 only theorems are two private helpers, `lookupBundle_subject` and
 `wildcard_mem_handlers_of_handlersFor`
 (`packages/transport-leanin/NatsTransport/LeanIn/Service.lean:666-678,794-799`),
@@ -666,8 +666,8 @@ composition theorem.
 | C27 | `Nats.Auth.decodeSeed_bad_crc_names_checksum` (`Nats/Auth.lean:608`), over `userSeedBytesWithBadCrc` (`:592`) | Present: `NatsTest/Auth.lean:368`, applying the theorem to the `seedBadChecksum` fixture |
 | C28 | `Machine.recoverable_err_step_reports_exact_text` (`Nats/Connection/Invariants/Machine.lean:1881`) | 2 examples, `:1892`, `:1899` |
 | C29 | `Machine.msg_step_delivery_names_frame_sid` (`:1690`), `Machine.hmsg_step_delivery_names_frame_sid` (`:1703`) | 2 examples, `:1717`, `:1727` |
-| C30 | `Machine.later_info_replaces_carried_max_payload` (`:733`) | Present: `Nats/Connection/Invariants/InfoWitness.lean:75`, a literal step from a carried `4` to the fixed frame's `8` |
-| C31 | no theorem: the suite's shape | `closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged` (`NatsTest/Connection.lean:978`) is the retired journey check, now ordinary |
+| C30 | `Machine.later_info_replaces_carried_max_payload` (`:733`) | Present: `Nats/Connection/Invariants/InfoWitness.lean:75`, a literal step from a carried `4` to the fixed frame's `8`; the fixed frame omits `connect_urls`, so the added defaulted `connectUrls` field of `Nats.Info.Info` and `Nats.Connection.State` leaves the statement unchanged |
+| C31 | no theorem: the suite's shape | `closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged` (`NatsTest/Connection.lean:1049`) is the retired journey check, now ordinary |
 
 The seven theorems are gated (`Nats/Connection/Invariants.lean:170-176`). C26's two
 statements are universally quantified and proved, and the tree contains their concrete
@@ -675,14 +675,17 @@ witnesses; the field checks `jwtFields` (`NatsTest/Auth.lean:596`) and
 `jwtFieldsSendTheTokenItself` (`:605`) cover the exact seeded and bearer `CONNECT`
 shapes. C30's witness is the literal step whose `hparse` is C36's fixed `INFO`
 evaluation; the runtime check `aLaterGreetingReplacesTheEnforcedPayloadLimit`
-(`NatsTest/Connection.lean:463`) exercises the same path. C35's fixed member list is
+(`NatsTest/Connection.lean:534`) exercises the same path. The defaulted
+`connectUrls` field (`Nats/Info.lean:391`, `Nats/Connection.lean:377`) is carried as
+data and does not enter C30's payload-limit statement. C35's fixed member list is
 `InfoWitness.jwt_payload_members`; the runtime check `readsPayloadSubject`
 (`NatsTest/Auth.lean:298`) exercises the same payload.
 
 C31's other half is structural: the three separate sample-assertion modules are gone,
-and the suite is one entry point over one harness. `NatsTest/Main.lean:8-16` imports
-the eight check groups — wire, `INFO`, auth, the machine, the client model, JetStream,
-the JWT handshake and the service model — and `NatsTest/Main.lean:21-28` runs them.
+and the suite is one entry point over one harness. `NatsTest/Main.lean:8-18` imports
+the ten check groups — wire, `INFO`, auth, the machine, the cluster pool, the client
+model, JetStream, the JWT handshake and the service model — and
+`NatsTest/Main.lean:23-34` runs them.
 `NatsTest.JetStream` imports twenty-two check modules — twenty-one that run and
 the compile-only umbrella (`NatsTest/JetStream.lean:7-28`) — and its `run` calls
 each run module's checks (`:33-57`); the client model is six modules under
@@ -695,7 +698,12 @@ credentials file's JWT payload, and `Nats.Info.parse` on `{"max_payload":8}`.  E
 declared as a theorem and reduced with `decide +kernel`, so the kernel performs the
 evaluation and the gate audits it; `native_decide` would have added its own axiom.
 `Nats.Info.Info` derives `DecidableEq`, and `InfoWitness` supplies the structural
-`Except` decision procedure over the results.
+`Except` decision procedure over the results. `Nats.Info.Info` now also carries the
+defaulted `connectUrls : Option (List String) := none` parsed from top-level
+`INFO.connect_urls`; the fixed `{"max_payload":8}` evaluation yields
+`connectUrls := none`, so C35–C36 are unchanged. `Nats.Cluster` adds no audited
+theorem and no axiom registration; its pure functions are checked in
+`NatsTest/Cluster.lean`, and the gate's 164 names are unchanged.
 
 | id | declarations | witness |
 | --- | --- | --- |
@@ -707,13 +715,13 @@ evaluation and the gate audits it; `native_decide` would have added its own axio
 | id | declaration | status |
 | --- | --- | --- |
 | C32 | `Wire.decode_success_strictly_consumes` (`Nats/Connection/Invariants/Wire.lean:324`), gated | witness at `:1286`: a `PING` frame plus one stray byte leaves a strictly smaller remainder |
-| C33 | `takeFrames` (`Nats/Connection.lean:562`) | structural: a private total definition whose recursion is measured by `buf.size`, with the strict-decrease proof `decodeSlice` returns in its own result (`:568`); no proposition to witness, and its behaviour is covered by the connection checks |
-| C34 | `Nats.Connection.feed_refines_decoded_frames` (`Nats/Connection.lean:870`), gated | 4 examples, `:1076` (the trace), `:1084` (the malformed feed), `:1102` (the failure suffix), `:1113` (an unfinished frame kept as the buffer) |
+| C33 | `takeFrames` (`Nats/Connection.lean:732`) | structural: a private total definition whose recursion is measured by `buf.size`, with the strict-decrease proof `decodeSlice` returns in its own result (`:738-739`); no proposition to witness, and its behaviour is covered by the connection checks |
+| C34 | `Nats.Connection.feed_refines_decoded_frames` (`Nats/Connection.lean:1065`), gated | 4 examples, `:1271` (the trace), `:1279` (the malformed feed), `:1297` (the failure suffix), `:1308` (an unfinished frame kept as the buffer) |
 
-C34 is stated over `DecodeTrace` (`Nats/Connection.lean:745`), a three-constructor
+C34 is stated over `DecodeTrace` (`Nats/Connection.lean:940`), a three-constructor
 relation: stop on an incomplete frame, stop on a malformed one, or take a frame and
 continue. That is how a statement names the splitter's frames without naming the
-private definition; `takeFrames_trace` (`:770`) connects the definition to the relation.
+private definition; `takeFrames_trace` (`:965`) connects the definition to the relation.
 The theorem quantifies over arbitrary bytes and requires only that the connection is not
 already terminal, and its malformed branch says the appended failure effects contain no
 `Send`. The view decoder's own agreement with the reference decoder is

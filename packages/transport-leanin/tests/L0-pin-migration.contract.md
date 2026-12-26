@@ -12,14 +12,18 @@ staging declarations, and the current-pin documentation, accounting and
 source-comment read-back.
 
 The package's manifest and the root flake inputs and lock are read as files.
-The five non-default contract drivers are `nats-transport-leanin-contract-channel`,
+The six non-default contract drivers are `nats-transport-leanin-contract-channel`,
 `nats-transport-leanin-contract-client`, `nats-transport-leanin-contract-service`,
-`nats-transport-leanin-contract-jetstream` and
-`nats-transport-leanin-contract-dispatch`, each built by its own target
+`nats-transport-leanin-contract-jetstream`,
+`nats-transport-leanin-contract-dispatch` and
+`nats-transport-leanin-contract-cluster`, each built by its own target
 name. A named selector prints one observation row per relation and ends with a
 final `result` row naming the selector; a row carries `|PASS|` or `|FAIL|`. The
 drivers exit `0` when every relation holds, `1` when a relation fails, and `2`
-when the run could not reach its observations.
+when the run could not reach its observations. The standalone cluster driver
+takes `cluster` (CD1–CD5 in order) and focused `cluster cd1`–`cluster cd5`
+selectors, rejects an unknown selector with exit `3`, and its `cluster` selector
+runs in the slow set.
 
 Focused runs, from the repository root, use the repository dev shell:
 
@@ -30,11 +34,13 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-service'
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-jetstream'
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-cluster'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel <selector>'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client <selector>'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-service <selector>'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-jetstream <selector>'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch <selector>'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-cluster cluster'
 ```
 
 ## M1 — the manifest and root flake pin LeanIn v0.34.0, sc-http v0.29.0 and a direct sc_tls v0.9.0
@@ -104,7 +110,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   manifest, would build against a different LeanIn, HTTP codec or TLS session
   than the declarations name.
 
-## M2 — the package builds, the five drivers build, and the shared libraries export their initializers
+## M2 — the package builds, the six drivers build, and the shared libraries export their initializers
 
 - **Actor:** a package maintainer invoking the repository dev shell's Lake and
   symbol read-back commands, then one contract-driver execution.
@@ -115,7 +121,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 - **Given:** the repository checkout with the pinned LeanIn, `http` and `sc_tls`
   packages available to the package's Lake workspace, and the dev shell
   providing the Lean toolchain and system libraries.
-- **When:** the maintainer builds the package and the five contract drivers,
+- **When:** the maintainer builds the package and the six contract drivers,
   reads the exported library initializers from the three shared libraries, and
   runs one contract selector from M3. The initializer read-back uses:
 
@@ -126,7 +132,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   ```
 
 - **Then:** `nix develop -c bash -c 'cd packages/transport-leanin && lake build'`
-  exits `0`; each of the five contract-driver build commands exits `0` and
+  exits `0`; each of the six contract-driver build commands exits `0` and
   produces its executable under `packages/transport-leanin/.lake/build/bin/`;
   `libleanin_x2dnats_x2dtransport_NatsTransportLeanIn.so` exports
   `initialize_leanin_x2dnats_x2dtransport_NatsTransportLeanIn` together with
@@ -142,7 +148,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   precompilation.
 - **Why:** the package and its drivers load their Lean libraries as native
   plugins, and a library initializer exists only when the library's module set
-  includes its root module and the library is precompiled. Building all five
+  includes its root module and the library is precompiled. Building all six
   targets and running one selector confirms the pinned LeanIn and `http`
   packages elaborate, link and load at runtime rather than only resolving in
   the manifest.
@@ -153,7 +159,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 - **Boundary:** the external process invocation of each contract-driver
   executable with one named selector, reading its exit status and its stdout
   observation rows.
-- **Given:** the five contract-driver executables built; every selector's
+- **Given:** the six contract-driver executables built; every selector's
   loopback broker, peer or certificate fixture is local to the run, and no
   selector reaches a network outside loopback.
 - **When:** for each row of the reference table, the maintainer runs
@@ -172,6 +178,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-jetstream <selector>'
   nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
   nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch <selector>'
+  nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-cluster'
+  nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-cluster cluster'
   ```
 
 - **Then:** every selector exits `0`, prints no row carrying `|FAIL|`, and the

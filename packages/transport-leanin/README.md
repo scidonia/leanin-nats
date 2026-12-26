@@ -20,7 +20,12 @@ refusing text frames on the binary route, and keeping the
 NATS-visible typed failures. There is one channel value and one connection
 engine per worker, not four implementations. The five service routes serve all
 four carriers — `tcp`, `tls`, `ws` and `wss` — on a `Service` handle's worker
-connection through the per-worker connection engine and its socket view.
+connection through the per-worker connection engine and its socket view. The
+`Connection` owner accepts additional seeds in `Connection.Config.seeds` and
+maintains the server pool from the configured seeds and `INFO.connect_urls`
+(`Connection.serverPool`, `Connection.currentEndpoint?`), following it for
+failover on an established loss or a retry-eligible failed attempt while a
+caller's `close`/`drain` stays terminal.
 
 ## Files
 
@@ -28,13 +33,13 @@ connection through the per-worker connection engine and its socket view.
 |---|---|
 | `NatsTransport/LeanIn/Channel.lean` | the one socket value: `Endpoint`, `connect`, `read?`, the cancelable `readCancelable?`, `write`, `close` and the negotiated-TLS-facts accessor `tlsFacts?` over the pinned LeanIn TCP client, this package's verified TLS stream and the WebSocket adapter backed by `WebSocketLeanin` |
 | `NatsTransport/LeanIn/WebSocket.lean` | the thin adapter over `WebSocketLeanin.Client` and its `Socket` view: maps the endpoint/TLS configuration (including the W3 `writeQueue`, `outboundFragmentBytes`, `maxOutboundMessageBytes`, `socketWriteChunkBytes` and `closeTimeout` knobs) and the worker's hooks, clock and stop onto `TransportLeanin.Controls`, builds one connection with one `SendMailbox` for writes and flushes, keeps `Http.WebSocket.RetainedBuffer` for its retained read suffix, refuses text frames on the binary route, and exposes the whole-message (`recv`, `recv?`, `sendBinary`) and Socket-pattern (`read?`, `readWith?`, `write`, `flush`, `close`, `peerCloseInfo?`, `stream`) surfaces; it contains no RFC 6455 codec |
-| `NatsTransport/LeanIn/Connection.lean` | the public worker connection owner: `Connection.Config`, `ConnectionError`, `ReconnectStatus`/`ReconnectEvent`, `startOn`, lifecycle operations, the lane-free `tlsFacts?` accessor, `Connection.Testing`, the program-owned registry (`closeAll`/`drainAll`), and the transport-internal bridge for the handles |
+| `NatsTransport/LeanIn/Connection.lean` | the public worker connection owner: `Connection.Config` (including `seeds`), `ConnectionError`, `ReconnectStatus`/`ReconnectEvent`, `startOn`, lifecycle operations, the lane-free `tlsFacts?`, `serverPool` and `currentEndpoint?` accessors, `Connection.Testing`, the program-owned registry (`closeAll`/`drainAll`), and the transport-internal bridge for the handles |
 | `NatsTransport/LeanIn/Client.lean` | the short-lived worker-bound client handle: `Client.Config` defaults, `Connection.client`, the sealed `Client` and `Subscription` types, forwarded operations with default merge/prefix/timeout/options, and per-handle close isolation |
 | `NatsTransport/LeanIn/Service.lean` | the short-lived worker-bound service handle: `Service.Config`, `Connection.service`, the five routes taking a `Service`, registration and queued-publication defaults, `Service.capability`, `Service.drain`/`Service.close`, and the sealed `Responder` |
 | `NatsTransport/LeanIn/Handler.lean` | the service handler values: `Reply`/`ioHandler`, the opaque `Capability` environment with read-only accessors `push`/`client`/`http`/`clock` and awaitable lane-bound operations `publish`/`request`/`httpSend`/`currentOwnerLane?`, the supplied `HttpPool` seam and typed `HttpExchangeError`, and the compiled-machine adapter `Machine`/`MachineHandler`/`machineHandler` |
-| `NatsTransport/LeanIn/Dispatch.lean` | the worker connection engine: one connection per worker, with `tcp`/`tls` episodes run as the compiled `PinnedConn`-carried `connectionBody`/`connectionReader` machines over `Runtime.connectPinned` and `ws`/`wss` episodes run as compiled non-`PinnedConn` `wsConnectionBody`/`wsConnectionReader` machines spawned on the worker lane with `DispatchRoute` awaits and a pinned `WebSocketLeanin` dial; compiled local-dispatch `async def` machines, session state, reconnect and handler runtime; the retained bounded `Handoff` primitive; and the `Episode`/`PullSubscription` facade with read-only subscription observation |
-| `NatsTransportLeanInTest/` | the loopback TCP smoke, the controlled peers and fixtures, and the five non-default contract drivers: channel, client, service, dispatch and JetStream |
-| `tests/` | the channel, client, service, dispatch and JetStream contracts, one file per carrier or lifecycle family where it applies |
+| `NatsTransport/LeanIn/Dispatch.lean` | the worker connection engine: one connection per worker, with `tcp`/`tls` episodes run as the compiled `PinnedConn`-carried `connectionBody`/`connectionReader` machines over `Runtime.connectPinned` and `ws`/`wss` episodes run as compiled non-`PinnedConn` `wsConnectionBody`/`wsConnectionReader` machines spawned on the worker lane with `DispatchRoute` awaits and a pinned `WebSocketLeanin` dial; compiled local-dispatch `async def` machines, session state, the server pool (configured seeds plus latest advertised `connect_urls`, route slot, pool observation and next-server failover selection), reconnect and handler runtime; the retained bounded `Handoff` primitive; and the `Episode`/`PullSubscription` facade with read-only subscription observation |
+| `NatsTransportLeanInTest/` | the loopback TCP smoke, the controlled peers and fixtures, and the six non-default contract drivers: channel, client, service, dispatch, JetStream and standalone cluster |
+| `tests/` | the channel, client, service, dispatch, JetStream and cluster contracts, one file per carrier or lifecycle family where it applies |
 
 The package declares the `NatsTransportLeanIn` library, whose globs compile
 the umbrella root `NatsTransportLeanIn.lean` and everything under
@@ -48,8 +53,8 @@ loads a library's lib-level dynlib as a plugin and calls its library
 initializer, which exists only when the library has a root module in its module
 set. The default executable is the
 loopback TCP smoke `nats-transport-leanin-smoke`; the channel, client,
-service, dispatch and JetStream contract drivers are non-default executables
-built by target name, and each compiles its own root module. The executables name
+service, dispatch, JetStream and standalone cluster contract drivers are
+non-default executables built by target name, and each compiles its own root module. The executables name
 `-luv`, `-lssl` and
 `-lcrypto`: `-luv` is the libuv that LeanIn's `netuv` extern library wraps, and
 `-lssl -lcrypto` are the OpenSSL libraries the directly required `sc_tls` v0.9.0
@@ -557,7 +562,7 @@ directly.
 `Nats.Headers` parses the `HMSG` header block into a `HeaderBlock` of an
 optional status and ordered `key: value` pairs, and `HeaderBlock.encode` is the
 canonical writer. The pure core module `Nats/Headers/Builder.lean` (exported by
-`Nats.lean:16`) adds:
+`Nats.lean:17`) adds:
 
 - `HeaderBlock.fromPairs : List (Nats.Wire.View × Nats.Wire.View) →
   Except Nats.Headers.HeaderError Nats.Headers.HeaderBlock` — validates every
@@ -579,7 +584,7 @@ canonical writer. The pure core module `Nats/Headers/Builder.lean` (exported by
 
 The builder module is pure and performs no IO. The core suite carries 19 header
 checks in `NatsTest/Client/Headers.lean`, five of them for the builder and merge
-surface, inside the 472 `nats-test` checks.
+surface, inside the 605 registered `nats-test` checks.
 
 ## The connection, Client and Service handles
 
@@ -595,6 +600,7 @@ and the reconnect policy fields:
 ```lean
 structure Config where
   endpoint : Endpoint := .tcp "127.0.0.1" 4222
+  seeds : List Endpoint := []
   credential : Option Nats.Connection.Credential := none
   signer : Nats.Auth.Signer := Nats.Connection.noSigner
   inboxId : String := "transport"
@@ -611,7 +617,35 @@ structure Config where
 The endpoint is the channel's own value, so host, port, read size and the TLS
 configuration (`caFile`, `clientCertFile`, `clientKeyFile`, `serverName`,
 `insecureSkipVerify`) are stated once. There is no URL parser and no second copy
-of those fields.
+of those fields. `seeds` adds further seed routes after `endpoint`: the effective
+seeds are `endpoint :: seeds`, deduplicated by host:port with the first
+configured `Endpoint` shape kept.
+
+**The server pool and failover.** The pool holds the configured seeds and the
+latest advertised `INFO.connect_urls` list. An advertised `host:port` parses to an
+`Address` and resolves to an `Endpoint` derived from the advertising route's
+scheme, TLS configuration, target and read size; an address matching a configured
+seed keeps that seed's `Endpoint` shape, and an invalid advertised entry is
+skipped. The greeting, every later or asynchronous `INFO`, and a replacement
+greeting update the pool (and publish it) before a flush waiter settles; a later
+`INFO` omitting `connect_urls` keeps the last advertised list, while a replacement
+greeting without `connect_urls` falls back to the advertised membership being
+empty (the seeds stay known). `Connection.serverPool` returns the known endpoints
+in selection order — latest advertised entries first, configured seeds appended
+as fallback, deduplicated by host:port — initialized from the configured seeds and
+retained after a carrier loss and after the terminal end.
+`Connection.currentEndpoint?` returns the attached carrier's endpoint: `some`
+after the initial establishment and after a replacement carrier attaches, and
+`none` before attach, while reconnecting between carriers, after a failed attempt
+and after the terminal end. The initial attempt dials the first effective seed
+(`endpoint`); a retry-eligible initial failure selects the next configured seed;
+an established carrier or peer loss selects the cyclic next known server,
+preferring a different server when one exists; and each failed replacement
+attempt selects the next known server before its retry delay. Selection runs under
+the unchanged `Nats.Client.Recovery` budget and delay policy. A caller's
+`Connection.close` and `Connection.drain` are terminal requests: no replacement
+is dialed, `currentEndpoint?` becomes `none`, and `serverPool` remains readable;
+the server- or peer-initiated loss is the recovery case.
 
 `Connection.startOn` validates a `.tls`/`.wss` endpoint's `Tls.Config` before
 claiming the lane or starting an episode, returning `ConnectionError.tls` with
@@ -687,8 +721,9 @@ state through `Nats.Client.Session.onLoss`, and asks the shared
 next, how long its wait may take, whether a pending publish still fits the
 offline writer, and in what order a replacement replays retained state. A retry
 on the same worker lane waits the fixed wait plus a jitter sample — the `tls`
-bound on the direct-TLS and `wss://` carriers — re-dials the retained
-`Endpoint`, answers the replacement's `INFO`, replays the retained
+bound on the direct-TLS and `wss://` carriers — dials the selected pool endpoint
+(the next known server after the lost or failed one, or the first seed initially),
+answers the replacement's `INFO` and updates the pool from it, replays the retained
 subscriptions, then writes the publications accepted while offline, then
 re-arms the flushes the caller queued — the replay order the shared
 `Nats.Client.Recovery` policy states. This package keeps the dialling, timers,
@@ -701,7 +736,11 @@ caller effect stay terminal. An observed WebSocket peer Close or an abrupt
 carrier end without a peer Close is ordinary end of stream on the view and is
 classified as a carrier loss by the NATS reconnect policy, not as a protocol
 failure; malformed frames, text refusals and message/fragment bounds stay typed
-`.protocol` failures. Other initial establishment/greeting failures are
+`.protocol` failures. A caller's `Connection.close` or `Connection.drain` is a
+deliberate terminal request and never fails over to another known server: it
+leaves `currentEndpoint?` as `none` and retains `serverPool`, while server or
+peer loss follows the recovery policy and pool selection above. Other initial
+establishment/greeting failures are
 retry-eligible when `Connection.Config.retryOnFailedConnect := true`. A drain
 asked for while reconnecting ends the connection with
 `ConnectionError.reconnecting` rather than a completed drain,
@@ -716,7 +755,11 @@ stalling retries. `retryOnFailedConnect` defaults false, so an ordinary
 failure returns a live connection that reports attempt one and retries to a
 successful initial session. `Connection.Config.reconnectBufferBytes` is a
 pre-append threshold of 8 MiB of serialized wire bytes by default, so an
-admitted command is appended whole.
+admitted command is appended whole. Advertised `connect_urls` are client TCP
+listener addresses and `ws_connect_urls` is not parsed, so a `ws`/`wss` route
+that dials an advertised address with the advertising route's shape may fail
+behind a ws/wss-only ingress or a distinct WS port and then fall through the
+known pool and seeds.
 
 `ConnectionError` names the layer that failed: `.connect`, `.connectTimeout`,
 `.tls`, `.handshake`, `.command`, `.transport`, `.protocol`, `.peerClosed` and
@@ -729,8 +772,8 @@ a closed client or service handle whose connection remains open.
 failure first and appends the cleanup failures collected after a setup error.
 `.fetchRequest` reports a pull refused before anything was sent — a stream or
 consumer name that is not a single subject token, or a request the encoder will
-not write. `.unsupportedScheme` is declared at `Connection.lean:69` and matched
-by `ConnectionError.message` (`Connection.lean:118`, whose text says the client
+not write. `.unsupportedScheme` is declared at `Connection.lean:79` and matched
+by `ConnectionError.message` (`Connection.lean:126`, whose text says the client
 connects `tcp`, `tls`, `ws` and `wss` endpoints); the connection accepts all
 four `Endpoint` constructors and parses no URL, and the service routes serve
 all four carriers without constructing it.
@@ -744,6 +787,14 @@ The connection's public operations are:
   the `Connection` handle.
 - `Connection.config connection` — the configuration the connection was built
   from, read-only and lane-free.
+- `Connection.serverPool connection` — the known server endpoints in selection
+  order (latest advertised `INFO.connect_urls` first, configured seeds appended as
+  fallback, deduplicated by host:port), read-only and lane-free; initialized from
+  the configured seeds and retained after a loss and after the terminal end.
+- `Connection.currentEndpoint? connection` — the attached carrier's endpoint,
+  read-only and lane-free: `some` after an initial or replacement attach, `none`
+  before attach, while reconnecting, after a failed attempt and after the terminal
+  end.
 - `Connection.verifyWorker connection` — verifies that the calling step runs on
   the connection's owning worker lane, refusing `.workerUnbound` or
   `.wrongWorker`.
@@ -1327,11 +1378,12 @@ their call bindings, the retired owner-path CPS partial definitions' absence,
 the compiled `wsConnectionBody`/`wsConnectionReader`/`setupWebSocketChannel`
 anchors, the old bridge setup's absence from `setupEpisodeChannel`, and retained
 controls. `scripts/check.sh`
-builds all five drivers and runs the dispatch selectors `ar`, `ha`, `hc`, `hb`,
+builds all six drivers and runs the dispatch selectors `ar`, `ha`, `hc`, `hb`,
 `hw`, `hf`, `hq`, `hd` and `ec`, the client `connection-handle` and
 `client-handle` selectors, and the service `service`, `machine`, `drain`,
-`failure` and `service-handle` selectors by default; `tls` and the channel and
-client TLS selectors are in the slow set.
+`failure` and `service-handle` selectors by default; `tls`, the channel and
+client TLS selectors and the standalone cluster driver's `cluster` selector are
+in the slow set.
 The ten focused
 dispatch selectors above are available as named commands on the dispatch driver
 and are not wired into that default selector list.
@@ -1359,10 +1411,10 @@ plus the four channel carriers.
 
 ## Contract commands
 
-The channel, client, service, dispatch and JetStream drivers are non-default
-targets. Build a driver by target name, then run one selector. These are the
-commands from the contracts' own `Focused runs` blocks, run from the repository
-root:
+The channel, client, service, dispatch, JetStream and standalone cluster drivers
+are non-default targets. Build a driver by target name, then run one selector.
+These are the commands from the contracts' own `Focused runs` blocks, run from
+the repository root:
 
 ```bash
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-channel'
@@ -1471,6 +1523,31 @@ selectors of their own, and
 `reconnect-controls` takes `l6`, `l7` or both. The `tcp` contract's
 `Focused runs` block also unsets the test-only `NATS_LEANIN_C4_TEST_MODE` seam
 before building and running.
+
+The standalone cluster driver `nats-transport-leanin-contract-cluster`
+(`NatsTransportLeanInTest/ContractCluster.lean`) has selector `cluster` (CD1–CD5
+in order) plus focused `cluster cd1`–`cluster cd5` selectors; each prints
+`CLUSTER|<scenario>|<relation>|PASS|<detail>` or `|FAIL|<detail>` rows, each
+scenario ends with `CLUSTER|result|PASS|CD<n>`, and the run ends with
+`CLUSTER|result|PASS|cluster` (or `cluster cd<n>` for a focused selector). Exit
+`0` is all relations passing, `1` a relation failure, `2` a setup failure
+(including a `nats-server` report other than exactly `nats-server: v2.15.3`), and
+`3` an unknown selector; no arguments behaves like `cluster`. CD1 and CD2 run two
+isolated loopback `nats-server` 2.15.3 nodes on one cluster (CD1 pool and current
+server from `INFO.connect_urls`; CD2 stops the first with `SIGTERM` and requires
+failover to the second with subscription delivery); CD3–CD5 use controlled
+loopback peers (multi-seed order, later-`INFO` pool update and invalid/omitted
+member, caller close/drain no failover). The contract is
+`tests/L8-client-cluster-failover.contract.md`. Build and run it:
+
+```bash
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-cluster'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-cluster cluster'
+```
+
+The driver is built in the package build step (`scripts/check.sh:93`) and its
+`cluster` selector runs in the slow block (`scripts/check.sh:331`,
+sandbox-skipped); the default selector loops are unchanged.
 
 The service driver's selectors are `service`, `machine`, `drain`, `failure`,
 `wildcard`, `overlap`, `service-handle`, `tls`, `c2`, `service-without-hp4`,
@@ -1588,7 +1665,12 @@ created`/connection id before parsed `CONNECT`/`PUB`/`PONG`.
 The package's contract files under `tests/` are observations of that broker
 build, those peer behaviors, the test-defined transports and those fixture
 certificates — not a promise about another server version, a proxy or a trust
-store this repository does not run.
+store this repository does not run. The cluster contracts CD1–CD5
+(`tests/L8-client-cluster-failover.contract.md`) run CD1 and CD2 over two isolated
+loopback `nats-server` 2.15.3 nodes on one cluster (CD2 sends `SIGTERM` to the
+first node) and CD3–CD5 over controlled loopback listeners; advertised
+`connect_urls` are the nodes' TCP client listener addresses, `ws_connect_urls` is
+not parsed, and no remote-cluster `wss` observation exists.
 
 The package's TLS boundary coverage observed on this pin is the channel
 `tls1`–`tls8`, `ws1`, `ws2`, `ws4`, `ws18`–`ws25` and `wss1`–`wss3` selectors,
@@ -1818,15 +1900,21 @@ source-level observation rather than an axiom audit.
   are retry-eligible; among greeting failures, only a greeting that demands a
   credential none was supplied for (`.handshake .authRequired`) remains terminal.
   A malformed frame remainder, a WebSocket protocol/text/bounds refusal, a command
-  refusal, a failed caller effect, and a clean close or drain are not retried. Its
-  evidence is the
-  `reconnect-replay` selector's controlled loopback peers and run-generated
-  certificates — one established loss on each of `tcp`, `tls`, `ws` and `wss` —
-  together with the `reconnect-controls` selector's controlled plaintext `tcp`
-  peer, which covers the initial-retry controls and the exhausted replacement
-  deadlines on that one carrier and claims no carrier coverage of its own: not
-  a broker, a proxy, a remote cluster, an mTLS handshake, or a periodic
-  heartbeat, none of which this recovery adds.
+  refusal, a failed caller effect, and a clean close or drain are not retried.
+  Caller `close`/`drain` therefore never fail over to another known server: no
+  replacement dial is made, `currentEndpoint?` becomes `none`, and `serverPool`
+  is retained. The evidence for the reconnect policy is the `reconnect-replay`
+  selector's controlled loopback peers and run-generated certificates — one
+  established loss on each of `tcp`, `tls`, `ws` and `wss` — together with the
+  `reconnect-controls` selector's controlled plaintext `tcp` peer, which covers
+  the initial-retry controls and the exhausted replacement deadlines on that one
+  carrier and claims no carrier coverage of its own: not a broker, a proxy, a
+  remote cluster, an mTLS handshake, or a periodic heartbeat. The separate cluster
+  contracts CD1–CD5 cover the pool and failover over a live two-node plaintext
+  `tcp` cluster and controlled peers; advertised `connect_urls` are TCP client
+  listener addresses and `ws_connect_urls` is not parsed, so a `ws`/`wss` route
+  that dials an advertised address may fail behind a ws/wss-only ingress or a
+  distinct WS port and fall through the pool and seeds.
 - `Client.publish client subject payload (headers : Option Nats.Headers.HeaderBlock := none)`
   applies the handle's subject prefix and default-header merge, then emits a
   `PUB` for `none` and an `HPUB` carrying the block for `some`.
@@ -1882,7 +1970,7 @@ source-level observation rather than an axiom audit.
   peer on its own `Runtime.Listener` reached over a direct LeanIn TCP
   connection; they are not a claim about another broker, a general HTTP server,
   a proxy or a network outside loopback.
-- `scripts/check.sh` builds the five contract drivers and runs the plain TCP
+- `scripts/check.sh` builds the six contract drivers and runs the plain TCP
   and WebSocket channel selectors (`tcp1`, `tcp2`, `ws1`, `ws2`, the `lbc*`
   stop/deadline family, `l1c1`–`l1c4`, `can5`; the focused `ws3`, `ws4` and
   `ws18`–`ws25` channel selectors are run by name, with `ws23`/`ws24`/`ws25`
@@ -1897,7 +1985,8 @@ source-level observation rather than an axiom audit.
   `tls-insecure-refused`, `tls-facts`, `tls-reload`, `wss-server-name` and
   `wss-mtls`) and `wsf` probe, the client `tls`/`wss` selectors (including
   `tls-required`, `connection-tls-facts`, `client-tls-config` and
-  `client-wss-config`) and the service `tls` selector are in the slow set
+  `client-wss-config`), the standalone cluster driver's `cluster` selector
+  (CD1–CD5) and the service `tls` selector are in the slow set
   (`scripts/check-slow.sh` or `NATS_LEAN_SLOW=1`). The client's
   `reconnect-replay` and `reconnect-controls` selectors are not in that list, so
   the gate does not run the recovery or the retry-control contracts; their
