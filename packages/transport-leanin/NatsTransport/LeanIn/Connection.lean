@@ -30,8 +30,9 @@ runs on a worker checks the calling lane: an unbound context fails with
 worker is refused with `ConnectionError.wrongWorker`. A worker with a live
 connection refuses a second start with `ConnectionError.connectionExists`. The
 lane-free observations `Connection.config`, `Connection.onTerminal`,
-`Connection.nextReconnectEvent?` and `Connection.tlsFacts?` read only immutable
-configuration, stored ids or the terminal/event/facts slots and require no
+`Connection.nextReconnectEvent?`, `Connection.tlsFacts?`,
+`Connection.serverPool` and `Connection.currentEndpoint?` read only immutable
+configuration, stored ids or the terminal/event/facts/route slots and require no
 worker lane.
 
 **The engine owns the live connection.** The session state, mailboxes, pending
@@ -249,7 +250,8 @@ namespace Connection
 
 The endpoint is the channel's own `Endpoint`, so host, port, read size and the
 direct-TLS trust configuration are stated once and in the layer that uses them;
-this module adds no URL parser and no second copy of those fields. The
+this module adds no URL parser and no second copy of those fields. `seeds` adds
+further seed routes after `endpoint`, deduplicated by host:port. The
 credential and the signer are the core connection's values, and `inboxId` is the
 token the core builds request inboxes from. `connectTimeoutMs` bounds the wait
 for the server's greeting, so a listener that accepts and never speaks does not
@@ -257,6 +259,11 @@ hang `startOn`. -/
 structure Config where
   /-- Where and how to connect. -/
   endpoint : Endpoint := .tcp "127.0.0.1" 4222
+  /-- Additional seed routes after `endpoint`, in list order. The effective
+  seeds are `endpoint :: seeds`, deduplicated by host:port with the first
+  configured `Endpoint` shape kept; seeds remain in the known server pool as the
+  fallback after advertised addresses. -/
+  seeds : List Endpoint := []
   /-- The credential `CONNECT` carries, when there is one. -/
   credential : Option Nats.Connection.Credential := none
   /-- The signer that answers a greeting's nonce. -/
@@ -344,6 +351,7 @@ private def liftEngine {α : Type}
 
 private def toEngineConfig (config : Config) : WorkerEngine.Config :=
   { endpoint := config.endpoint
+    seeds := config.seeds
     credential := config.credential
     signer := config.signer
     inboxId := config.inboxId
@@ -372,6 +380,28 @@ private def mapReconnectEvent (event : WorkerEngine.ReconnectEvent) : ReconnectE
 
 /-- The configuration this connection was built from, read-only. -/
 def config (connection : Connection) : Config := (impl connection).config
+
+/-- The known server endpoints in selection order, read-only and lane-free (no
+worker-lane check, like `tlsFacts?` and `nextReconnectEvent?`).
+
+The order is the latest advertised `INFO.connect_urls` addresses first and the
+configured seeds appended as fallback, deduplicated by host:port. An advertised
+`host:port` resolves to an `Endpoint` derived from the advertising route's
+scheme, TLS configuration, target and read size; an address matching a
+configured seed keeps the configured seed `Endpoint` shape. The value is
+initialized from the configured seeds (`endpoint :: seeds`) and is retained
+after a carrier loss and after the terminal end. -/
+def serverPool (connection : Connection) : IO (List Endpoint) :=
+  WorkerEngine.Client.serverPool (core connection)
+
+/-- The attached carrier's endpoint, read-only and lane-free (no worker-lane
+check, like `tlsFacts?` and `nextReconnectEvent?`).
+
+`some` after the initial establishment and after a replacement carrier attaches;
+`none` before attach, while reconnecting between carriers, after a failed
+attempt, and after the terminal end. -/
+def currentEndpoint? (connection : Connection) : IO (Option Endpoint) :=
+  WorkerEngine.Client.currentEndpoint? (core connection)
 
 /-- Verify that the calling step runs on the worker lane that owns this
 connection, refusing an unbound context with `workerUnbound` and another
