@@ -25,7 +25,7 @@ It also holds a transport-neutral responder runtime,
 record; no package in this tree imports it. The session is pure; the runtime is
 where serving happens in `IO`, and a handler's `respond` and `respondWithPublish`
 fields are the model's `IO` hooks. The runtime is not in `Nats.lean`'s import graph
-(`Nats.lean:10-35`), so a consumer of the pure model does not pull it in. It
+(`Nats.lean:10-36`), so a consumer of the pure model does not pull it in. It
 adds no second copy of the model's
 semantics: each inbound message becomes a `Nats.Service.Request` for
 `Nats.Service.Session.step` under the model mutex, the handler's `respond` runs
@@ -68,22 +68,32 @@ lives under `packages/` as its own Lake package:
 |---|---|---|
 | `auth/` | the user/password and token credentials; no crypto | the core |
 | `auth-nkey/` | seed-only NKey, seeded `.creds` JWT and bearer JWT; Ed25519 via OpenSSL | the core, OpenSSL |
-| `transport-leanin/` | the transport boundary: the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, the public worker-bound `Connection` owner started per worker with `Connection.startOn`, short-lived `Client` and `Service` handles created by `Connection.client`/`Connection.service` with independent per-handle defaults, the shared typed `ConnectionError`, the program-owned connection registry (`Connection.closeAll`/`drainAll`), the worker connection engine serving client operations and durable service registrations (`tcp`/`tls` episodes over the compiled `PinnedConn`-carried `connectionBody`/`connectionReader` machines and `Runtime.connectPinned`; `ws`/`wss` episodes over compiled non-`PinnedConn` `wsConnectionBody`/`wsConnectionReader` machines spawned on the worker lane with a pinned `WebSocketLeanin` dial and no second connection), the thin `WebSocketLeanin` adapter (one send mailbox per connection over `SendMailbox.offer` and `flushMailbox`/`writtenSeq`, with `write` and `sendBinary` payloads chunked at `min(socketWriteChunkBytes, writeQueue.maxQueuedBytes)` when the byte bound is positive (default 1 MiB) and flush-before-offer at `maxQueuedMessages`/`maxQueuedBytes` bounds so payloads beyond the queue bound complete as consecutive binary messages, mapped `writeQueue`/`outboundFragmentBytes`/`maxOutboundMessageBytes` and `closeTimeout` default `none` with caller-set bounded budgets, one `writeLock` across each whole write operation and `closeLock` then `writeLock` for close/abort, `Http.WebSocket.RetainedBuffer`/`ByteView` retained-suffix reads, pre-dial target validation, text refusal, 8 MiB/65,536-fragment bounds; `Socket.readView?`/`readWithView?` delegation and `Client.startPump` not adopted), bounded JetStream reply-stream fetch, the JetStream runtime adapter over Flow/Pull/Push, the retained bounded `Handoff` with the `Episode`/`PullSubscription` facade, and the five service routes registered on a `Service` handle's worker connection over all four carriers — `tcp`, `tls`, `ws` and `wss` — through the per-worker connection engine and its socket view; direct `tls://` uses the package's own `Tls.lean` over the directly required `sc_tls` v0.9.0 session (with `Tls.startOn`/`Tls.readPrefaceOn` over any `LeanIn.Net.Transport` handle plus unchanged `PinnedClient` wrappers), while `wss://` maps its `caFile` into `WebSocketLeanin`'s `TransportLeanin.Config` over the same `sc_tls` v0.9.0 session; `Tls.Handshake` remains available and not adopted and `Tls.Server` (server-mode record session) is available and not adopted; the v0.29.0 new features (H2 non-retaining client streaming #240, adaptive `.negotiate` ALPN #241, server-side TLS #238) are available and not adopted, deferred migrations | the core, LeanIn v0.34.0 (`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`; inherited `leanin-core` path entry at `.lake/packages/leanin/leanin-core`; single `libleanin_LeanIn.so` loader; `sc_tls` v0.9.0 required directly at `d6496a88f9a08288b9fb418a40144095175deb86`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.29.0 at `b3e08795ea06af0ec02ef3d3d0487270b57b829f` (`http`, `«transport-leanin»` and `«websocket-leanin»`) |
+| `transport-leanin/` | the transport boundary: the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, the public worker-bound `Connection` owner started per worker with `Connection.startOn`, short-lived `Client` and `Service` handles created by `Connection.client`/`Connection.service` with independent per-handle defaults, the shared typed `ConnectionError`, the seed and advertised `INFO.connect_urls` server pool (`Connection.Config.seeds`, `Connection.serverPool`, `Connection.currentEndpoint?`) with failover across known servers while caller close/drain stay terminal, the program-owned connection registry (`Connection.closeAll`/`drainAll`), the worker connection engine serving client operations and durable service registrations (`tcp`/`tls` episodes over the compiled `PinnedConn`-carried `connectionBody`/`connectionReader` machines and `Runtime.connectPinned`; `ws`/`wss` episodes over compiled non-`PinnedConn` `wsConnectionBody`/`wsConnectionReader` machines spawned on the worker lane with a pinned `WebSocketLeanin` dial and no second connection), the thin `WebSocketLeanin` adapter (one send mailbox per connection over `SendMailbox.offer` and `flushMailbox`/`writtenSeq`, with `write` and `sendBinary` payloads chunked at `min(socketWriteChunkBytes, writeQueue.maxQueuedBytes)` when the byte bound is positive (default 1 MiB) and flush-before-offer at `maxQueuedMessages`/`maxQueuedBytes` bounds so payloads beyond the queue bound complete as consecutive binary messages, mapped `writeQueue`/`outboundFragmentBytes`/`maxOutboundMessageBytes` and `closeTimeout` default `none` with caller-set bounded budgets, one `writeLock` across each whole write operation and `closeLock` then `writeLock` for close/abort, `Http.WebSocket.RetainedBuffer`/`ByteView` retained-suffix reads, pre-dial target validation, text refusal, 8 MiB/65,536-fragment bounds; `Socket.readView?`/`readWithView?` delegation and `Client.startPump` not adopted), bounded JetStream reply-stream fetch, the JetStream runtime adapter over Flow/Pull/Push, the retained bounded `Handoff` with the `Episode`/`PullSubscription` facade, the standalone cluster contract driver (`nats-transport-leanin-contract-cluster`, `cluster` selector CD1–CD5), and the five service routes registered on a `Service` handle's worker connection over all four carriers — `tcp`, `tls`, `ws` and `wss` — through the per-worker connection engine and its socket view; direct `tls://` uses the package's own `Tls.lean` over the directly required `sc_tls` v0.9.0 session (with `Tls.startOn`/`Tls.readPrefaceOn` over any `LeanIn.Net.Transport` handle plus unchanged `PinnedClient` wrappers), while `wss://` maps its `caFile` into `WebSocketLeanin`'s `TransportLeanin.Config` over the same `sc_tls` v0.9.0 session; `Tls.Handshake` remains available and not adopted and `Tls.Server` (server-mode record session) is available and not adopted; the v0.29.0 new features (H2 non-retaining client streaming #240, adaptive `.negotiate` ALPN #241, server-side TLS #238) are available and not adopted, deferred migrations | the core, LeanIn v0.34.0 (`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`; inherited `leanin-core` path entry at `.lake/packages/leanin/leanin-core`; single `libleanin_LeanIn.so` loader; `sc_tls` v0.9.0 required directly at `d6496a88f9a08288b9fb418a40144095175deb86`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.29.0 at `b3e08795ea06af0ec02ef3d3d0487270b57b829f` (`http`, `«transport-leanin»` and `«websocket-leanin»`) |
 
 All three exist. A package is added when its work starts, not before.
 
 `packages/transport-leanin` is the transport boundary and builds and runs its
 contracts from its directory
 (`nix develop -c bash -c 'cd packages/transport-leanin && lake build'`);
-`scripts/check.sh` builds its five contract drivers and runs a partial selector
+`scripts/check.sh` builds its six contract drivers and runs a partial selector
 list (full list: `scripts/check.sh:79-130,307-330`), leaving its TLS and
 `wss://` selectors (including `tls-mtls`, `tls-server-name`,
 `tls-insecure-refused`, `tls-facts`, `tls-reload`, `wss-server-name`,
 `wss-mtls`, `tls-required`, `connection-tls-facts`, `client-tls-config` and
-`client-wss-config`), service `tls` and channel `wsf` in the slow set. Each
+`client-wss-config`), the client cluster discovery and failover selector
+(`cluster`, CD1–CD5), service `tls` and channel `wsf` in the slow set. Each
 NATS-using worker owns one connection started by `Connection.startOn` on that
 worker's executor; worker selection uses the public machine-awaitable
-`Task.Async.currentOwnerLane?` accessor directly.
+`Task.Async.currentOwnerLane?` accessor directly. The connection accepts
+additional seeds (`Connection.Config.seeds`), maintains the pool from the
+configured seeds and advertised `INFO.connect_urls` (`Connection.serverPool`,
+`Connection.currentEndpoint?`), and selects the next known server under the
+shared `Nats.Client.Recovery` policy on initial retry, established loss and
+failed replacement attempts while caller `close`/`drain` stay terminal.
+Advertised `connect_urls` are client TCP listener addresses (`ws_connect_urls`
+is not parsed), so a `ws`/`wss` route dialing an advertised address may fail
+behind a ws/wss-only ingress or distinct WS port and fall through the pool and
+seeds; the live cluster contracts CD1–CD5 run over plaintext `tcp`.
 The public `Connection` owner is created by `Connection.startOn`; short-lived
 `Client` and `Service` handles created by `Connection.client` and
 `Connection.service` carry independent defaults and reach the worker connection
@@ -349,9 +359,9 @@ redelivery, JS4 pull failure exit), the queue, push-window, service-micro and
 dead-letter examples' builds and their thirteen live steps (JQ1; PW1 and
 PW1-CAP; SM1–SM7; and JDP1–JDP3, selectors `duplicate`, `dead-letter` and
 `eviction`) as separate steps, and the `leanin-nats-transport` contract drivers.
-LeanIn is explicit in the script, which builds the package's five drivers
-(channel, client, service, dispatch and JetStream) and names their selectors,
-so its plain TCP and WebSocket channel selectors, the client `tcp`, `ws`,
+LeanIn is explicit in the script, which builds the package's six drivers
+(channel, client, service, dispatch, JetStream and standalone cluster) and names
+their selectors, so its plain TCP and WebSocket channel selectors, the client `tcp`, `ws`,
 `lifecycle`, `errors`, `cross-call`, `released-loop`, `connection-handle` and
 `client-handle` selectors plus the fetch run, the service `service`, `machine`,
 `drain`, `failure` and `service-handle` selectors, the dispatch `ar`, `ha`,
@@ -363,7 +373,8 @@ LeanIn's channel and client TLS and `wss://` selectors (including the channel
 `tls-mtls`, `tls-server-name`, `tls-insecure-refused`, `tls-facts`,
 `tls-reload`, `wss-server-name` and `wss-mtls` selectors and the client
 `tls-required`, `connection-tls-facts`, `client-tls-config` and
-`client-wss-config` selectors), the service `tls`
+`client-wss-config` selectors), the client cluster discovery and failover
+selector (`cluster`, CD1–CD5), the service `tls`
 selector and the channel `wsf` framing probe, not the default gate. The LeanIn
 boundary's observed coverage is the channel `tls1`–`tls8`, `wss1`–`wss3` and
 `wsf` selectors, the channel `tls-mtls` (TLS10–TLS11), `tls-server-name`
@@ -371,7 +382,11 @@ boundary's observed coverage is the channel `tls1`–`tls8`, `wss1`–`wss3` and
 (TLS15), `wss-server-name` (WSS8) and `wss-mtls` (WSS9) selectors, the client
 `tls`/`wss` selectors including the ported TLS2/3/5/8/9 relations and the new
 `client-tls-config` (C25), `client-wss-config` (C26), `tls-required` (C23) and
-`connection-tls-facts` (C24) selectors, and
+`connection-tls-facts` (C24) selectors, the cluster driver's `cluster` selector
+(CD1–CD5: seed and advertised `INFO.connect_urls` pool, live two-node failover
+with subscription delivery, multi-seed order, later-`INFO` update and caller
+close/drain no failover, over plaintext `tcp` and controlled loopback peers;
+`packages/transport-leanin/tests/L8-client-cluster-failover.contract.md`), and
 the service `tls` selector. Channel WSS2 passes with the exact TLS refusal
 `the server's certificate chain did not verify`; the untrusted connection
 receives no Upgrade. TLS2/3/5 are kept-as and ported, TLS7 is ported to the

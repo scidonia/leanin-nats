@@ -97,35 +97,50 @@ text, and `CONNECT`'s options are passed through as text; interpreting either is
 ## `Nats.Info` — the `INFO` options object
 
 `Nats/Info.lean` reads one JSON object, not JSON in general: the values the client
-acts on are top-level strings, numbers and booleans, and a member the client does not
-know is skipped whole rather than searched for (`:1-22`).
+acts on are top-level strings, numbers, booleans and the `connect_urls` array, and
+a member the client does not know is skipped whole rather than searched for
+(`:1-25`).
 
-**The record.** `Info` (`:295-321`) carries `serverId`, `version`, `proto`,
-`maxPayload`, `clientId`, `nonce`, and the booleans `authRequired`, `tlsRequired`,
-`tlsAvailable`, `headers`, `jetstream`. Every field defaults, so an absent member
-keeps the protocol's reading. `Nats.Connection` reads six of them when it builds the
-handshake: `tlsRequired`, `authRequired`, `nonce`, `proto`, `maxPayload`, `headers`
-(`Nats/Connection.lean:375-390`). The rest are carried in the value and have no
-consumer in the machine.
+**The record.** `Info` (`:361-392`) carries `serverId`, `version`, `proto`,
+`maxPayload`, `clientId`, `nonce`, the booleans `authRequired`, `tlsRequired`,
+`tlsAvailable`, `headers`, `jetstream`, and `connectUrls : Option (List String)`.
+Every field defaults, so an absent member keeps the protocol's reading; an absent
+`connect_urls` is `none` and an empty array is `some []`. `Nats.Connection` reads
+`tlsRequired`, `authRequired`, `nonce`, `proto`, `maxPayload` and `headers` when it
+builds the handshake and copies `connectUrls` into `State.connectUrls`
+(`Nats/Connection.lean:451-470`); `update` applies `maxPayload` and `connectUrls` on
+a later `INFO` (`:642-656`). The rest are carried in the value and have no consumer
+in the machine.
 
-**Scanning.** `skipSpace` (`:38`), `skipString` (`:67`) and `skipValue` (`:146`) are
+**Scanning.** `skipSpace` (`:41`), `skipString` (`:70`) and `skipValue` (`:149`) are
 total, each measured by `buf.size - i`; the string scan consumes an escaped byte pair
-so `\"` cannot close a string (`:60-84`), and the value scan balances arrays and
-objects while skipping strings inside them (`:135-187`). `members` (`:367`) requires
+so `\"` cannot close a string (`:65-85`), and the value scan balances arrays and
+objects while skipping strings inside them (`:142-188`). `members` (`:438`) requires
 exactly one top-level object and nothing after it; the recursive `scanMembers` is
-private (`:328`). Monotonicity lemmas (`skipSpace_ge` `:50`, `skipString_gt`/`_le`
-`:125`,`:133`, `skipValue_ge` `:234`) are what let the scans be measured and what the
+private (`:400`). Monotonicity lemmas (`skipSpace_ge` `:53`, `skipString_gt`/`_le`
+`:128`,`:136`, `skipValue_ge` `:237`) are what let the scans be measured and what the
 `decreasing_by` blocks use.
 
-**Decoding one member.** `decodeString` (`:256`) refuses any string holding a
-backslash, rather than decoding an escape by guesswork; `decodeNat` (`:271`) goes
+**Decoding one member.** `decodeString` (`:259`) refuses any string holding a
+backslash, rather than decoding an escape by guesswork; `decodeNat` (`:274`) goes
 through `Nats.Wire.decimalNat?`, the same scan a frame's count uses; `decodeBool`
-(`:281`) accepts `true` and `false` only. A known member with the wrong type is an
-error, not a default (`:388-407`), because a wrong limit in `CONNECT` is worse than
+(`:284`) accepts `true` and `false` only. A known member with the wrong type is an
+error, not a default (`:460-476`), because a wrong limit in `CONNECT` is worse than
 refusing the server.
 
+**The `connect_urls` array.** `decodeStringArray` (`:341`) reads a top-level JSON
+array of `"host:port"` strings, decoding each element with `decodeString` so an
+escape is refused as in a scalar member; whitespace around brackets, entries and
+commas is insignificant, `[]` yields `some []`, and an absent member stays `none`.
+A wrong-typed member (string, object, number), a non-string element, a trailing,
+leading or repeated comma, an unterminated array or bytes after `]` is an error.
+The private `scanStringArray` (`:300`) is total, measured by `buf.size - j`, and
+`ofMembers` (`:460`) routes `connect_urls` to it (`:475`).
+
 **Left to other layers.** Unknown members are dropped, so nothing downstream can
-follow `connect_urls`, `ws_connect_urls` or `ldm`; `parse` has no field for them.
+follow `ws_connect_urls` or `ldm`; `parse` has no field for either. `connect_urls` is
+read into `Info.connectUrls` as data; the core never dials or follows an advertised
+address, and `Nats.Cluster` plus a transport decide what to do with the list.
 
 ## `Nats.Auth` — credentials and `CONNECT` auth fields
 
@@ -184,91 +199,142 @@ declarations (`NatsTest/Auth.lean:487`, `:507`).
 `Nats/Connection.lean` is the client's half of an exchange as data: a `State` and one
 input give a next `State` and an ordered effect list. It opens no socket, reads no
 clock, and does not reconnect, replay subscriptions or buffer publishes across a drop
-(`:8-16`).
+(`:12-21`).
 
-**State and effects.** `Phase` (`:69`) is `awaitingInfo`, `connected`, `draining`,
-`closed`, `failed`; only the last two are terminal. `State` (`:298`) holds `phase`,
+**State and effects.** `Phase` (`:79`) is `awaitingInfo`, `connected`, `draining`,
+`closed`, `failed`; only the last two are terminal. `State` (`:346`) holds `phase`,
 `credential`, `signer`, `policy`, `subscriptions`, `pendingFlushes`, `nextFlush`,
-`buffer` and `carrierTlsEstablished`, the last being the transport's fact rather than
-the machine's. `Effect` (`:130`) is `send`, `deliver`, `flushAcked`, `report`, `closed`.
-`Outcome` (`:324`) pairs a state with its effects. `Subscription` (`:90`) keeps
-subject, queue group, sid, delivered count and `UNSUB` limit; `Delivery` (`:109`) keeps
+`buffer`, `carrierTlsEstablished` and `connectUrls`, the last two being the
+transport's TLS fact and the latest advertised address list carried as data.
+`Effect` (`:154`) is `send`, `deliver`, `flushAcked`, `report`, `closed`.
+`Outcome` (`:398`) pairs a state with its effects. `Subscription` (`:100`) keeps
+subject, queue group, sid, delivered count and `UNSUB` limit; `Delivery` (`:119`) keeps
 subject, sid, reply subject, optional header and payload, each a `View` of the
 message's own frame.
 
-**Start and greeting.** `start` (`:335`) is a machine awaiting `INFO`, holding the
+**Start and greeting.** `start` (`:411`) is a machine awaiting `INFO`, holding the
 credential and signer; its `carrierTlsEstablished` starts false because the machine
 speaks no TLS, and only a transport that completed a verified handshake sets it
-(`:319`, `:335`). `handshake` (`:375`) refuses an `INFO` under `tlsDemandUnmet` (`:361`) —
+(`:373`, `:411`). `handshake` (`:451`) refuses an `INFO` under `tlsDemandUnmet` (`:437`) —
 a TLS demand over a carrier that established none, or authentication with no
 credential — before emitting anything; otherwise it
 binds the credential's fields through `Nats.Auth`, records
-`OutboundPolicy { maxPayload, proto, headers, echo := proto < 1 }`, and sends one
-`CONNECT` (`:375-390`). `connectOptions` (`:246`) writes the mandatory members first
+`OutboundPolicy { maxPayload, proto, headers, echo := proto < 1 }`, sets
+`connectUrls := info.connectUrls.getD []` (`:463-464`) and sends one `CONNECT`
+(`:451-470`). `connectOptions` (`:292`) writes the mandatory members first
 and in fixed order — `verbose:false`, `pedantic:false`, `tls_required` from the
 carrier's fact, `lang:"Lean"`, `version:"0.1.0"`, `protocol:1` — then `echo:false`
 when the server speaks protocol 1 or later, then `headers:true` and
 `no_responders:true` when the server announced header support, then the auth fields
-in their bound order (`:246-260`). Auth values are escaped as JSON strings
-(`:193-209`), because a token or password may carry a quote.
+in their bound order (`:292-315`). Auth values are escaped as JSON strings
+(`:239-255`), because a token or password may carry a quote.
 
-**Frames.** `step` (`:522`) dispatches on phase: a terminal machine ignores every
+**Frames.** `step` (`:692`) dispatches on phase: a terminal machine ignores every
 frame; before the greeting only `INFO`, `-ERR` and `+OK` are meaningful, and `PING`,
-`PONG`, `MSG` or `HMSG` end the connection (`:522-530`). In `connected` and
-`draining`, `applyFrame` (`:502`) updates on `INFO`, delivers `MSG`/`HMSG`, answers a
+`PONG`, `MSG` or `HMSG` end the connection (`:692-700`). In `connected` and
+`draining`, `applyFrame` (`:672`) updates on `INFO`, delivers `MSG`/`HMSG`, answers a
 server `PING` with `PONG`, settles a flush on `PONG`, drops `+OK`, and classifies
-`-ERR` through `complaint`. `stepAll` (`:544`) folds frames in order, so a frame that
+`-ERR` through `complaint`. `stepAll` (`:714`) folds frames in order, so a frame that
 ends the connection is followed by nothing.
 
-**Server errors.** `isRecoverable` (`:178`) lists the recoverable class by prefix —
+**Server errors.** `isRecoverable` (`:213`) lists the recoverable class by prefix —
 `Invalid Subject` and the two permission violations — so an error this client does not
-classify is fatal. `complaint` (`:394`) turns a recoverable error into a single
-`report` and keeps the state; anything else goes through `failure` (`:344`), which
+classify is fatal. `complaint` (`:472`) turns a recoverable error into a single
+`report` and keeps the state; anything else goes through `failure` (`:421`), which
 leaves a terminal state alone and otherwise records `failed cause` with one `closed`
 effect.
 
-**Deliveries and flushes.** `deliver` (`:424`) routes to the sid the frame names
-through `findSubView` (`:408`), ends the connection on an unknown sid, and retires a
+**Deliveries and flushes.** `deliver` (`:504`) routes to the sid the frame names
+through `findSubView` (`:488`), ends the connection on an unknown sid, and retires a
 subscription after the delivery that reaches its `UNSUB` limit. The emitted `Delivery`
 is built from the views the frame already carries, so it copies no message bytes; that
-is the `deliver_emits_exact_views_after_sub_lookup` result. `acknowledged` (`:454`)
+is the `deliver_emits_exact_views_after_sub_lookup` result. `acknowledged` (`:536`)
 settles exactly the oldest pending flush and, in `draining`, closes when it settles the
 last one; a `PONG` with nothing outstanding settles nothing.
 
-**Later `INFO`.** `update` (`:476`) parses the object and applies the `max_payload` it
-carries, keeping the previous limit when the frame omits it. It rebuilds no
-`CONNECT`: what the handshake said about protocol generation and headers is already on
-the wire. Advertised addresses are never read, because `Nats.Info` drops them.
+**Later `INFO`.** `update` (`:642`) parses the object and applies the `max_payload` it
+carries, keeping the previous limit when the frame omits it, and replaces
+`State.connectUrls` when the frame carries `connect_urls` while keeping the last list
+when it omits the member (`:642-656`). It rebuilds no `CONNECT`: what the handshake
+said about protocol generation and headers is already on the wire. The machine never
+dials or follows an advertised address; `disconnect` (`:605`) clears the carried list
+with the buffer, policy, ping state and TLS fact (`:618`).
 
-**Caller commands.** `requireConnected` (`:601`) is the phase gate, and its refusals
-name the phase. `publish` (`:628`) takes an optional `Headers.HeaderBlock`: without a
+**Caller commands.** `requireConnected` (`:771`) is the phase gate, and its refusals
+name the phase. `publish` (`:798`) takes an optional `Headers.HeaderBlock`: without a
 block it emits `PUB` and checks `payload.size` against the known limit; with one it
 requires `policy.headers`, which is what the greeting's `INFO` advertised, checks the
 encoder's `block.encodedSize + payload.size` against the limit (a body of exactly the
 limit is accepted), and emits `HPUB` from `HeaderBlock.encode`'s bytes. The capability
 check precedes the size and encoding checks, and every refusal returns no `Outcome`
-and emits nothing. `subscribe` (`:656`) refuses an
-empty or duplicate sid. `unsubscribe` (`:674`) drops the subscription or records the
+and emits nothing. `subscribe` (`:826`) refuses an
+empty or duplicate sid. `unsubscribe` (`:844`) drops the subscription or records the
 message limit, and still writes the command because the server counts its own
-deliveries. `flush` (`:697`) numbers the flush and appends it to the queue. `close`
-(`:711`) closes at once before the greeting, closes at once when no flush is
+deliveries. `flush` (`:867`) numbers the flush and appends it to the queue. `close`
+(`:906`) closes at once before the greeting, closes at once when no flush is
 outstanding, enters `draining` when one is, and refuses the phases that are already
 ending or ended. Nothing is sent by `close`: the protocol has no close command.
 
-**Reads to frames.** `feed` (`:578`) refuses a terminal connection, appends the read to
+**Reads to frames.** `feed` (`:748`) refuses a terminal connection, appends the read to
 the buffered window through `Buffer.append`, applies the frames through `stepAll`,
 keeps any unfinished suffix as `Buffer.ofView leftover`, and ends the connection with
 the decoder's reason when the front of the window can never become a frame. The
-splitter `takeFrames` (`:562`) is private and total: it recurses on the decoded
+splitter `takeFrames` (`:732`) is private and total: it recurses on the decoded
 remainder, and `termination_by buf.size` is discharged by the size bound `decodeSlice`
-carries in its own return type (`:568-569`).
+carries in its own return type (`:738-739`).
 
-`DecodeTrace` (`:745`) records what the view decoder does to a window — stop
+`DecodeTrace` (`:940`) records what the view decoder does to a window — stop
 incomplete, stop malformed, or take one frame and continue — and
-`feed_refines_decoded_frames` (`:870`) proves that the frames `feed` applies are
+`feed_refines_decoded_frames` (`:1065`) proves that the frames `feed` applies are
 exactly a trace's frames, that a malformed tail appends the close after the effects of
 the valid prefix, and that the appended failure effects contain no `Send`. Concrete
-witnesses for all three branches sit beside it (`:1076-1113`).
+witnesses for all three branches sit beside it (`:1271-1308`).
+
+## `Nats.Cluster` — the server pool and next-server selection
+
+`Nats/Cluster.lean` is pure data and total functions: no socket, no clock, no `IO`
+(`:1-16`). A transport reads `Nats.Info.Info.connectUrls`, parses each entry with
+`parseAddress?`, keeps advertised addresses and configured seeds in a `Pool`, and asks
+`Pool.nextAfter` which known server to try next. The core never dials or follows an
+address; this module only decides what a transport would choose.
+
+**Addresses.** `Address` (`:24`) is a host string and a `UInt16` port.
+`parseAddress?` (`:97`) accepts `host:port` with exactly one colon, a non-empty host
+and printable ASCII without brackets, whitespace or control characters, and the
+bracketed `[v6]:port` form whose inner host may contain colons; the port is decimal
+digits in `1..65535` (no sign, port `0` and values above `65535` refused).
+Everything else returns `none`.
+`dedupe` (`:109`) keeps the first occurrence of each address in order.
+
+**The pool.** `Pool` (`:123`) holds `seeds` and `advertised`, both defaulting to `[]`.
+`Pool.known` (`:133`) is `dedupe (advertised ++ seeds)`: advertised addresses come
+first, so an advertisement wins over a seed naming the same address, and the seeds
+remain the fallback. `Pool.fromSeeds` (`:138`) deduplicates the configured seeds in
+their configured order; `Pool.observeAdvertised` (`:144`) replaces the advertised list
+with the latest advertisement (deduplicated) while keeping the seeds, so `[]` leaves
+only the seeds known.
+
+**Next-server selection.** `Pool.nextAfter` (`:168`) returns the cyclic successor of
+`current` in `Pool.known`: the head when `current` is `none` or absent from the pool,
+the sole entry itself when only one server is known, the entry after `current` when
+another exists, and the head when `current` is last. An empty known pool has no next
+server. The module has no theorem; its pure checks are in `NatsTest/Cluster.lean`.
+
+**Consumers.** `packages/transport-leanin/NatsTransport/LeanIn/Connection.lean`
+adds `Connection.Config.seeds` (`:266`) after `endpoint` and exposes the lane-free
+`Connection.serverPool` (`:394`) and `Connection.currentEndpoint?` (`:403`).
+`Dispatch.lean` keeps `WorkerEngine.Config.seeds` (`:527`), resolves effective
+seed endpoints (`:1859`), known endpoints (`:1866`) and one endpoint per address
+(`:2011`), publishes the known list and attached endpoint through `RouteState`
+(`:1916`) behind a mutex slot (`:2297`), observes the advertised list at
+`:2508`, and selects the cyclic next known server (`:2025`) from initial retry
+(`:5032`), established recovery (`:3863`) and failed replacement attempts
+(`:3837`); caller close/drain stay terminal. The standalone driver
+`NatsTransportLeanInTest/ContractCluster.lean` (`runClusterAll`, `:2068`;
+selectors at `:2097-2101`) and its contract
+`packages/transport-leanin/tests/L8-client-cluster-failover.contract.md` carry
+CD1–CD5; `scripts/check.sh:93` builds the driver and `scripts/check.sh:331` runs
+the `cluster` selector in the slow block (sandbox-skipped).
 
 ## `Nats.Headers` — the `HMSG` header block, as views
 
@@ -317,7 +383,7 @@ exact-byte merge helpers beside it (below). The header checks pin the canonical
 forms, each refusal and the round trip
 (`NatsTest/Client/Headers.lean:111-246`), the builder and merge checks at
 `:249-416`, and the connection checks observe the same bytes inside an `HPUB`
-frame (`NatsTest/Connection.lean:720`).
+frame (`NatsTest/Connection.lean:783`).
 
 **Left to other layers.** It does not decide whether a block is fatal or what a
 503 means for a request. `Nats.Client.Session` ends on a parse error and
@@ -345,7 +411,7 @@ and keeps the call block's status. `Nats.Headers.mergeHeaders` (`:80`) handles
 the optional pair: `none` with `none` stays `none`; a call block without
 defaults is kept; a default block without a call is dropped when it is empty and
 statusless and kept otherwise; two blocks are merged field-wise with the call's
-status kept. The module is exported by `Nats.lean:16` and its checks live in
+status kept. The module is exported by `Nats.lean:17` and its checks live in
 `NatsTest/Client/Headers.lean:249-416`.
 
 ## `Nats.Msg` — a delivered message
@@ -583,8 +649,8 @@ result-before-settlement order — and `Nats.JetStream.Service.Policy`, which ad
 bounded dedupe, retry and dead letter over a binding through the pure `Model` and
 the by-name `Invariants`; the service namespace also holds `Nats.Service.Micro`,
 the ADR-32 discovery surface. All three are outside `Nats.lean`'s import graph.
-`Nats.lean:28-29` imports the two administration leaves, and
-`Nats.lean:30-35` imports the group's axiom gate and the top-level `Delivery`,
+`Nats.lean:29-30` imports the two administration leaves, and
+`Nats.lean:31-36` imports the group's axiom gate and the top-level `Delivery`,
 `Submit`, `Get`, `Kv` and `Object` modules, so `Get`'s and the administration
 leaves' JSON is in the root's closure along with the stream/consumer configuration
 records, while the three clients, the KV watch, the object metadata, chunk and
@@ -1358,7 +1424,7 @@ The module imports the connection gate for the audit command, the consumer model
 three result modules, the fetch receive result and the delivery engine's result
 module (`:11-17`), then registers six
 theorem names at `:21-27`.
-`Nats.lean:30` imports it, so the default library build audits them with the same
+`Nats.lean:31` imports it, so the default library build audits them with the same
 allowlist and report as the other gates. The delivery theorem is also audited beside
 its model (`Nats/JetStream/Invariants/Delivery.lean:983-984`), so a build reports it
 twice; the [proof map](proofs.md#the-jetstream-model-results) counts it once and
@@ -1692,7 +1758,7 @@ wildcard-routing model's (`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:19
 — and four are the wildcard-cover results audited at `:272,275,278,281`. The
 allowlist, the mechanism and the failure behaviour are the connection gate's
 (`Nats/Connection/Invariants.lean:48-81`); this module adds names,
-and `Nats.lean:27` imports it, so the default library build runs all 38.
+and `Nats.lean:28` imports it, so the default library build runs all 38.
 
 The wildcard-routing model is served by the LeanIn transport's
 `Nats.Transport.LeanIn.Service.startWildcard`; the cover results remain unserved,
@@ -1704,8 +1770,8 @@ The service model has its own group in `NatsTest`: `NatsTest/Service.lean`
 (`:369`) runs nine checks over the pure `Nats.Service.Session` from the public
 side — literal header blocks and payloads through acceptance and completion,
 the response relation's positive and negative controls, wildcard fulfillment
-and completion, and the service error formatter — inside the nine-group,
-568-check `nats-test` tally. The LeanIn package's `service` checks exercise its
+and completion, and the service error formatter — inside the ten-group,
+605-check `nats-test` tally. The LeanIn package's `service` checks exercise its
 own service routes over that model against a broker or a loopback peer (see
 [boundaries](boundaries.md)).
 
@@ -1816,10 +1882,10 @@ module's registrations (`:85-108`, `:112-140`, `:144-152`, `:160-166`, `:170-176
 `:181-183`, `:188`, `:193`, `:198`, `:203`, `:208`, `:213`, `:218`).
 
 There is no module sweep; every audited theorem is named in one of the lists, and the
-gate runs because `Nats.lean:14` imports this module, `Nats.lean:25` imports
+gate runs because `Nats.lean:14` imports this module, `Nats.lean:26` imports
 `Nats.Client.Invariants`, whose nine blocks add the client model's 38 names,
-`Nats.lean:27` imports `Nats.Service.Invariants`, whose 38 blocks add the service
-gate's 38 names, and `Nats.lean:30` imports `Nats.JetStream.Invariants`, whose one
+`Nats.lean:28` imports `Nats.Service.Invariants`, whose 38 blocks add the service
+gate's 38 names, and `Nats.lean:31` imports `Nats.JetStream.Invariants`, whose one
 block adds the six JetStream names. The delivery theorem is also audited beside its
 model, so a build reports that one twice. It is described in detail in
 [proofs.md](proofs.md#the-axiom-gate-c20).
@@ -1858,16 +1924,18 @@ the same read (`DecodeSliceMsgOwnership.lean:525`,
 
 `NatsTest/Harness.lean` is the whole harness: `Result` (`:8`), `check` (`:18`) and
 `checkEq` (`:26`) print one line per check, and `summarize` (`:30`) prints the tally
-and decides the exit status. `NatsTest/Main.lean:22-32` runs nine groups in order —
-wire, `INFO`, auth, the machine, the client model, recovery, JetStream, the JWT
-handshake and the service model — and returns 0 only when every check passed.
+and decides the exit status. `NatsTest/Main.lean:23-34` runs the ten groups in order —
+wire, `INFO`, auth, the machine, the cluster pool, the client model, recovery,
+JetStream, the JWT handshake and the service model — and returns 0 only when every
+check passed.
 
 | module | checks | registered at | subject |
 | --- | --- | --- | --- |
 | `NatsTest/Wire.lean` | 31 | `:303` | encodings; each frame shape; incomplete versus malformed; two frames in one buffer; a completed message owning its frame, with every field a range of it |
-| `NatsTest/Info.lean` | 14 | `:113` | fields, unknown members, nested decoys, wrong types, escapes, trailing bytes |
+| `NatsTest/Info.lean` | 32 | `:202` | fields, unknown members, nested decoys, wrong types, escapes, trailing bytes; `connect_urls` read as a string list, absent/empty/whitespace, unknown arrays still skipped, and wrong types, escapes, trailing commas and unterminated arrays refused |
 | `NatsTest/Auth.lean` | 66 | `:694` | creds blocks, base32/CRC, JWT subject, the public NKey encoder, the field bindings (NKey, seeded and bearer JWT) and their refusals |
-| `NatsTest/Connection.lean` | 81 | `:1090` | handshake bytes, auth-value escaping, the carrier's TLS fact in the handshake, phase refusals, delivery routing, flush order, error classes, close and drain, `CONNECT` composition, header-bearing publishes (exact `HPUB`, missing capability, combined limit, invalid block), a delivery keeping the decoded frame's bytes |
+| `NatsTest/Connection.lean` | 87 | `:1161` | handshake bytes, auth-value escaping, the carrier's TLS fact in the handshake, `connect_urls` carried by the greeting/update and cleared by disconnect, malformed later-`connect_urls` refusal, phase refusals, delivery routing, flush order, error classes, close and drain, `CONNECT` composition, header-bearing publishes (exact `HPUB`, missing capability, combined limit, invalid block), a delivery keeping the decoded frame's bytes |
+| `NatsTest/Cluster.lean` | 13 | `:157` | `parseAddress?` for `host:port` and bracketed IPv6 beside malformed refusals, ordered deduplication, `Pool.known` advertised-before-seeds order, latest-advertisement replacement retaining seeds, and `nextAfter` for empty, no-current, absent-current, cyclic, sole-entry and advertised-then-seek orders |
 | `NatsTest/JwtHandshake.lean` | 2 | `:98` | the seeded JWT and bearer CONNECT shapes at the handshake |
 | `NatsTest/Client/Headers.lean` | 19 | `:397` | ordered and exact header fields, 503, wrong version, malformed status and pair, incomplete and trailing blocks; canonical encoding of statusless, statused and empty-description blocks; invalid status and field refusals; encode/parse round trip and agreement with `encodedSize`; `HeaderBlock.fromPairs` valid/duplicate/order and empty-key/invalid-key/invalid-value refusals; exact-byte merge and optional-block merge behavior |
 | `NatsTest/Client/Inbound.lean` | 3 | `:147` | the exact carried limit, one fatal close on an oversize payload, a later `INFO` moving the limit |
@@ -1899,16 +1967,17 @@ handshake and the service model — and returns 0 only when every check passed.
 | `NatsTest/JetStream/Service.lean` | 3 | `:312` | grouped explicit-ack push binding subscriptions and settlements, the no-group control, and forwarding a `.working` outcome as one working settlement without a terminal ack or term |
 | `NatsTest/Service.lean` | 9 | `:369` | exact and wildcard requests copying inbound headers into their pending entries, the handler callback receiving them, `completeWith` projecting the answer's response, no-answer completion, a response relation's positive and negative controls, wildcard fulfillment and completion preserving every typed response, and the service error formatter binding exactly its two fields with no status line and no other field |
 
-568 checks are registered in total, 272 of them in the JetStream group's
+605 checks are registered in total, 272 of them in the JetStream group's
 twenty-one check modules (twenty-two imports including the compile-only
 `Umbrellas`) — 20 stream config, 15 consumer config, 14 acknowledgement, 23
 stream administration, 16 consumer administration, 12 consumer transitions, 13
 pull request and status, 7 fetch receive, 6 message get, 7 stream message delete,
 8 account info, 27 administration client, 7 direct get, 20 KV, 14 object, 14
 delivery, 6 submit, 10 runtime push, 11 runtime flow, 19 runtime pull and 3
-service binding. The per-group entries in the table above are their measured
-counts and total 568, matching the runner's tally of 568 checks in nine groups,
-including the `NatsTest.Recovery` group's 28 checks.
+service binding. The per-group entries in the table above are their registered
+counts: 31 wire, 32 `INFO`, 66 auth, 87 machine, 13 cluster, 65 client-model,
+28 recovery, 272 JetStream, 2 JWT handshake and 9 service, totaling 605 in ten
+groups, including the `NatsTest.Recovery` group's 28 checks.
 `NatsTest/JetStream/Umbrellas.lean` compiles the two JetStream entry points and
 `#check`s `StreamConfig`, `Api.Consumer.CreateResult`,
 `Api.Msg.MsgDeleteResult`, `Api.Account.InfoResult`,
@@ -1918,7 +1987,7 @@ literal deadlines and asserts on the ordered effects or the exact value; none op
 socket, reads a file or uses a wall clock, and the runtime checks use scripted
 operations, fakes and check-supplied clocks rather than a broker. The connection journey
 `closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged`
-(`NatsTest/Connection.lean:978`) composes idle close, pending-flush drain, a server
+(`NatsTest/Connection.lean:1049`) composes idle close, pending-flush drain, a server
 `PING`, delivery, command refusal, ordered `PONG` acknowledgements and the final close
 in one caller flow. The client's
 `sessionDequeuePreservesDropRequestAndClose` (`NatsTest/Client/Session.lean:521`)
@@ -1926,7 +1995,7 @@ composes a dequeue, a dropped arrival, a pending request and the caller's clean
 close in one session trace. Three checks pin the ownership boundary from the public
 side: `decodeSliceOwnsMessages` (`NatsTest/Wire.lean:243`) decodes a literal
 three-frame read and asserts each field's frame and range,
-`aDeliveryKeepsTheDecodedFramesBytes` (`NatsTest/Connection.lean:1043`) checks the
+`aDeliveryKeepsTheDecodedFramesBytes` (`NatsTest/Connection.lean:1114`) checks the
 connection delivery, and `queuedAndSettledMessagesKeepTheirFrames`
 (`NatsTest/Client/Session.lean:778`) follows a message into a queue and into a
 request settlement.
