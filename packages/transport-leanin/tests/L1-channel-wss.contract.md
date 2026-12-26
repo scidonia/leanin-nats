@@ -155,7 +155,7 @@ not an establishment or setup artifact.
   connection carries a parsed command (`only-override-connect`). The controlled
   peer records a completed TLS handshake, a parsed Upgrade request and its sent
   `101` (`controlled-peer-accepted`), with its parsed `Host` authority equal to
-  `nats.test.invalid:<peer-port>` and the origin-form target `/`
+  `127.0.0.1:<peer-port>` and the origin-form target `/`
   (`controlled-upgrade-host-authority`). nats-server 2.15.3 emits no separate
   TLS or Upgrade row for a WebSocket TLS listener, so the broker trace binds the
   secure listener line and the accepted connection's creation row before
@@ -163,10 +163,11 @@ not an establishment or setup artifact.
   observation.
 
 **Why:** the override must change the identity the certificate is verified
-against and the name in the refusal wording while the resolver still reaches
-the endpoint host; the reported `Host` authority records the documented
-consequence of the URL-authority/resolver mapping, and the two refusal controls
-plus the accepted exchange prove both directions on the same listener.
+against and the name in the refusal wording while the URL authority, resolver
+input and Upgrade `Host` stay the endpoint host; the reported `Host` authority
+`127.0.0.1:<peer-port>` records that no resolver mapping rewrites the authority,
+and the two refusal controls plus the accepted exchange prove both directions on
+the same listener.
 
 ## WSS9 — secure WebSocket mTLS is accepted and configuration refusals precede any dial
 

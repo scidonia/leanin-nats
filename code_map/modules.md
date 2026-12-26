@@ -6,6 +6,8 @@ layered picture and the exchange in one pass; [proofs.md](proofs.md) resolves th
 invariant identifiers; [boundaries.md](boundaries.md) states what none of this
 establishes.
 
+Current dependency pins: LeanIn v0.34.1 at `8fd028ee28d00368e40c2fcfad1c31258f4ef099` (#325 owner-lane first-step fix; no public API change), sc-http-lean v0.31.0 at `2c387ef72e4edad454ca9ac283a18b0969accacd`, and sc_tls v0.9.0 at `d6496a88f9a08288b9fb418a40144095175deb86`; both pin moves are compile-cone source-compatible. Adopted: sc-http-lean #248 `tlsServerName`. Available and not adopted, deferred migrations: H2 non-retaining client streaming (#240, `retainBody := false`), adaptive HTTPS `.negotiate` ALPN backend (#241), server-side TLS (#238, `packages/http-server-leanin`), H1 streaming-sink `Expect: 100-continue` policy (#242, `packages/http-server-leanin`), standalone HTTP/3 (#249, `packages/transport-quic`) and sc_tls `Tls.Server`.
+
 ## `Nats.Wire` — the protocol's byte format and the view decoder
 
 `Nats/Wire.lean` has no dependency and no state. It turns client commands into bytes,
@@ -324,16 +326,16 @@ server. The module has no theorem; its pure checks are in `NatsTest/Cluster.lean
 adds `Connection.Config.seeds` (`:266`) after `endpoint` and exposes the lane-free
 `Connection.serverPool` (`:394`) and `Connection.currentEndpoint?` (`:403`).
 `Dispatch.lean` keeps `WorkerEngine.Config.seeds` (`:527`), resolves effective
-seed endpoints (`:1859`), known endpoints (`:1866`) and one endpoint per address
-(`:2011`), publishes the known list and attached endpoint through `RouteState`
-(`:1916`) behind a mutex slot (`:2297`), observes the advertised list at
-`:2508`, and selects the cyclic next known server (`:2025`) from initial retry
-(`:5032`), established recovery (`:3863`) and failed replacement attempts
-(`:3837`); caller close/drain stay terminal. The standalone driver
+seed endpoints (`:1861`), known endpoints (`:1868`) and one endpoint per address
+(`:2013`), publishes the known list and attached endpoint through `RouteState`
+(`:1918`) behind a mutex slot (`:2299`), observes the advertised list at
+`:2510`, and selects the cyclic next known server (`:2027`) from initial retry
+(`:5034`), established recovery (`:3865`) and failed replacement attempts
+(`:3839`); caller close/drain stay terminal. The standalone driver
 `NatsTransportLeanInTest/ContractCluster.lean` (`runClusterAll`, `:2068`;
 selectors at `:2097-2101`) and its contract
 `packages/transport-leanin/tests/L8-client-cluster-failover.contract.md` carry
-CD1–CD5; `scripts/check.sh:93` builds the driver and `scripts/check.sh:331` runs
+CD1–CD5; `scripts/check.sh:93` builds the driver and `scripts/check.sh:334` runs
 the `cluster` selector in the slow block (sandbox-skipped).
 
 ## `Nats.Headers` — the `HMSG` header block, as views

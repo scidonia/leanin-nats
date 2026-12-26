@@ -1,5 +1,4 @@
 import Http.WebSocket.ByteView
-import LeanIn.Net.Resolver
 import LeanIn.Net.Transport
 import LeanIn.Runtime.Time
 import LeanIn.Task.Sync
@@ -40,18 +39,15 @@ certificate/key, or an invalid `serverName`), then maps `caFile`,
 `tlsClientCertFile` and `tlsClientKeyFile`. Verification is mandatory: pinned
 `sc_tls` v0.9.0 has no verification-off hook (sc-tls-lean #26), so
 `insecureSkipVerify := true` is refused before any connection or TLS byte. The
-effective verified name is `Tls.Config.effectiveServerName config.host`. When
-`serverName` is set, the URL authority is built from that effective name (the
-endpoint `host` and `port` stay what the resolver reaches), and
-`TransportLeanin.Config.resolver` maps that URL host to the endpoint host through
-`LeanIn.Net.Resolver.default` with `source := .custom` and no tracked or trace
-lookup, so a traced resolution cannot bypass the mapping. Because the pinned
-`TransportLeanin.Config` has no separate server-name field, the WebSocket Upgrade
-`Host` authority is the effective server name; sc-http-lean #248 tracks an
-override distinct from URL authority and supersedes this interim workaround once
-it lands. TLS failure wording names the effective server name (including the
-host-name mismatch message), while dialing and resolution still use
-`config.host`. A `TransportLeanin` dial creates a new `Tls.Session` each time, so
+effective verified name is `Tls.Config.effectiveServerName config.host`, mapped
+from `Tls.Config.serverName` onto `TransportLeanin.Config.tlsServerName` for
+`wss://` (`none` for `ws://` or when no override is configured), adopting
+sc-http-lean #248's server-name override. The URL authority, the Upgrade `Host`
+header and the resolver input stay the endpoint host and port, so the override
+changes only TLS SNI and certificate verification and is never resolved. TLS
+failure wording names the effective server name (including the host-name
+mismatch message), while dialing and resolution use `config.host`. A
+`TransportLeanin` dial creates a new `Tls.Session` each time, so
 a new connection or reconnect reads the current `clientCertFile`, `clientKeyFile`
 and `caFile`, while an established session keeps the identity it loaded. Observed
 negotiated facts (`Tls.Facts`, exposed by `WebSocket.tlsFacts` and the channel
@@ -60,7 +56,7 @@ server name and the mandatory-verification handshake completion rather than an
 independently observed flag because pinned `sc_tls` v0.9.0 exposes no client
 facts query (sc-tls-lean #27).
 
-**One writer and one closing path.** The adapter runs over `WebSocketLeanin` v0.29.0 and
+**One writer and one closing path.** The adapter runs over `WebSocketLeanin` v0.31.0 and
 adopts its additive W3 client surface: one `SendMailbox` per connection, opened with
 `Config.writeQueue`, carries every view `write` chunk and every `sendBinary` chunk as one
 `.binary` `OutboundMessage` in mailbox FIFO order; the call completes only after
@@ -185,9 +181,11 @@ def writeFrameBytes : Nat := 1048576
 `WebSocketLeanin` connection. `tls` is `none` for `ws://` and the endpoint's
 `Tls.Config` for `wss://`; the carrier is always the owner-lane pinned client. -/
 structure Config where
-  /-- The endpoint host the resolver reaches. For `wss://` with `Tls.Config.serverName`
-  set, the effective verified name (and URL authority) is that override while this
-  host remains what is resolved and dialed. -/
+  /-- The endpoint host the resolver reaches, the URL authority and the Upgrade
+  `Host` header. For `wss://` with `Tls.Config.serverName` set, TLS SNI and
+  certificate verification use that override through
+  `TransportLeanin.Config.tlsServerName` while this host remains what is resolved
+  and dialed. -/
   host : String
   /-- The server port. -/
   port : UInt16
@@ -195,7 +193,8 @@ structure Config where
   target : String := "/"
   /-- TLS verification configuration for `wss://`, `none` for `ws://`. Its
   `caFile`, `clientCertFile` and `clientKeyFile` map to `TransportLeanin.Config`,
-  its `serverName` selects the effective URL authority and resolver mapping, and
+  its `serverName` maps to `TransportLeanin.Config.tlsServerName` for SNI and
+  certificate verification while the URL authority stays the endpoint host, and
   an invalid configuration is refused before the dial. -/
   tls : Option Tls.Config := none
   /-- The dial timeout handed to `TransportLeanin.Config`. -/
@@ -546,9 +545,10 @@ private def validateTarget (authority target : String) : Except String Unit := d
     throw "the websocket target has a malformed percent escape"
 
 /-- The effective server name for a `wss://` configuration: `Tls.Config.serverName`
-when set, otherwise the endpoint host. For `ws://` it is the endpoint host. The
-URL authority, the Upgrade `Host` header and TLS failure wording use this name;
-the resolver still reaches the endpoint host. -/
+when set, otherwise the endpoint host. For `ws://` it is the endpoint host. TLS
+SNI, certificate verification, `tlsFacts` and TLS failure wording use this name;
+the URL authority, the Upgrade `Host` header and the resolver input stay the
+endpoint host. -/
 private def effectiveServerName (config : Config) : String :=
   match config.tls with
   | none => config.host
@@ -556,7 +556,7 @@ private def effectiveServerName (config : Config) : String :=
 
 private def websocketUrl (config : Config) : String :=
   let scheme := if config.tls.isSome then "wss" else "ws"
-  s!"{scheme}://{authority (effectiveServerName config) config.port}{config.target}"
+  s!"{scheme}://{authority config.host config.port}{config.target}"
 
 /-- The negotiated TLS facts an established `wss://` session under `config`
 reports: `some { serverName := effective server name, verified := true }` for
@@ -571,28 +571,6 @@ def tlsFacts (config : Config) : Option Tls.Facts :=
   | some _ =>
     some { serverName := effectiveServerName config, verified := true }
 
-/-- The resolver for one `wss://` connection. With no `serverName` override the
-default resolver stays unchanged. With an override, the URL authority is the
-effective server name, while the endpoint host is what must be reached; the
-wrapped resolver maps that URL host to `config.host` through
-`LeanIn.Net.Resolver.default`. Its tracked/trace fields are cleared and its
-declared source is `.custom`, so a traced lookup cannot bypass the mapping. -/
-private def resolverFor (config : Config) : LeanIn.Net.Resolver :=
-  match config.tls with
-  | none => LeanIn.Net.Resolver.default
-  | some tlsConfig =>
-    match tlsConfig.serverName with
-    | none => LeanIn.Net.Resolver.default
-    | some name =>
-      let default := LeanIn.Net.Resolver.default
-      { resolve := fun h port =>
-          if h == name then default.resolve config.host port
-          else default.resolve h port
-        trace? := none
-        source := .custom
-        resolveTracked? := none
-        traceGauge? := none }
-
 private def toWebSocketLeaninConfig (config : Config) : WebSocketLeanin.Config :=
   let caFile :=
     match config.tls with
@@ -606,13 +584,17 @@ private def toWebSocketLeaninConfig (config : Config) : WebSocketLeanin.Config :
     match config.tls with
     | none => none
     | some tlsConfig => tlsConfig.clientKeyFile.map fun path => path.toString
+  let tlsServerName :=
+    match config.tls with
+    | none => none
+    | some tlsConfig => tlsConfig.serverName
   { transport :=
       { clientKind := .pinned
         connectTimeout := config.connectTimeout
         caFile := caFile
         tlsClientCertFile := clientCertFile
         tlsClientKeyFile := clientKeyFile
-        resolver := resolverFor config }
+        tlsServerName := tlsServerName }
     maxMessageBytes := 8 * 1024 * 1024
     maxMessageFragments := 65536
     subprotocol := none
@@ -808,10 +790,11 @@ private def onCancelled (client : Client) (externalStop? : Option (LeanIn.Task.T
 
 For `wss://` the `Tls.Config` is validated before any byte is written: a refused
 configuration is `ConnectError.tls` with its typed `Tls.Error` constructor. The
-effective authority and origin-form target then pass the NATS-visible preflight
-before the dial. The pinned `WebSocketLeanin.Client.connect` dials the owner-lane
-carrier (TLS verified before the Upgrade for `wss://`), performs the Upgrade and
-hands over the session; this adapter builds the one `Socket` view over that same
+endpoint authority (`config.host` and port) and origin-form target then pass the
+NATS-visible preflight before the dial. The pinned
+`WebSocketLeanin.Client.connect` dials the owner-lane carrier (TLS verified
+before the Upgrade for `wss://`), performs the Upgrade and hands over the
+session; this adapter builds the one `Socket` view over that same
 client. The establishment error keeps the NATS stages: TCP/DNS failures stay
 `.connect`, TLS verification/name/handshake failures stay `.tls` with the
 existing wording (the host-name mismatch naming the effective server name), and
@@ -826,7 +809,7 @@ def connect (config : Config) (hooks : LeanIn.Runtime.Hooks)
     | .ok () => pure ()
   | none => pure ()
   let serverName := effectiveServerName config
-  match validateTarget (authority serverName config.port) config.target with
+  match validateTarget (authority config.host config.port) config.target with
   | .error message => throw (.websocket (.protocol message))
   | .ok () => pure ()
   let wsConfig := toWebSocketLeaninConfig config

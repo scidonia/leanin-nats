@@ -40,6 +40,8 @@ are outside this map's scope.
 | [Proof map](proofs.md) | Which declaration carries each invariant C11–C72, each message-ownership result, each service result or each JetStream result, where its witness is, and how the axiom gate works. |
 | [Boundaries](boundaries.md) | What is proven, what is checked, what is deferred, and what is absent from the tree. |
 
+Current dependency pins: LeanIn v0.34.1 at `8fd028ee28d00368e40c2fcfad1c31258f4ef099` (#325 owner-lane first-step fix; no public API change), sc-http-lean v0.31.0 at `2c387ef72e4edad454ca9ac283a18b0969accacd`, and sc_tls v0.9.0 at `d6496a88f9a08288b9fb418a40144095175deb86`; both pin moves are compile-cone source-compatible. Adopted: sc-http-lean #248 `tlsServerName`. Available and not adopted, deferred migrations: H2 non-retaining client streaming (#240, `retainBody := false`), adaptive HTTPS `.negotiate` ALPN backend (#241), server-side TLS (#238, `packages/http-server-leanin`), H1 streaming-sink `Expect: 100-continue` policy (#242, `packages/http-server-leanin`), standalone HTTP/3 (#249, `packages/transport-quic`) and sc_tls `Tls.Server`.
+
 ## The layers
 
 | module | role | entry points |
@@ -316,9 +318,9 @@ scenarios (JS1 push completion and acknowledgement, JS2 pull bounded window, JS3
 failed-handler redelivery, JS4 pull failure exit), and the queue, push-window,
 service-micro and dead-letter examples' builds and their thirteen live steps
 (JQ1; PW1 and PW1-CAP; SM1–SM7; and JDP1–JDP3, selectors `duplicate`,
-`dead-letter` and `eviction`) as separate steps (`scripts/check.sh:179-305`).
+`dead-letter` and `eviction`) as separate steps (`scripts/check.sh:186-312`).
 The `leanin-nats-transport` contract drivers are listed explicitly: a partial selector
-list (full list: `scripts/check.sh:79-130,307-330`) — the plain tcp and ws
+list (full list: `scripts/check.sh:85-136,314-345`) — the plain tcp and ws
 channel and client selectors, the client `connection-handle` and `client-handle`
 selectors, the fetch run, the service `service`, `machine`, `drain`, `failure`
 and `service-handle` selectors, the dispatch `ar`, `ha`, `hc`, `hb`, `hw`, `hf`,

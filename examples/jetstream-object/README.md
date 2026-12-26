@@ -292,8 +292,8 @@ JO3–JO13 each start through the same selector with their contract's own Runnin
 section.
 
 The workspace gate runs JO1–JO13 as separate steps
-(`scripts/check.sh:205-229`) beside the JetStream KV example's thirteen
-(`scripts/check.sh:179-203`). Each selector runs through `scripts/test.sh`.
+(`scripts/check.sh:212-236`) beside the JetStream KV example's thirteen
+(`scripts/check.sh:186-210`). Each selector runs through `scripts/test.sh`.
 
 ## See also
 
