@@ -292,8 +292,8 @@ JO3–JO13 each start through the same selector with their contract's own Runnin
 section.
 
 The workspace gate runs JO1–JO13 as separate steps
-(`scripts/check.sh:194-218`) beside the JetStream KV example's ten
-(`scripts/check.sh:174-192`). Each selector runs through `scripts/test.sh`.
+(`scripts/check.sh:205-229`) beside the JetStream KV example's thirteen
+(`scripts/check.sh:179-203`). Each selector runs through `scripts/test.sh`.
 
 ## See also
 
@@ -301,7 +301,7 @@ The workspace gate runs JO1–JO13 as separate steps
   `tests/JO13-jetstream-object-digest-mismatch.contract.md` for the thirteen
   contracts, their fixtures and the observed-facts sections.
 - `examples/jetstream-kv/README.md` for the sibling key-value bucket client and
-  its ten live scenarios.
+  its thirteen live scenarios.
 - `Nats/JetStream/Object/Transfer.lean` for the streaming and resumable-upload
   values and pure rules.
 - `Nats/JetStream/Object/Client.lean` for the exchange sequence of each

@@ -1,7 +1,8 @@
 /-
   The JetStream administration client: stream and consumer create, info,
-  update, delete, list and names over a transport-neutral host of bounded
-  request/reply exchanges.
+  update, delete, pause, resume, list and names, stream purge, account info
+  and limits, and stream-message get and delete, over a transport-neutral host
+  of bounded request/reply exchanges.
 
   The module is transport-neutral.  A `Host` supplies one bounded callback that
   performs a request/reply exchange — subject, payload, timeout — and returns
@@ -29,6 +30,9 @@ import Lean.Data.Json
 import Nats.Request
 import Nats.JetStream.Api.Stream
 import Nats.JetStream.Api.Consumer
+import Nats.JetStream.Api.Msg
+import Nats.JetStream.Api.Account
+import Nats.JetStream.Get
 
 namespace Nats
 namespace JetStream
@@ -87,8 +91,8 @@ namespace Client
 
 The cases stay distinct so a caller can tell a refused input from a transport
 failure, a request that settled without an answer, a reply this layer cannot
-decode, and a server refusal.  `notDeleted` is a delete response that answered
-`success: false`, which is not a deletion. -/
+decode, and a server refusal.  `notDeleted` is a delete or purge response that
+answered `success: false`, which is not a deletion or a purge. -/
 inductive Error (transportError : Type) where
   /-- An input or a name could not be made into a checked request. -/
   | invalidRequest (message : String)
@@ -100,7 +104,7 @@ inductive Error (transportError : Type) where
   | malformed (message : String)
   /-- The server refused the request. -/
   | apiError (error : ApiError)
-  /-- The server answered a delete with `success: false`. -/
+  /-- The server answered a delete or purge with `success: false`. -/
   | notDeleted (message : String)
 
 /-- The settled exchange results before an operation classifies them. -/
@@ -248,6 +252,37 @@ def deleteStream (client : Client transportError) (stream : String) :
           return .error (.notDeleted
             s!"the server reported success=false deleting stream {repr stream}")
 
+/-- Purge a stream and return the broker's purge response.
+
+The exchange is one `$JS.API.STREAM.PURGE.{stream}` request whose body carries
+only the `seq`, `filter` and `keep` members the caller set, so a request with
+no options is the empty object the server treats as a full purge.  A `seq`
+combined with a `keep` is refused as `invalidRequest` before anything is sent,
+because the server refuses a request carrying both bounds.  A response carrying
+`success: false` without an `error` member is `notDeleted`, naming the stream,
+never a successful purge; a server refusal is `apiError` with the whole
+`ApiError`. -/
+def purgeStream (client : Client transportError) (stream : String)
+    (seq : Option UInt64 := none) (filter : Option String := none)
+    (keep : Option UInt64 := none) :
+    IO (Except (Error transportError) Api.Stream.StreamPurgeResponse) := do
+  match Api.Stream.StreamPurgeRequest.make? stream seq filter keep with
+  | .error message => return .error (.invalidRequest message)
+  | .ok request =>
+    match ← requestJson client "the stream purge response" request.subject
+        (Api.Stream.StreamPurgeRequest.body request) with
+    | .error error => return .error error
+    | .ok json =>
+      match Api.Stream.PurgeResult.ofJson? json with
+      | .error message => return .error (.malformed message)
+      | .ok (.error apiError) => return .error (.apiError apiError)
+      | .ok (.ok response) =>
+        if response.success then
+          return .ok response
+        else
+          return .error (.notDeleted
+            s!"the server reported success=false purging stream {repr stream}")
+
 /-- One page of the stream listing. -/
 private def streamListPage (client : Client transportError)
     (subjectFilter : Option String) (offset : Int) :
@@ -377,6 +412,51 @@ def infoConsumer (client : Client transportError) (stream consumer : String) :
       | .ok (.error apiError) => return .error (.apiError apiError)
       | .ok (.ok response) => return .ok response
 
+/-- Run one `CONSUMER.PAUSE` exchange and return the broker's pause response.
+
+The exchange is one `$JS.API.CONSUMER.PAUSE.{stream}.{consumer}` request built
+from the given request, whose body carries `pause_until` only when it is
+present and the empty object for a resume.  A server refusal is `apiError`
+with the whole `ApiError`; a non-UTF-8, non-JSON or wrongly typed reply is
+`malformed`. -/
+private def pauseExchange (client : Client transportError)
+    (request : Api.Consumer.PauseRequest) :
+    IO (Except (Error transportError) Api.Consumer.PauseResponse) := do
+  match ← requestJson client "the consumer pause response" request.subject
+      (Api.Consumer.PauseRequest.body request) with
+  | .error error => return .error error
+  | .ok json =>
+    match Api.Consumer.PauseResult.ofJson? json with
+    | .error message => return .error (.malformed message)
+    | .ok (.error apiError) => return .error (.apiError apiError)
+    | .ok (.ok response) => return .ok response
+
+/-- Pause a consumer until `pauseUntil`, an RFC 3339 timestamp.
+
+The exchange is one `$JS.API.CONSUMER.PAUSE.{stream}.{consumer}` request whose
+body carries `{"pause_until": pauseUntil}`.  A stream or consumer name that is
+not a single subject token is refused as `invalidRequest` before anything is
+sent.  A server refusal is `apiError` with the whole `ApiError`. -/
+def pauseConsumer (client : Client transportError) (stream consumer : String)
+    (pauseUntil : String) :
+    IO (Except (Error transportError) Api.Consumer.PauseResponse) := do
+  match Api.Consumer.PauseRequest.make? stream consumer (some pauseUntil) with
+  | .error message => return .error (.invalidRequest message)
+  | .ok request => pauseExchange client request
+
+/-- Resume a paused consumer.
+
+The exchange is one `$JS.API.CONSUMER.PAUSE.{stream}.{consumer}` request with
+the empty object body, which tells the server to clear the consumer's pause
+deadline.  A stream or consumer name that is not a single subject token is
+refused as `invalidRequest` before anything is sent.  A server refusal is
+`apiError` with the whole `ApiError`. -/
+def resumeConsumer (client : Client transportError) (stream consumer : String) :
+    IO (Except (Error transportError) Api.Consumer.PauseResponse) := do
+  match Api.Consumer.PauseRequest.make? stream consumer none with
+  | .error message => return .error (.invalidRequest message)
+  | .ok request => pauseExchange client request
+
 /-- Delete a consumer and return the broker's delete response.
 
 A response carrying `success: false` without an `error` member is
@@ -482,6 +562,102 @@ private partial def collectConsumerNames (client : Client transportError)
 def consumerNames (client : Client transportError) (stream : String) :
     IO (Except (Error transportError) (Array String)) :=
   collectConsumerNames client stream 0 #[]
+
+/-! ## Account administration -/
+
+/-- Read the account's JetStream statistics and limits.
+
+The exchange is one `$JS.API.INFO` request with the empty object body, the
+subject `nats-server` v2.15.3 serves account statistics on; the server has no
+`$JS.API.ACCOUNT.INFO` subject.  The response's `limits` object is part of the
+returned `AccountInfo`, and a server refusal is `apiError` with the whole
+`ApiError`.  A non-UTF-8, non-JSON or wrongly typed reply is `malformed`. -/
+def accountInfo (client : Client transportError) :
+    IO (Except (Error transportError) Api.Account.AccountInfo) := do
+  let request : Api.Account.InfoRequest := {}
+  match ← requestJson client "the account info response" request.subject
+      (Api.Account.InfoRequest.body request) with
+  | .error error => return .error error
+  | .ok json =>
+    match Api.Account.InfoResult.ofJson? json with
+    | .error message => return .error (.malformed message)
+    | .ok (.error apiError) => return .error (.apiError apiError)
+    | .ok (.ok info) => return .ok info
+
+/-- Read the account's JetStream limits.
+
+The exchange is one `$JS.API.INFO` request returning the response's `limits`
+projection; `nats-server` v2.15.3 has no dedicated account-limits subject, so
+this is one exchange with no cached state and no fallback route.  A server
+refusal is the same `apiError` with the whole `ApiError` that `accountInfo`
+reports. -/
+def accountLimits (client : Client transportError) :
+    IO (Except (Error transportError) Api.Account.AccountLimits) := do
+  match ← accountInfo client with
+  | .error error => return .error error
+  | .ok info => return .ok info.limits
+
+/-! ## Message access -/
+
+/-- Read one stored message from `stream` by its selector.
+
+The exchange is one `$JS.API.STREAM.MSG.GET.{stream}` request built through the
+`Nats.JetStream.Get` leaf's checked request and selector encoding.  A refused
+stream name or selector is `invalidRequest` before anything is sent.  On
+success the stored message is returned with its raw `hdrs` header bytes; every
+`GetResponse` failure — a missing message, a missing stream, a malformed
+request or any other API failure — is a server refusal carried as `apiError`
+with the whole `ApiError`.  A non-UTF-8, non-JSON or wrongly typed reply is
+`malformed`. -/
+def getMessage (client : Client transportError) (stream : String)
+    (selector : Get.GetSelector) :
+    IO (Except (Error transportError) Get.StoredMessage) := do
+  match Get.GetRequest.make? stream selector with
+  | .error message => return .error (.invalidRequest message)
+  | .ok request =>
+    match Get.GetRequest.body? request with
+    | .error message => return .error (.invalidRequest message)
+    | .ok payload =>
+      match ← requestJson client "the stream message get response"
+          request.subject payload with
+      | .error error => return .error error
+      | .ok json =>
+        match Get.GetResponse.ofJson? json with
+        | .error message => return .error (.malformed message)
+        | .ok (.success message) => return .ok message
+        | .ok (.noMessageFound apiError) => return .error (.apiError apiError)
+        | .ok (.streamNotFound apiError) => return .error (.apiError apiError)
+        | .ok (.badRequest apiError) => return .error (.apiError apiError)
+        | .ok (.apiError apiError) => return .error (.apiError apiError)
+
+/-- Delete a stored message from `stream` at `seq` and return the broker's
+message-delete response.
+
+The exchange is one `$JS.API.STREAM.MSG.DELETE.{stream}` request carrying `seq`
+and `no_erase` only when it is true.  A response carrying `success: false`
+without an `error` member is `notDeleted`, naming the stream and sequence,
+never a successful deletion; a server refusal is `apiError` with the whole
+`ApiError`. -/
+def deleteMessage (client : Client transportError) (stream : String)
+    (seq : UInt64) (noErase : Bool := false) :
+    IO (Except (Error transportError) Api.Msg.MsgDeleteResponse) := do
+  match Api.Msg.MsgDeleteRequest.make? stream seq noErase with
+  | .error message => return .error (.invalidRequest message)
+  | .ok request =>
+    match ← requestJson client "the stream message delete response"
+        request.subject (Api.Msg.MsgDeleteRequest.body request) with
+    | .error error => return .error error
+    | .ok json =>
+      match Api.Msg.MsgDeleteResult.ofJson? json with
+      | .error message => return .error (.malformed message)
+      | .ok (.error apiError) => return .error (.apiError apiError)
+      | .ok (.ok response) =>
+        if response.success then
+          return .ok response
+        else
+          return .error (.notDeleted
+            s!"the server reported success=false deleting message {seq} \
+               from stream {repr stream}")
 
 end Client
 end Admin

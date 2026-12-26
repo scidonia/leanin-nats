@@ -274,16 +274,17 @@ the theorem state the property a reader had in mind.
 
 ## 2. What is checked
 
-510 checks are registered across nine groups and run by `nats-test`
+568 checks are registered across nine groups and run by `nats-test`
 (`NatsTest/Main.lean:22-32`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
 (`NatsTest/Info.lean:113`), 66 credentials (`NatsTest/Auth.lean:694`), 81 machine
 (`NatsTest/Connection.lean:1090`), 65 client-model checks
 (`NatsTest/Client.lean:17-24`) — 19 headers, 3 inbound, 5 subject, 6 queue, 8 request
-and 24 session — 28 recovery checks (`NatsTest/Recovery.lean:194`) — 214 JetStream
-checks (`NatsTest/JetStream.lean:7-51`) — 20 stream config, 15 consumer config, 14
-acknowledgement, 16 stream administration, 12 consumer
+and 24 session — 28 recovery checks (`NatsTest/Recovery.lean:194`) — 272 JetStream
+checks (`NatsTest/JetStream.lean:7-57`) — 20 stream config, 15 consumer config, 14
+acknowledgement, 23 stream administration, 16 consumer
 administration, 12 consumer transitions, 13 pull request and status, 7 fetch
-receive, 6 message get, 7 direct get, 20 KV, 14 object, 14 delivery, 6 submit, 10
+receive, 6 message get, 7 stream message delete, 8 account info, 27 administration
+client, 7 direct get, 20 KV, 14 object, 14 delivery, 6 submit, 10
 runtime push, 11 runtime flow, 19 runtime pull and 3 service binding — 2 JWT
 handshake checks (`NatsTest/JwtHandshake.lean:98`) and 9 service checks
 (`NatsTest/Service.lean:369`).
@@ -291,7 +292,7 @@ Each drives a public function with literal bytes, JSON or a scripted state and
 asserts on the exact value or the ordered effects; none opens a socket, reads a
 file or consults a wall clock, and the runtime checks use check-supplied operations,
 fakes and clocks rather than a broker. The per-group entries above are their
-measured counts and total 510, matching the runner's tally of 510 checks in nine
+measured counts and total 568, matching the runner's tally of 568 checks in nine
 groups, including the `NatsTest.Recovery` group's 28 checks.
 
 The service model now has its own group. `NatsTest/Service.lean` drives the pure
@@ -630,9 +631,13 @@ The core library does not provide these, and no theorem is about them:
   holds the stream and consumer configuration values (including the stream's
   mirror/sources, republish, direct-access flags, metadata, placement and
   compression; the consumer's backoff, filter subjects, batch bound, flow-control
-  flag and idle heartbeat; and the seven closed policy value sets), the stream and
-  consumer administration subjects, request bodies and typed responses, the
-  direct-get request subject, selector/body and raw response decoder, the
+  flag and idle heartbeat; and the seven closed policy value sets), the stream,
+  consumer, message and account administration subjects, request bodies and typed
+  responses — including stream purge and consumer pause with `ConsumerInfo`'s
+  optional `paused`/`pause_remaining` fields, `STREAM.MSG.DELETE`, and the
+  `$JS.API.INFO` account-info exchange (2.15.3 has no `$JS.API.ACCOUNT.INFO` or
+  `$JS.API.ACCOUNT.LIMITS` subject) — the direct-get request subject,
+  selector/body and raw response decoder, the
   acknowledgement subject parser and acknowledgement bodies, the publish
   acknowledgement, the consumer's acknowledgement-pending bookkeeping, the pure
   delivery engine, the pure submit model, the pull request with its typed
@@ -652,7 +657,10 @@ The core library does not provide these, and no theorem is about them:
   streaming `Source`/`Sink` callbacks beside it), and the
   administration client's `Host` is one bounded request/reply exchange per
   request, with a listing's pages
-  aggregated from the server-reported `offset + limit`. The runtime's checks drive scripted operations and fakes rather
+  aggregated from the server-reported `offset + limit`; its operation subjects,
+  bodies, response mappings and error separation are checked in the group over a
+  deterministic fake `Host`, and its live outcomes are carried by the example
+  contracts. The runtime's checks drive scripted operations and fakes rather
   than a broker, and no theorem establishes its IO completion or settlement;
   `Submit` has no theorem. No check in the group contacts a broker; the LeanIn
   package carries `Client.fetch`, `publishWithAck` and the submit adapter
@@ -687,9 +695,11 @@ The core library does not provide these, and no theorem is about them:
   control, and the untouched-prefix control — and its two fake-`Broker` cases —
   unsupported-response refusal and listed-prefix control; object resume over generic
   filtered `STREAM.INFO` and `STREAM.MSG.GET` since the observed server has no
-  dedicated object-store resume endpoint), the administration example's six
-  contracts (AD1–AD6: stream and consumer lifecycle, list and names, stream and
-  consumer configuration breadth, and direct get), the service example's four scenarios
+  dedicated object-store resume endpoint), the administration example's twelve
+  contracts (AD1–AD12: stream and consumer lifecycle, list and names, stream and
+  consumer configuration breadth, direct get, message get and delete, stream purge by
+  bounds and by subject filter, account info and limits, and consumer
+  pause/resume with structured consumer info), the service example's four scenarios
   (JS1 push completion and
   acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4
   pull failure exit), the queue example's JQ1 (a grouped
@@ -715,8 +725,12 @@ The core library does not provide these, and no theorem is about them:
   contracts, and Flow's external control signal also lacks one. Reasoning about
   JetStream delivery remains conditional, and the value and model modules run no
   exchange of their own.
-- **NATS 2.11 administration features.** Consumer priority groups, consumer
-  pause and subject transforms are not modelled by any client here. Per-message
+- **NATS 2.11 administration features.** Consumer priority groups and subject
+  transforms are not modelled by any client here. Consumer pause is modelled
+  through the `$JS.API.CONSUMER.PAUSE` exchange
+  (`Admin.Client.pauseConsumer`/`resumeConsumer`) and the `paused`/`pause_remaining`
+  fields on `ConsumerInfo`; the consumer configuration's own `pause_until` member
+  stays unmodeled. Per-message
   TTL is modelled for the KV client: the KV bucket's `allowMsgTtl` create flag
   maps to the shared stream `allow_msg_ttl` member, and KV writes carry the
   optional `Nats-TTL` header; generic per-message TTL publishing outside the KV
@@ -728,8 +742,10 @@ The core library does not provide these, and no theorem is about them:
   plus its `max_bytes`, `start_time`, `multi_last`, `up_to_seq`, `up_to_time` and
   `no_hdr` request members stay unmodeled (2.15.3 has no `no_wait` member). The
   request/reply `STREAM.MSG.GET` that `Object.Client` uses to read metadata and
-  chunks (in `get`, `getToSink`, `info` and `resumeUpload`;
-  `Nats/JetStream/Object/Client.lean:889`, `:1019`) is unchanged. `wss://` and TLS
+  chunks (in `get`, `getToSink`, `resumeUpload` and `info`;
+  `Nats/JetStream/Object/Client.lean:1019`, `:1071`, `:1249`, `:1344`) is unchanged;
+  `Admin.Client.getMessage` wraps the same leaf, and `Api.Msg`/`Admin.Client.deleteMessage`
+  model `STREAM.MSG.DELETE`. `wss://` and TLS
   work is tracked outside this completion phase. No event rate is measured
   anywhere in this tree.
 - **Leafnode.** The leafnode protocol is a server-to-server link, not a client
@@ -856,12 +872,13 @@ model-to-runtime composition.
   (`Nats/JetStream/Invariants/Delivery.lean:983-984`), so the four-file count names
   it once while a build reports it twice. The
   check counts come from `nix develop -c lake build nats-test` followed by
-  `nix develop -c .lake/build/bin/nats-test`, whose tally is `510 checks passed`; the
-  JetStream subtotal of 214 is the number the eighteen run modules under
-  `NatsTest/JetStream/` register (nineteen imports including the compile-only
-  `Umbrellas`) — the original eleven contribute 20, 15, 14, 16, 12, 12, 13, 7, 6, 20
-  and 14, `Direct`, `Delivery`, `Submit`, `RuntimePush`, `RuntimeFlow` and
-  `RuntimePull` contribute 7, 14, 6, 10, 11 and 19, and `Service` contributes 3 —
+  `nix develop -c .lake/build/bin/nats-test`, whose tally is `568 checks passed`; the
+  JetStream subtotal of 272 is the number the twenty-one run modules under
+  `NatsTest/JetStream/` register (twenty-two imports including the compile-only
+  `Umbrellas`) — the original eleven contribute 20, 15, 14, 23, 16, 12, 13, 7, 6,
+  20 and 14, `Msg`, `Account`, `Admin`, `Direct`, `Delivery`, `Submit`,
+  `RuntimePush`, `RuntimeFlow` and `RuntimePull` contribute 7, 8, 27, 7, 14, 6, 10,
+  11 and 19, and `Service` contributes 3 —
   and it matches the contiguous JetStream block of that run's output.
 - Rows in section 3 are re-checked by searching for the identifier's declaration and for
   an `example` beside it; a new witness would make a row stale.

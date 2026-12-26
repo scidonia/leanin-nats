@@ -6,8 +6,9 @@ protocol, the client model, the service model — a contract, a handler whose
 the bytes) together with the proof that it keeps the contract, and the pure
 responder session that holds the accepted work and emits the publish effect for
 that response, which the runtime carries to the network — the JetStream layer
-with its exchange values, pure delivery engine and submit model, message-get,
-key-value, object-store and administration models and transport-neutral clients,
+with its exchange values, pure delivery engine and submit model, stream,
+consumer, message and account administration models, message-get, key-value,
+object-store and transport-neutral clients,
 its pull request model and batch receive machine, its transport-neutral `Runtime/Push`,
 `Runtime/Flow` and `Runtime/Pull` IO loops, and their invariants and checks.
 Beside them the core carries the push/pull service binding
@@ -75,7 +76,7 @@ All three exist. A package is added when its work starts, not before.
 contracts from its directory
 (`nix develop -c bash -c 'cd packages/transport-leanin && lake build'`);
 `scripts/check.sh` builds its five contract drivers and runs a partial selector
-list (full list: `scripts/check.sh:74-124,269-289`), leaving its TLS and
+list (full list: `scripts/check.sh:79-130,307-330`), leaving its TLS and
 `wss://` selectors (including `tls-mtls`, `tls-server-name`,
 `tls-insecure-refused`, `tls-facts`, `tls-reload`, `wss-server-name`,
 `wss-mtls`, `tls-required`, `connection-tls-facts`, `client-tls-config` and
@@ -206,10 +207,13 @@ cases — unsupported-response refusal and listed-prefix control — run over a
 caller-supplied fake broker
 (`examples/jetstream-object/README.md`);
 `examples/jetstream-admin/` supplies the LeanIn host for the core administration
-client and six contracts (AD1–AD6) over a stream lifecycle, a consumer
-lifecycle, the list/names pages, stream and consumer configuration breadth and
-direct get, each against an isolated `nats-server` v2.15.3 with JetStream
-enabled (`examples/jetstream-admin/README.md`);
+client and twelve contracts (AD1–AD12) over a stream lifecycle, a consumer
+lifecycle, the list/names pages, stream and consumer configuration breadth,
+direct get, message get and delete, stream purge by bounds and by subject filter,
+account info and limits over `$JS.API.INFO`, and consumer pause/resume with
+structured info, each against an isolated `nats-server` v2.15.3 with JetStream
+enabled (AD11 with an explicit account-limits configuration;
+`examples/jetstream-admin/README.md`);
 `examples/jetstream-service/` supplies the caller and the two workers that run
 the service binding's push and pull modes over the LeanIn transport, with four
 real-broker scenarios (JS1 push completion and acknowledgement, JS2 pull bounded
@@ -241,10 +245,12 @@ chunk index or per-chunk digest — over `Broker.request`, `Broker.publish`, the
 acknowledged `Broker.publishAck` and the bounded `Broker.pullBatch`
 (`Nats/JetStream/Object/Client.lean:104`), with
 `publishAck` the path a metadata write uses because a sealed stream drops a
-no-reply publish; and `Nats.JetStream.Admin.Client` sequences the closed
-eleven-operation stream and consumer administration set through a `Host` of one
-bounded request/reply exchange per request, aggregating a listing's pages from
-the server-reported `offset + limit`. None imports a transport or a package, so the
+no-reply publish; and `Nats.JetStream.Admin.Client` sequences the closed eighteen-operation
+administration set — stream, consumer, message and account operations over
+`Api.Stream`, `Api.Consumer`, `Api.Msg`, `Api.Account` and the `Nats.JetStream.Get`
+leaf — through a `Host` of one bounded request/reply exchange per request,
+aggregating a listing's pages from the server-reported `offset + limit`. None
+imports a transport or a package, so the
 core carries no socket; the examples map those seams onto the LeanIn transport
 (through their local `TransportBridge`) and own the connection's lifetime. The
 service example likewise supplies the runtime loops' operations. The LeanIn
@@ -335,8 +341,9 @@ example's thirteen (JO1, JO3–JO11 and JO13 against an isolated broker; JO2 ove
 a caller-supplied fake; JO12's three broker cases — missing-prefix refusal,
 stored-prefix-at-index-0 refusal with its index-1 control, and the
 untouched-prefix control — and its two fake-`Broker` cases —
-unsupported-response refusal and listed-prefix control), the administration example's build and six contracts
-(AD1–AD6), the service example's build and four live scenarios (JS1 push
+unsupported-response refusal and listed-prefix control), the administration
+example's build and twelve contracts (AD1–AD12), the service example's build and
+four live scenarios (JS1 push
 completion and acknowledgement, JS2 pull bounded window, JS3 failed-handler
 redelivery, JS4 pull failure exit), the queue, push-window, service-micro and
 dead-letter examples' builds and their thirteen live steps (JQ1; PW1 and

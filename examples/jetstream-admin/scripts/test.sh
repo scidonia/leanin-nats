@@ -9,6 +9,12 @@
 #   AD4                stream config breadth round trip: JetStreamAdminAD4Contract.lean
 #   AD5                consumer config breadth round trip: JetStreamAdminAD5Contract.lean
 #   AD6                direct get by sequence and last subject: JetStreamAdminAD6Contract.lean
+#   AD7                message get by sequence with parsed headers: JetStreamAdminAD7Contract.lean
+#   AD8                message delete and typed missing-sequence error: JetStreamAdminAD8Contract.lean
+#   AD9                stream purge by sequence and keep bounds: JetStreamAdminAD9Contract.lean
+#   AD10               stream purge by subject filter: JetStreamAdminAD10Contract.lean
+#   AD11               account info and limits match the configured limits: JetStreamAdminAD11Contract.lean
+#   AD12               consumer pause/resume with structured info: JetStreamAdminAD12Contract.lean
 #
 # The broker is `nats-server -js` with a store directory under this run's
 # temporary directory, listening on a kernel-chosen loopback port.  The script
@@ -24,7 +30,7 @@
 #
 # Run from the flake's shell:
 #
-#   nix develop -c bash examples/jetstream-admin/scripts/test.sh [AD2|AD3|AD4|AD5|AD6]
+#   nix develop -c bash examples/jetstream-admin/scripts/test.sh [AD2|AD3|AD4|AD5|AD6|AD7|AD8|AD9|AD10|AD11|AD12]
 set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -38,8 +44,14 @@ case "$selector" in
   AD4) driver="JetStreamAdminAD4Contract.lean"; target="jetstream-admin-ad4-contract" ;;
   AD5) driver="JetStreamAdminAD5Contract.lean"; target="jetstream-admin-ad5-contract" ;;
   AD6) driver="JetStreamAdminAD6Contract.lean"; target="jetstream-admin-ad6-contract" ;;
+  AD7) driver="JetStreamAdminAD7Contract.lean"; target="jetstream-admin-ad7-contract" ;;
+  AD8) driver="JetStreamAdminAD8Contract.lean"; target="jetstream-admin-ad8-contract" ;;
+  AD9) driver="JetStreamAdminAD9Contract.lean"; target="jetstream-admin-ad9-contract" ;;
+  AD10) driver="JetStreamAdminAD10Contract.lean"; target="jetstream-admin-ad10-contract" ;;
+  AD11) driver="JetStreamAdminAD11Contract.lean"; target="jetstream-admin-ad11-contract" ;;
+  AD12) driver="JetStreamAdminAD12Contract.lean"; target="jetstream-admin-ad12-contract" ;;
   *)
-    echo "unknown scenario selector '$selector': expected AD1, AD2, AD3, AD4, AD5 or AD6" >&2
+    echo "unknown scenario selector '$selector': expected AD1, AD2, AD3, AD4, AD5, AD6, AD7, AD8, AD9, AD10, AD11 or AD12" >&2
     exit 2
     ;;
 esac
@@ -68,8 +80,36 @@ echo "== $(nats-server --version)"
 lake build "$target"
 
 # `-p -1` lets the kernel choose a free port; the server reports it on its
-# readiness line, which is what this loop reads.
-nats-server -a 127.0.0.1 -p -1 -js -sd "$tmp/store" > "$tmp/broker.log" 2>&1 &
+# readiness line, which is what this loop reads.  AD11 configures explicit
+# account limits and a credential-less default user landing in that account;
+# every other scenario keeps the default broker.
+if [[ "$selector" == "AD11" ]]; then
+  cat > "$tmp/ad11.conf" <<'EOF'
+jetstream {
+  max_mem_store: 64000000
+  max_file_store: 128000000
+}
+accounts {
+  APP {
+    users: [{user: app, password: pass}]
+    jetstream {
+      max_memory: 32000000
+      max_store: 96000000
+      max_streams: 7
+      max_consumers: 9
+      max_ack_pending: 11
+      memory_max_stream_bytes: 16000000
+      store_max_stream_bytes: 48000000
+      max_bytes_required: true
+    }
+  }
+}
+no_auth_user: app
+EOF
+  nats-server -c "$tmp/ad11.conf" -a 127.0.0.1 -p -1 -js -sd "$tmp/store" > "$tmp/broker.log" 2>&1 &
+else
+  nats-server -a 127.0.0.1 -p -1 -js -sd "$tmp/store" > "$tmp/broker.log" 2>&1 &
+fi
 broker_pid=$!
 
 for _ in {1..200}; do
