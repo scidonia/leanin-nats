@@ -1,19 +1,26 @@
-# The public LeanIn client's cluster pool, later advertisements and terminal close
+# The public LeanIn client's cluster pool, failover, later advertisements and terminal close
 
-Three behaviors of `Nats.Transport.LeanIn.Connection` drive this contract.
+Five behaviors of `Nats.Transport.LeanIn.Connection` drive this contract.
 `CD1` starts two isolated `nats-server` v2.15.3 instances on one cluster,
 connects a public client to the first, and reads the current endpoint and the
-server pool built from the advertised `INFO.connect_urls`. `CD4` drives one
-controlled loopback NATS peer through an initial advertisement, a later
-advertisement carrying a replacement list and an invalid entry, and a later
-`INFO` omitting the member, reading the pool after each flush barrier. `CD5`
-drives a controlled loopback peer and a counting other-server listener through
-a caller `Connection.close` and a caller `Connection.drain`, requiring both
-ends to stay terminal with no replacement dial to the known other server.
+server pool built from the advertised `INFO.connect_urls`. `CD2` uses the same
+live two-node cluster, stops the first node with `SIGTERM`, and requires the
+client to fail over to the second node while a subscription made before the
+stop keeps delivering. `CD3` drives three controlled loopback TCP NATS
+listeners as seeds, with a duplicate seed and a retry-eligible initial
+failure, and reads the deterministic selection and pool order across the
+initial retry and an established loss. `CD4` drives one controlled loopback
+NATS peer through an initial advertisement, a later advertisement carrying a
+replacement list and an invalid entry, and a later `INFO` omitting the
+member, reading the pool after each flush barrier. `CD5` drives a controlled
+loopback peer and a counting other-server listener through a caller
+`Connection.close` and a caller `Connection.drain`, requiring both ends to
+stay terminal with no replacement dial to the known other server.
 
 Every action is a public `Connection` or `Client` operation: `Connection.startOn`
-with a `Connection.Config` (endpoint, and no extra seeds in these three
-scenarios), `Connection.flush`, `Connection.serverPool`,
+with a `Connection.Config` (endpoint, and additional seeds in `CD3`), for
+`CD2` and `CD3` `Connection.client`, `Client.subscribe`, `Subscription.next`
+and `Client.publish`, plus `Connection.flush`, `Connection.serverPool`,
 `Connection.currentEndpoint?`, `Connection.nextReconnectEvent?`,
 `Connection.waitClosedDetailed`, `Connection.close` and `Connection.drain`.
 The boundary is those typed results together with the controlled peers'
@@ -40,17 +47,19 @@ unknown selector. Every valid selector checks the broker version first; a
 fixture that cannot reach its observations exits `2` without printing a `FAIL`
 relation line.
 
-All fixtures are loopback-only. `CD1` runs two `nats-server` children in a
-temporary directory with explicit loopback configuration and stops them with
-`SIGTERM` and, if needed, `SIGKILL` in a `finally` cleanup. `CD4` and `CD5`
-bind controlled loopback listeners on the run's own carrier loop. No scenario
+All fixtures are loopback-only. `CD1` and `CD2` run two `nats-server` children
+in a temporary directory with explicit loopback configuration and stop them
+with `SIGTERM` and, if needed, `SIGKILL` in a `finally` cleanup; `CD2` stops
+the first broker mid-scenario to drive failover. `CD3` binds three controlled
+loopback listener hosts on fresh loops of their own. `CD4` and `CD5` bind
+controlled loopback listeners on the run's own carrier loop. No scenario
 reaches a network outside loopback, and no child, listener or temporary
 directory outlives the invocation that created it.
 
 ## Running
 
-From the repository root, the build and the whole selector run CD1, CD4 and
-CD5 in order:
+From the repository root, the build and the whole selector run CD1, CD2, CD3,
+CD4 and CD5 in order:
 
 ```sh
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-cluster && lake env ./.lake/build/bin/nats-transport-leanin-contract-cluster cluster'
@@ -63,6 +72,14 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 ```
 
 ```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-cluster && lake env ./.lake/build/bin/nats-transport-leanin-contract-cluster cluster cd2'
+```
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-cluster && lake env ./.lake/build/bin/nats-transport-leanin-contract-cluster cluster cd3'
+```
+
+```sh
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-cluster && lake env ./.lake/build/bin/nats-transport-leanin-contract-cluster cluster cd4'
 ```
 
@@ -70,9 +87,9 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-cluster && lake env ./.lake/build/bin/nats-transport-leanin-contract-cluster cluster cd5'
 ```
 
-The driver with no arguments behaves like `cluster`. `cluster cd2` and
-`cluster cd3` are not implemented in this scenario set and are rejected as
-unknown selectors (exit `3`).
+The driver with no arguments behaves like `cluster`. Any selector other than
+`cluster` or `cluster cd1` through `cluster cd5` is rejected as unknown (exit
+`3`).
 
 ## CD1 — pool contents and current server reflect INFO connect_urls on a live two-node cluster
 
@@ -288,3 +305,197 @@ unknown selectors (exit `3`).
   a pre-scenario probe and baseline, in
   `packages/transport-leanin/NatsTransportLeanInTest/ContractCluster.lean`;
   one fresh public connection per close/drain row.
+
+## CD2 — stop the first cluster node: client fails over to the second and the subscription keeps delivering
+
+- **Actor:** an application caller using public `Connection` and `Client`
+  operations on two worker lanes. A subscriber lane calls
+  `Connection.startOn e configA` (`endpoint = .tcp "127.0.0.1" <portA> 65536`,
+  `allowReconnect := true`, `maxReconnect := 10`, `connectTimeoutMs := 5000`,
+  `reconnectWaitMs := 17`, `reconnectJitterMs := 0`), then `Connection.client`,
+  `Client.subscribe`, `Connection.flush`, `Connection.nextReconnectEvent?`,
+  `Connection.serverPool`, `Connection.currentEndpoint?`, `Subscription.next`
+  and `Connection.close`. A distinct publisher lane calls
+  `Connection.startOn e configB` (`endpoint = .tcp "127.0.0.1" <portB> 65536`),
+  `Connection.client`, `Client.publish` and `Connection.flush`.
+- **Boundary:** the public accessor, lifecycle-event, subscription-delivery
+  and flush results, the subscription subject and sid, and the two live
+  brokers' configured ports and debug/trace logs parsed per connection id.
+- **Given:** two isolated `nats-server` v2.15.3 instances A and B on one
+  cluster in a temporary directory, each with explicit loopback configuration
+  (`host: "127.0.0.1"`, `port: -1`, a cluster block with `port: -1`) and B
+  configured with a route to A's cluster port. A bounded readiness probe of
+  A's greeting `INFO` waits until `connect_urls` advertises B's exact
+  `127.0.0.1:<portB>`; the probe is setup, not the `Then`. A subscriber public
+  connection is established against A, a run-unique subject is subscribed
+  through a public `Client` handle, and a completed flush has sent the initial
+  `SUB` to A; the pool holds A and B.
+- **When:** the caller reads `currentEndpoint?` and `serverPool`; stops broker
+  A deliberately with `SIGTERM` (with `SIGKILL` fallback only in cleanup; B
+  stays live); polls `nextReconnectEvent?` under a bounded watchdog until a
+  `.reconnected` event is observed (the event slot coalesces, so `.reconnecting`
+  may be superseded and only `.reconnected` is required); reads
+  `currentEndpoint?` and `serverPool`; calls `Connection.flush` on the
+  subscriber after `.reconnected` and before publishing; starts the publisher
+  public connection to B; publishes the run-unique subject and payload with
+  `Client.publish` and flushes it; awaits one delivery on the original
+  `Subscription`; closes both clients and connections; and parses the broker
+  logs.
+- **Then:** `pool-before-stop` — before the stop, `currentEndpoint?` host and
+  port equal A's exact `127.0.0.1:<portA>`, and `serverPool` parsed to
+  host:port contains A and B once each with no duplicate;
+  `reconnected-to-b` — a `.reconnected` lifecycle event is observed after the
+  stop, and after it `currentEndpoint?` host and port equal B's exact
+  `127.0.0.1:<portB>` and `serverPool` contains B once and the configured seed
+  A once (fallback), with no duplicate and no required order;
+  `subscription-delivers-after-failover` — the post-`.reconnected` subscriber
+  `Connection.flush` returns ok, the publisher's `Client.publish` and flush
+  return ok, and one delivery reaches the exact original `Subscription` handle
+  with the delivered message's subject equal to the publisher's exact subject
+  and its payload bytes equal to the publisher's exact payload bytes (message
+  field binding, not token presence); `broker-trace-replay` — parsed
+  per-connection broker log rows bind A's accepted subscriber connection to an
+  initial `SUB` for the exact subject and its original sid, bind B's accepted
+  replacement subscriber connection to a replayed `SUB` with the same exact
+  subject and sid, and bind the publisher's `PUB` for the exact subject and
+  payload byte count on B to a different accepted connection id, with the
+  replayed `SUB` earlier in B's log than that `PUB`; no timeout or watchdog is
+  the `Then`. A missing `.reconnected` event, a wrong or `none` current
+  endpoint after reconnection, a duplicated or lost pool entry, a failed
+  replayed flush, a wrong delivered subject or payload, or a missing or
+  reordered broker trace binding is a failure of this scenario, not accepted in
+  its place.
+- **Reachability / Base observation:** `new surface` at `b3a330f`. **Absence
+  evidence:** base `Dispatch.lean` `attachReplacementEngine` and
+  `recoveryDriver` read `client.config.endpoint` and `config.endpoint`,
+  `runReplacementEpisode` builds the replacement `EpisodeSetup` from
+  `config.endpoint`, and `Nats.Client.Recovery` retries the same endpoint;
+  there is no `Nats/Cluster.lean`, no `connectUrls`, `seeds`, `serverPool` or
+  `currentEndpoint?` to select or observe a second server. **Detector-validity
+  control (same source/search detector, base):** base `Dispatch.lean` and
+  base `Nats/Client/Recovery.lean` contain the existing `recoveryDriver`,
+  `runReplacementEpisode`, `completeReplacement` and `replayPlan`
+  identifiers; the existing `L5a` one-established-loss replay control in
+  `packages/transport-leanin/tests/L5-client-reconnect-replay.contract.md`,
+  the `L6` and `L7` retry controls in
+  `packages/transport-leanin/tests/L6-client-reconnect-controls.contract.md`
+  and the `L2-client-tcp` accepted control are present at base. **Equivalent-
+  exposure check:** base source search over `Nats/` and
+  `packages/transport-leanin/NatsTransport/` for `serverPool`, `server_pool`,
+  `currentEndpoint`, `selectedEndpoint`, `currentServer`, `current_server`,
+  `seeds`, `connectUrls` and `servers : List` finds no match, and
+  `Connection.Config` and `WorkerEngine.Config` each carry one `endpoint`. No
+  reconstructed cut or waiver is used, and the final bytes are pinned green.
+- **Fixture:** the new stoppable two-node cluster helper in
+  `packages/transport-leanin/NatsTransportLeanInTest/ContractCluster.lean`,
+  reusing the broker configuration, ports-file and log idioms, with a
+  deliberate `SIGTERM` stop of A mid-scenario and `SIGTERM` to `SIGKILL`
+  cleanup of both brokers in a `finally`; subscriber and publisher on distinct
+  worker lanes through a minimal per-lane executor, carrier-loop and dedicated
+  thread helper modeled on the existing `WorkerLane` idiom; run-unique
+  subject and payload; parsed per-connection broker trace rows; no broker mock
+  stands in for A or B.
+- **Focused command:** from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-cluster && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-cluster cluster cd2'
+```
+
+## CD3 — multiple seeds and deterministic preference for another known server
+
+- **Actor:** an application caller using the public `Nats.Transport.LeanIn`
+  connection — `Connection.startOn e config` with
+  `endpoint = .tcp "127.0.0.1" <port1> 65536`,
+  `seeds = [.tcp "127.0.0.1" <port2> 65536, .tcp "127.0.0.1" <port3> 65536,
+  .tcp "127.0.0.1" <port2> 65536]` (the duplicate seed2 deliberately
+  configured), `retryOnFailedConnect := true`, `allowReconnect := true`,
+  `maxReconnect := 5`, `connectTimeoutMs := 5000`, `reconnectWaitMs := 17`,
+  `reconnectJitterMs := 0`, plus `Connection.currentEndpoint?`,
+  `Connection.serverPool`, `Connection.nextReconnectEvent?`,
+  `Connection.flush` and `Connection.close`; three controlled loopback
+  listeners' accept counters and parsed `CONNECT`/`PING`.
+- **Boundary:** the public current-endpoint, server-pool, lifecycle-event and
+  flush results, and the three controlled loopback listeners' accept counters
+  and parsed commands.
+- **Given:** three controlled loopback TCP NATS listeners on `127.0.0.1`,
+  each on its own fresh listener host loop: seed1 accepts one connection and
+  closes it before any `INFO` (retry-eligible initial failure); seed2 greets
+  with an `INFO` that omits `connect_urls` (keeping `max_payload`, `proto` and
+  `headers`), answers `CONNECT`, and closes the connection without a `PONG` on
+  the first `PING` it receives (the caller barrier flush; a replacement
+  handshake sends `CONNECT` only, with no handshake `PING`); seed3 greets with
+  an `INFO` omitting `connect_urls` and answers `CONNECT` and every `PING`
+  with `PONG`. No live broker is involved;
+  no fake recovery clock is used, with the short fixed 17 ms wait and zero
+  jitter and no assertion on elapsed time.
+- **When:** the caller starts the connection (seed1 fails; `startOn` returns a
+  live connection in the initial-retry state because `retryOnFailedConnect`
+  is true); polls `nextReconnectEvent?` under a bounded watchdog until the
+  first `.reconnected` event (coalescing means `.reconnecting` may be
+  superseded; only `.reconnected` is required); reads `currentEndpoint?` and
+  `serverPool`; starts one barrier `Connection.flush` whose settlement is
+  awaited under a bounded watchdog and recorded in the detail (seed2 closes on
+  its first received `PING`, the barrier flush's `PING`, so a failure or loss
+  is expected and not asserted as success);
+  polls `nextReconnectEvent?` until a second `.reconnected` event is observed
+  after the drop; reads `currentEndpoint?`, `serverPool` and the accept
+  counters; runs a final `Connection.flush` and closes.
+- **Then:** `initial-retry-next-seed` — seed1 accepted exactly one connection
+  and closed it before `INFO`, and after the first `.reconnected` event
+  `currentEndpoint?` host and port equal seed2's exact `127.0.0.1:<port2>`
+  with accept counters seed1=1, seed2=1, seed3=0 (the first retry selected the
+  next configured seed); `pool-seed-order-dedupe` — after the first
+  reconnection, `serverPool` parsed to host:port is exactly
+  `[seed1, seed2, seed3]` in configured seed order, length 3, with no duplicate
+  (the configured duplicate seed2 is collapsed; seed2's omitted `connect_urls`
+  leaves no advertised entry so known order is the configured seed order) and
+  each endpoint has its configured `.tcp` host, port and `65536` read-size
+  shape; `loss-next-seed` — after seed2 closes the established connection on
+  the barrier flush `PING`, a second `.reconnected` event is observed,
+  `currentEndpoint?` host and port equal seed3's exact `127.0.0.1:<port3>`,
+  accept counters are seed1=1, seed2=1, seed3=1 (the cyclic next server after
+  seed2 is seed3 directly; seed1 was not retried), and `serverPool` is still
+  `[seed1, seed2, seed3]` with no duplicate; `final-flush-ok` — a final
+  `Connection.flush` after reconnecting to seed3 completes; the barrier
+  flush's loss outcome is expected and is not asserted as success. Events
+  coalesce, so the rows require `.reconnected` per recovery, not
+  `.reconnecting`. A wrong selected seed, a retried seed1, a duplicated or
+  reordered pool, a missing second `.reconnected` event or a failed final
+  flush is a failure of this scenario, not accepted in its place.
+- **Reachability / Base observation:** `new surface` at `b3a330f`. **Absence
+  evidence:** base transport `Connection.Config` and `WorkerEngine.Config`
+  carry one `endpoint : Endpoint` and no `seeds`; there is no `Nats/Cluster`
+  pool and no `serverPool` or `currentEndpoint?` accessor; base
+  `enterInitialRetry` builds a fresh initial state from `client.config`
+  (resetting to `config.endpoint`) and `recoveryDriver` reads
+  `config.endpoint`, so the multi-seed selection boundary does not exist.
+  **Detector-validity control (same source/search detector, base):** base
+  `Dispatch.lean` and `Nats/Client/Recovery.lean` contain the existing
+  `enterInitialRetry`, `recoveryDriver` and `Nats.Client.Recovery`
+  identifiers; the existing `L6` initial-retry control in
+  `packages/transport-leanin/tests/L6-client-reconnect-controls.contract.md`,
+  the `L7` budget control in the same file and the `L2-client-lifecycle`
+  close and drain controls in
+  `packages/transport-leanin/tests/L2-client-lifecycle.contract.md` are
+  present at base; and the three listener accept counters are shown live in
+  the same run (seed1, seed2 and seed3 each accept exactly when selected, and
+  seed3's accept is the control detector that would fail if selection stayed
+  on seed2 or seed1). **Equivalent-exposure check:** base source search over
+  `Nats/` and `packages/transport-leanin/NatsTransport/` for the same pool,
+  seed, selected-server and current-server synonyms finds no match, and
+  `Connection.Config` carries one `endpoint`. No reconstructed cut or waiver
+  is used, and the final bytes are pinned green.
+- **Fixture:** three controlled loopback listener hosts in
+  `packages/transport-leanin/NatsTransportLeanInTest/ContractCluster.lean`
+  using the existing fresh-loop `startListenerHost` and
+  `cleanupListenerHosts` helpers, with scripted seed1 close-before-`INFO`,
+  seed2 greeting/`PING`-close and seed3 greeting/`PONG` dialogues, accept
+  counters and parsed commands; short fixed 17 ms retry wait and zero jitter;
+  no broker, no external service and no edit to `ClientPeers.lean`; `CD3`
+  performs the same pinned broker-version prerequisite check as every other
+  selector.
+- **Focused command:** from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-cluster && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-cluster cluster cd3'
+```

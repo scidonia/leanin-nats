@@ -2004,6 +2004,29 @@ private def initialEngine (config : Config) (session : Nats.Client.Session.State
     selected := config.endpoint
     attached := none }
 
+/-- Resolve one pool address to an endpoint: a configured seed keeps its
+configured shape, an entry in the resolved known servers keeps the shape it was
+resolved with, and any other address is derived from `template`, the route that
+advertised it. -/
+private def endpointForAddress (engine : Engine) (address : Nats.Cluster.Address)
+    (template : Endpoint) : Endpoint :=
+  match (effectiveSeedEndpoints engine.config).find?
+      (fun seed => endpointAddress seed == address) with
+  | some seed => seed
+  | none =>
+    match engine.servers.find?
+        (fun server => endpointAddress server == address) with
+    | some server => server
+    | none => endpointWithAddress template address
+
+/-- Select the cyclic next known server after `current` in the engine's pool:
+prefer a different known server when one exists, and keep the current
+selection when the pool knows no address. -/
+private def selectNextEndpoint (engine : Engine) (current : Endpoint) : Engine :=
+  match engine.pool.nextAfter (some (endpointAddress current)) with
+  | some address => { engine with selected := endpointForAddress engine address current }
+  | none => engine
+
 /-- How one owner event left the active owner: keep going, the terminal state
 was latched for phase-two cleanup, or recovery requested a redial. -/
 private inductive EpisodeStep where
@@ -3807,8 +3830,10 @@ private def recoveryDriver (client : Client) (endpoint : Endpoint) (attempt : Na
 
 /-- Record a failed replacement attempt and decide what follows it.
 
-The shared policy either announces and starts the next attempt or ends the
-client as `noServers` with the number of attempts made. -/
+The failed attempt is detached, and when the shared policy allows another
+attempt the next known server after the failed endpoint is selected before the
+next retry delay. The policy either announces and starts the next attempt or
+ends the client as `noServers` with the number of attempts made. -/
 private def attemptFailedNow (client : Client) (engine : Engine)
     (cause : ClientError) : LeanIn.Task.Async Engine := do
   if engine.closed then pure engine
@@ -3818,7 +3843,7 @@ private def attemptFailedNow (client : Client) (engine : Engine)
     LeanIn.Task.Async.ofIO (Client.syncRouteState client engine)
     match Nats.Client.Recovery.attemptFailed (recoveryConfig engine.config) engine.attempt with
     | .retry attempt => do
-      let engine := { engine with attempt }
+      let engine := selectNextEndpoint { engine with attempt } engine.selected
       pushEvent client (.reconnecting attempt cause)
       requestRedial client
       pure engine
@@ -3828,7 +3853,8 @@ private def attemptFailedNow (client : Client) (engine : Engine)
       pure keeper
 
 /-- Enter recovery for an established carrier loss: reset the session, keep the
-retained state, announce attempt 1 and start its driver.
+retained state, select the next known server after the lost endpoint, announce
+attempt 1 and start its driver.
 
 `Session.onLoss` retains the interests, live requests and queued flushes and
 reports each in-flight flush as `flushClosed`; those effects settle the callers'
@@ -3843,9 +3869,12 @@ private def enterRecovery (client : Client) (engine : Engine)
       | .reconnect _ => false
       | _ => true)
   let old := engine.channel
+  let lost := engine.attached.getD engine.selected
+  let next := selectNextEndpoint engine lost
   let engine :=
     { engine with
         session := applied.state
+        selected := next.selected
         channel := none
         epoch := engine.epoch + 1
         reconnecting := true
@@ -4996,14 +5025,16 @@ private def initialRetryEligible : ClientError → Bool
   | .cleanupFailed primary _ => initialRetryEligible primary
   | _ => true
 
-/-- Enter the initial-retry state for a retry-eligible first failure: announce
-attempt 1, schedule its retry wait, and resolve the start's ready cell so the
-caller receives a live client. -/
+/-- Enter the initial-retry state for a retry-eligible first failure: select the
+next known seed after the failed initial endpoint, announce attempt 1, schedule
+its retry wait, and resolve the start's ready cell so the caller receives a live
+client. -/
 private def enterInitialRetry (client : Client) (engineCell : EngineCell)
     (ready : ResultCell (Except ClientError Unit)) (error : ClientError) :
     LeanIn.Task.Async Unit := do
   let base := initialEngine client.config (initialState client.config false)
-  let engine : Engine := { base with reconnecting := true, attempt := 1 }
+  let chosen := selectNextEndpoint base client.config.endpoint
+  let engine : Engine := { chosen with reconnecting := true, attempt := 1 }
   LeanIn.Task.Async.ofIO (engineCell.write engine)
   LeanIn.Task.Async.ofIO (Client.syncRouteState client engine)
   pushEvent client (.reconnecting 1 error)
