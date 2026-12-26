@@ -22,7 +22,12 @@
   omitted from the object when it is `none` — or no options, written as an
   empty object.  `STREAM.LIST` and `STREAM.NAMES` carry the paging offset and
   the optional subject filter, each omitted when absent.  `STREAM.DELETE`
-  carries an empty object.
+  carries an empty object.  `STREAM.PURGE` carries the optional `seq`, `filter`
+  and `keep` members, each omitted when absent, so an empty object is a full
+  purge; `seq` and `keep` are mutually exclusive, and a request setting both is
+  refused rather than sent to a server that rejects it.  `seq` bounds the purge
+  strictly below that sequence, `keep` retains the newest matching messages and
+  `filter` restricts both to matching subjects.
 
   Every response carries a `type` string.  On success the value must be the
   operation's own literal; on a present `error` the type is not compared,
@@ -34,11 +39,13 @@
 
   The success shapes model only the members this milestone supports: a stream's
   `config`, `created`, `state`, `ts`, an optional `did_create`, the paging
-  members of `STREAM.INFO`, `STREAM.LIST` and `STREAM.NAMES`, and the delete
-  `success` flag.  A `STREAM.LIST` entry is a stream description without an
-  envelope `type`, without paging members and without `did_create`; the list
-  response carries the paging totals once.  `StreamState` carries the message
-  counts and first/last timestamps.
+  members of `STREAM.INFO`, `STREAM.LIST` and `STREAM.NAMES`, the delete
+  `success` flag, and the purge `success` flag and `purged` message count.  The
+  server reports a purged message count and has no bytes member on the purge
+  response.  A `STREAM.LIST` entry is a stream description without an envelope
+  `type`, without paging members and without `did_create`; the list response
+  carries the paging totals once.  `StreamState` carries the message counts and
+  first/last timestamps.
 -/
 import Lean.Data.Json
 import Nats.Subject
@@ -85,6 +92,10 @@ def delete? (stream : String) : Except String String :=
 /-- The `$JS.API.STREAM.UPDATE.{stream}` subject. -/
 def update? (stream : String) : Except String String :=
   subject? "UPDATE" stream
+
+/-- The `$JS.API.STREAM.PURGE.{stream}` subject. -/
+def purge? (stream : String) : Except String String :=
+  subject? "PURGE" stream
 
 /-- The account-wide `$JS.API.STREAM.LIST` subject.  It has no stream token and
 cannot fail, but returns the same `Except` shape as the stream-addressed
@@ -311,6 +322,58 @@ def make? (stream : String) : Except String DeleteRequest := do
 def body (_request : DeleteRequest) : Json := emptyBody
 
 end DeleteRequest
+
+/-- A `STREAM.PURGE` exchange: the request subject and the optional sequence
+bound, subject filter and retention count.
+
+The server treats `seq` and `keep` as mutually exclusive: a request setting
+both would be refused with a bad-request error, so `make?` refuses it before a
+subject or body is built.  Each optional member is omitted from the body when
+it is `none`, so a request with no options is the empty object the server reads
+as a full purge.  The server's `filter` restricts the removal, and the `seq`
+and `keep` bounds, to messages whose subjects match it. -/
+structure StreamPurgeRequest where
+  /-- `$JS.API.STREAM.PURGE.{stream}`. -/
+  subject : String
+  /-- Purge messages strictly below this stream sequence. -/
+  seq : Option UInt64 := none
+  /-- Restrict the purge to messages whose subject matches this filter. -/
+  filter : Option String := none
+  /-- Retain the newest this many matching messages. -/
+  keep : Option UInt64 := none
+  deriving Repr, DecidableEq, BEq
+
+namespace StreamPurgeRequest
+
+/-- Build a purge request for `stream`, refusing a name that is not a single
+subject token and a request that sets both `seq` and `keep`. -/
+def make? (stream : String) (seq : Option UInt64 := none)
+    (filter : Option String := none) (keep : Option UInt64 := none) :
+    Except String StreamPurgeRequest := do
+  let subject ← StreamSubject.purge? stream
+  if seq.isSome && keep.isSome then
+    throw "a stream purge request cannot set both seq and keep: \
+      the server refuses a request carrying both bounds"
+  pure { subject, seq, filter, keep }
+
+/-- The request body: the present `seq`, `filter` and `keep` members, with
+`seq` and `keep` as unsigned decimal numbers.
+
+An absent member is omitted rather than written as `null`; an empty object is
+the server's full purge. -/
+def body (request : StreamPurgeRequest) : Json :=
+  Json.mkObj <|
+    (match request.seq with
+     | some value => [("seq", Lean.toJson value.toNat)]
+     | none => []) ++
+    (match request.filter with
+     | some value => [("filter", Lean.toJson value)]
+     | none => []) ++
+    (match request.keep with
+     | some value => [("keep", Lean.toJson value.toNat)]
+     | none => [])
+
+end StreamPurgeRequest
 
 /-! ## Response decoding -/
 
@@ -810,6 +873,56 @@ def ofJsonString? (text : String) : Except String DeleteResult :=
   Json.parse text >>= ofJson?
 
 end DeleteResult
+
+/-- The stream-purge response: the server's success flag and the number of
+messages it removed.
+
+The server reports a message count only; its purge response has no bytes
+member. -/
+structure StreamPurgeResponse where
+  /-- Whether the server reported the purge successful. -/
+  success : Bool
+  /-- How many messages the server removed. -/
+  purged : Nat
+  deriving Repr, DecidableEq, BEq
+
+/-- A stream-purge response, or the API error the server reported. -/
+inductive PurgeResult where
+  /-- The server answered with the operation's success shape. -/
+  | ok (response : StreamPurgeResponse)
+  /-- The server refused the request or could not carry it out. -/
+  | error (error : ApiError)
+  deriving Repr, DecidableEq, BEq
+
+namespace PurgeResult
+
+/-- The success `type` value this operation's responses carry. -/
+private def responseType : String :=
+  "io.nats.jetstream.api.v1.stream_purge_response"
+
+/-- Decode a stream-purge response.
+
+A present `error` decides the outcome whatever the `type`, `success` and
+`purged` say, and its whole `ApiError` is retained.  Otherwise the `type` must
+be exactly this operation's success literal, `success` must be a boolean and
+`purged` a nonnegative integer; a missing or wrong-typed member is a refusal
+and a member this layer does not model is ignored. -/
+def ofJson? (json : Json) : Except String PurgeResult := do
+  let (type, error?) ← envelope "stream purge response" json
+  match error? with
+  | some apiError => pure (.error apiError)
+  | none => do
+    if type != responseType then
+      throw s!"stream purge response has type {repr type}, expected {repr responseType}"
+    let success ← boolMember "stream purge response" "success" json
+    let purged ← natMember "stream purge response" "purged" json
+    pure (.ok { success, purged })
+
+/-- Decode a stream-purge response from a JSON document. -/
+def ofJsonString? (text : String) : Except String PurgeResult :=
+  Json.parse text >>= ofJson?
+
+end PurgeResult
 
 end Stream
 end Api

@@ -25,8 +25,9 @@ three live scenarios (JE1–JE3), the JetStream KV example's thirteen contracts
 isolated broker; JO2 over a caller-supplied fake; JO12's three broker cases —
 missing-prefix refusal, stored-prefix-at-index-0 refusal with its index-1
 control, and the untouched-prefix control — and its two fake-`Broker` cases —
-unsupported-response refusal and listed-prefix control), the administration example's build and
-six contracts (AD1–AD6), the service example's build and four live scenarios
+unsupported-response refusal and listed-prefix control), the administration
+example's build and twelve contracts (AD1–AD12), the service example's build and
+four live scenarios
 (JS1 push completion and acknowledgement, JS2 pull bounded window, JS3
 failed-handler redelivery, JS4 pull failure exit), the queue, push-window,
 service-micro and dead-letter examples' builds, and their thirteen live steps —
@@ -199,7 +200,7 @@ into. When a package adds a dependency, that dependency belongs in the flake's
 check inputs and in that package's manifest, never in the core.
 
 `packages/transport-leanin` runs in that gate: `scripts/check.sh` builds its five contract drivers and runs a partial selector
-list (full list: `scripts/check.sh:74-124,275-295`); its TLS and `wss://`
+list (full list: `scripts/check.sh:79-130,307-330`); its TLS and `wss://`
 selectors (including `tls-mtls`, `tls-server-name`, `tls-insecure-refused`,
 `tls-facts`, `tls-reload`, `wss-server-name`, `wss-mtls`, `tls-required`,
 `connection-tls-facts`, `client-tls-config` and `client-wss-config`), service
@@ -383,7 +384,7 @@ says which instrument produced it.
   packages, example builds and the pure checks in a sandbox and prints `skipped`
   for each live step, while the live example scenarios run in the workspace gate
   (the check workflow runs it too).
-- The core suite has 485 checks, including the 19 header checks
+- The core suite has 568 checks, including the 19 header checks
   (`NatsTest/Client/Headers.lean`) covering `HeaderBlock.fromPairs`, the
   exact-byte merge helpers and canonical encoding. The transport package's
   `connection-handle`, `client-handle` and `service-handle` selectors run in

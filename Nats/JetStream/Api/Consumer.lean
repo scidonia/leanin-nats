@@ -20,6 +20,13 @@
   and `CONSUMER.NAMES` carry the paging offset, omitted when absent; the
   server's consumer listing has no subject filter.
 
+  `CONSUMER.PAUSE` pauses a consumer until an RFC 3339 timestamp and resumes
+  one when that member is absent: the request carries `pause_until` only when
+  it is present, so the absent case sends the empty object the server treats
+  as a resume.  Its answer reports whether the consumer is paused, the
+  timestamp the server stored (a zero time when resumed) and, when the
+  consumer is paused, how many nanoseconds remain.
+
   Every response carries a `type` string.  On success the value must be the
   operation's own literal; on a present `error` the type is not compared,
   because a pre-dispatch server failure can answer with a generic
@@ -33,6 +40,14 @@
   answers with an array of those consumer descriptions and `CONSUMER.NAMES`
   with an array of names; both carry the paging totals once at the top level,
   and each listed consumer description has no envelope `type` of its own.
+
+  The consumer description models the server's `paused` flag and optional
+  `pause_remaining` nanoseconds.  Both are optional on the wire and decode to
+  `false` and `none` when absent, because the server omits them when the
+  consumer is unpaused; a present member is still decoded strictly.  The
+  configuration's own `pause_until` member stays unmodeled, as do the
+  clustered and push-only `push_bound`, `cluster` and `priority_groups`
+  members.
 -/
 import Lean.Data.Json
 import Nats.Subject
@@ -80,6 +95,10 @@ def info? (stream consumer : String) : Except String String :=
 /-- The `$JS.API.CONSUMER.DELETE.{stream}.{consumer}` subject. -/
 def delete? (stream consumer : String) : Except String String :=
   subject? "DELETE" stream consumer
+
+/-- The `$JS.API.CONSUMER.PAUSE.{stream}.{consumer}` subject. -/
+def pause? (stream consumer : String) : Except String String :=
+  subject? "PAUSE" stream consumer
 
 /-- Build a consumer-listing subject whose final token is the stream, not a
 consumer name.
@@ -260,6 +279,38 @@ def body (_request : DeleteRequest) : Json := emptyBody
 
 end DeleteRequest
 
+/-- A `CONSUMER.PAUSE` exchange: the request subject and the optional
+`pause_until` timestamp.
+
+An absent `pause_until` is the resume request the server accepts as the empty
+object; a present value is the RFC 3339 timestamp through which the consumer
+should stay paused. -/
+structure PauseRequest where
+  /-- `$JS.API.CONSUMER.PAUSE.{stream}.{consumer}`. -/
+  subject : String
+  /-- The RFC 3339 timestamp to pause until; absent means resume. -/
+  pause_until : Option String := none
+  deriving Repr, DecidableEq, BEq
+
+namespace PauseRequest
+
+/-- Build a pause request for `consumer` on `stream`, refusing a name that is
+not a single subject token.  An absent `pauseUntil` builds the resume request. -/
+def make? (stream consumer : String) (pauseUntil : Option String := none) :
+    Except String PauseRequest := do
+  let subject ← ConsumerSubject.pause? stream consumer
+  pure { subject, pause_until := pauseUntil }
+
+/-- The request body: `pause_until` as its JSON string when present, and the
+empty object when absent. -/
+def body (request : PauseRequest) : Json :=
+  Json.mkObj <|
+    (match request.pause_until with
+     | some timestamp => [("pause_until", Json.str timestamp)]
+     | none => [])
+
+end PauseRequest
+
 /-! ## Response decoding -/
 
 /-- A member of a response object, by its wire key. -/
@@ -348,6 +399,26 @@ private def optionalStringMember (label : String) (key : String) (json : Json) :
     pure (some string)
   | .error _ => pure none
 
+/-- An optional boolean member; an absent key is `false` and a present value
+must be a boolean.  The server omits a false flag, so its absence means false
+while a present wrong-typed value is still refused. -/
+private def optionalBoolMember (label : String) (key : String) (json : Json) :
+    Except String Bool :=
+  match json.getObjVal? key with
+  | .ok value => asBool label key value
+  | .error _ => pure false
+
+/-- An optional nonnegative integer member; an absent key is `none` and a
+present value must be a nonnegative integer.  Only the key's absence means
+"not reported". -/
+private def optionalNatMember (label : String) (key : String) (json : Json) :
+    Except String (Option Nat) :=
+  match json.getObjVal? key with
+  | .ok value => do
+    let natural ← asNat label key value
+    pure (some natural)
+  | .error _ => pure none
+
 /-- A consumer's delivery position: the consumer sequence, the stream sequence
 it corresponds to, and when the consumer last delivered for it. -/
 structure SequenceInfo where
@@ -402,12 +473,21 @@ structure ConsumerInfo where
   num_pending : Nat
   /-- When the response was produced. -/
   ts : String
+  /-- Whether the consumer is currently paused.  The server omits this member
+  when the consumer is not paused, so an absent member decodes as `false`. -/
+  paused : Bool := false
+  /-- How many nanoseconds remain until a paused consumer resumes, when the
+  server reports it.  The server omits this member when the consumer is not
+  paused; a present wrong-typed or negative value is refused. -/
+  pause_remaining : Option Nat := none
   deriving Repr, DecidableEq, BEq
 
 namespace ConsumerInfo
 
 /-- Decode a consumer description from a JSON object.  Members this layer does
-not model, such as a cluster description or a push-binding flag, are ignored. -/
+not model, such as a cluster description, a push-binding flag or priority
+groups, are ignored.  The optional pause members decode to `false` and `none`
+when absent and are decoded strictly when present. -/
 def ofJson? (json : Json) : Except String ConsumerInfo := do
   match json.getObj? with
   | .ok _ => pure ()
@@ -423,6 +503,8 @@ def ofJson? (json : Json) : Except String ConsumerInfo := do
   let numWaiting ← intMember "consumer response" "num_waiting" json
   let numPending ← natMember "consumer response" "num_pending" json
   let ts ← stringMember "consumer response" "ts" json
+  let paused ← optionalBoolMember "consumer response" "paused" json
+  let pauseRemaining ← optionalNatMember "consumer response" "pause_remaining" json
   pure
     { stream_name := streamName
       name, created, config, delivered
@@ -431,7 +513,9 @@ def ofJson? (json : Json) : Except String ConsumerInfo := do
       num_redelivered := numRedelivered
       num_waiting := numWaiting
       num_pending := numPending
-      ts }
+      ts
+      paused
+      pause_remaining := pauseRemaining }
 
 instance : FromJson ConsumerInfo := ⟨ofJson?⟩
 
@@ -675,6 +759,55 @@ def ofJsonString? (text : String) : Except String DeleteResult :=
   Json.parse text >>= ofJson?
 
 end DeleteResult
+
+/-- The consumer-pause response: whether the consumer is paused, the timestamp
+the server stored and, when paused, how many nanoseconds remain. -/
+structure PauseResponse where
+  /-- Whether the consumer is paused after this request. -/
+  paused : Bool
+  /-- The RFC 3339 timestamp the server stored; a zero time when resumed. -/
+  pause_until : String
+  /-- How many nanoseconds remain until the consumer resumes, when reported. -/
+  pause_remaining : Option Nat := none
+  deriving Repr, DecidableEq, BEq
+
+/-- A consumer-pause response, or the API error the server reported. -/
+inductive PauseResult where
+  /-- The server answered with the operation's success shape. -/
+  | ok (response : PauseResponse)
+  /-- The server refused the request or could not carry it out. -/
+  | error (error : ApiError)
+  deriving Repr, DecidableEq, BEq
+
+namespace PauseResult
+
+/-- The success `type` value this operation's responses carry. -/
+private def responseType : String :=
+  "io.nats.jetstream.api.v1.consumer_pause_response"
+
+/-- Decode a consumer-pause response.
+
+A present `error` decides the outcome whatever the `type` says.  Otherwise the
+`type` must be exactly this operation's success literal, `paused` must be a
+boolean and `pause_until` a string; `pause_remaining` is decoded strictly when
+present and absent as `none`.  Members this layer does not model are ignored. -/
+def ofJson? (json : Json) : Except String PauseResult := do
+  let (type, error?) ← envelope "consumer pause response" json
+  match error? with
+  | some apiError => pure (.error apiError)
+  | none => do
+    if type != responseType then
+      throw s!"consumer pause response has type {repr type}, expected {repr responseType}"
+    let paused ← boolMember "consumer pause response" "paused" json
+    let pauseUntil ← stringMember "consumer pause response" "pause_until" json
+    let pauseRemaining ← optionalNatMember "consumer pause response" "pause_remaining" json
+    pure (.ok { paused, pause_until := pauseUntil, pause_remaining := pauseRemaining })
+
+/-- Decode a consumer-pause response from a JSON document. -/
+def ofJsonString? (text : String) : Except String PauseResult :=
+  Json.parse text >>= ofJson?
+
+end PauseResult
 
 end Consumer
 end Api

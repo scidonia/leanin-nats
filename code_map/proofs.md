@@ -683,9 +683,9 @@ C31's other half is structural: the three separate sample-assertion modules are 
 and the suite is one entry point over one harness. `NatsTest/Main.lean:8-16` imports
 the eight check groups — wire, `INFO`, auth, the machine, the client model, JetStream,
 the JWT handshake and the service model — and `NatsTest/Main.lean:21-28` runs them.
-`NatsTest.JetStream` imports nineteen check modules — eighteen that run and the
-compile-only umbrella (`NatsTest/JetStream.lean:7-25`) — and its `run` calls each
-run module's checks (`:30-51`); the client model is six modules under
+`NatsTest.JetStream` imports twenty-two check modules — twenty-one that run and
+the compile-only umbrella (`NatsTest/JetStream.lean:7-28`) — and its `run` calls
+each run module's checks (`:33-57`); the client model is six modules under
 `NatsTest.Client`.
 
 ## The fixed `INFO` object and the credentials payload (C35–C36)
