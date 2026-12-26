@@ -27,6 +27,8 @@ surface) are behavioural or structural, and the rest resolve to declarations bel
 message-ownership results and the service results are not C-numbered; each resolves in
 its own section below.
 
+Current dependency pins: LeanIn v0.34.1 at `8fd028ee28d00368e40c2fcfad1c31258f4ef099` (#325 owner-lane first-step fix; no public API change), sc-http-lean v0.31.0 at `2c387ef72e4edad454ca9ac283a18b0969accacd`, and sc_tls v0.9.0 at `d6496a88f9a08288b9fb418a40144095175deb86`; both pin moves are compile-cone source-compatible. Adopted: sc-http-lean #248 `tlsServerName`. Available and not adopted, deferred migrations: H2 non-retaining client streaming (#240, `retainBody := false`), adaptive HTTPS `.negotiate` ALPN backend (#241), server-side TLS (#238, `packages/http-server-leanin`), H1 streaming-sink `Expect: 100-continue` policy (#242, `packages/http-server-leanin`), standalone HTTP/3 (#249, `packages/transport-quic`) and sc_tls `Tls.Server`.
+
 ## Wire results (C11–C14, C32)
 
 | id | declarations | witness |
@@ -547,7 +549,7 @@ This map's gate is not LeanIn's. `#assert_core_axioms`
 in this repository's own modules (82 connection, 38 client, 38 service, 6
 JetStream; the three policy names sit in a fifth file outside the default build
 and are audited only when built by name). The transport package builds on LeanIn
-pinned at `v0.34.0` (`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`;
+pinned at `v0.34.1` (`8fd028ee28d00368e40c2fcfad1c31258f4ef099`;
 `packages/transport-leanin/lakefile.lean:67`, its `lake-manifest.json`, and
 `flake.lock`'s `leanin` node), and LeanIn carries its own explicit,
 compile-failing axiom audit in `LeanIn/Test/AxiomAudit.lean` with wrapper

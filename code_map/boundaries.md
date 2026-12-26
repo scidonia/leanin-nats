@@ -395,7 +395,7 @@ The core library does not provide these, and no theorem is about them:
   caller, not a broker-delivery guarantee. The driver is the optional package
   `packages/transport-leanin`, over sc-http-lean's `WebSocketLeanin` connection
   layer (`packages/websocket-leanin` over `packages/transport-leanin`, pinned
-  at rev `b3e08795…`: dial through `TransportLeanin`, HTTP Upgrade, RFC 6455
+  at rev `2c387ef7…`: dial through `TransportLeanin`, HTTP Upgrade, RFC 6455
   frame/message pump and Socket-pattern view, with its RFC 6455 contracts in
   `Http/WebSocket/*`, `packages/websocket-leanin/check/*` and
   `tests/websocket/*`), LeanIn's pinned TCP carrier and the package's verified
@@ -403,10 +403,12 @@ The core library does not provide these, and no theorem is about them:
   maps the endpoint/TLS configuration
   (`clientKind := .pinned`; `caFile`, `clientCertFile` and `clientKeyFile` to
   `TransportLeanin.Config`'s `caFile`, `tlsClientCertFile` and
-  `tlsClientKeyFile`; a `serverName` override as the URL authority with a
-  resolver mapping it to the endpoint host, so the interim Upgrade `Host`
-  authority is the effective name — sc-http-lean #248 tracks a first-class
-  override and supersedes the workaround; 8 MiB message bound, 65,536 fragments,
+  `tlsClientKeyFile`; `Tls.Config.serverName` mapped to
+  `TransportLeanin.Config.tlsServerName` (sc-http-lean #248's adopted
+  server-name override, `none` for `ws://` or no override), so TLS SNI,
+  verification and `tlsFacts` use the effective server name while the URL
+  authority, Upgrade `Host` and resolver input stay the endpoint host with no
+  resolver mapping; 8 MiB message bound, 65,536 fragments,
   plus the W3 `writeQueue`, `outboundFragmentBytes`, `maxOutboundMessageBytes`,
   `socketWriteChunkBytes` defaulting to `writeFrameBytes` 1 MiB with `0` falling
   back, and `closeTimeout` defaulting to `none`), validates the target before
@@ -453,7 +455,7 @@ The core library does not provide these, and no theorem is about them:
   loop consumes the typed `PinnedBodyExit` `.done`/`.lost` outcomes and re-dials
   per episode, with no hand-built writer child or custom owner-route awaitable
   and no `Channel.connect` or `PinnedClient.transport` fallback.
-  Pinned v0.29.0 `WebSocketLeanin` supplies write admission, close fencing and
+  Pinned v0.31.0 `WebSocketLeanin` supplies write admission, close fencing and
   `Config.closeTimeout` plus the `Http.WebSocket.Session` core and W3's
   additive client surface; the adapter adopts the one-mailbox write path and
   mapped Config knobs, orders close stop-read → await settlement → close, and
@@ -470,7 +472,7 @@ The core library does not provide these, and no theorem is about them:
   the directly required `sc_tls` v0.9.0 session's OpenSSL bridge, while
   `wss://` is verified inside `WebSocketLeanin`'s `TransportLeanin` over that
   same `sc_tls` v0.9.0 session with the endpoint's `caFile`, client
-  certificate/key pair and server-name resolver mapped into
+  certificate/key pair and `tlsServerName` override mapped into
   `TransportLeanin.Config`; `Tls.startOn` and `Tls.readPrefaceOn` accept any
   `LeanIn.Net.Transport` handle, while `Tls.start`, `Tls.readPreface` and
   `Tls.readPrefaceUntil` stay `PinnedClient` wrappers. The package supplies the
@@ -608,7 +610,7 @@ The core library does not provide these, and no theorem is about them:
   (`packages/transport-leanin/tests/L8-client-cluster-failover.contract.md`,
   `cluster` selector over a two-node `nats-server` 2.15.3 cluster and controlled
   loopback peers, `tcp` only) are the boundary evidence; `scripts/check.sh:93`
-  builds the standalone cluster driver and `scripts/check.sh:331` runs its
+  builds the standalone cluster driver and `scripts/check.sh:334` runs its
   `cluster` selector in the slow block.
 - **Request/reply through a connection.** The `Nats.Connection` caller commands are
   exactly `publish`, `subscribe`, `unsubscribe`, `flush` and `close`
@@ -630,8 +632,8 @@ The core library does not provide these, and no theorem is about them:
   route uses the package's own `Tls.lean` over the directly required `sc_tls`
   v0.9.0 session's OpenSSL bridge, and `wss://` uses `WebSocketLeanin`'s
   `TransportLeanin` over that same `sc_tls` v0.9.0 session, mapping the
-  endpoint's `caFile`, `clientCertFile`/`clientKeyFile` and server-name resolver
-  into `TransportLeanin.Config`. Both secure routes validate `Tls.Config` before
+  endpoint's `caFile`, `clientCertFile`/`clientKeyFile` and `tlsServerName`
+  override into `TransportLeanin.Config`. Both secure routes validate `Tls.Config` before
   any connection or TLS byte (typed refusals for `insecureSkipVerify := true`, an
   unpaired client certificate/key and an invalid `serverName`), verify the
   effective server name (`serverName` when set, otherwise the endpoint host),
@@ -808,11 +810,15 @@ The phases that own these are phase 2b (the carrier boundary in
 `packages/transport-leanin`, whose client retries an established loss and
 replays retained state), phase 3 (the auth packages with the real signer and the
 observed server modes) and phase 4 (`packages/transport-leanin` carries all four
-schemes over LeanIn v0.34.0's pinned TCP carrier
-(`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, its core inherited as the
-`leanin-core` path package under `.lake/packages/leanin/leanin-core`), with
-sc-http-lean's `WebSocketLeanin` connection layer (`packages/websocket-leanin`
-over `packages/transport-leanin`, pinned at rev `b3e08795…`) and the package's
+schemes over LeanIn v0.34.1's pinned TCP carrier
+(`8fd028ee28d00368e40c2fcfad1c31258f4ef099`, its core inherited as the
+`leanin-core` path package under `.lake/packages/leanin/leanin-core`; #325
+owner-lane first-step fix; no public API change), with
+sc-http-lean v0.31.0's `WebSocketLeanin` connection layer
+(`packages/websocket-leanin` over `packages/transport-leanin`, pinned at rev
+`2c387ef7…`, with #248's `tlsServerName` server-name override adopted here as
+the `Tls.Config.serverName` mapping, URL authority, Upgrade `Host` and resolver
+input staying the endpoint host with no resolver mapping) and the package's
 own `Tls.lean` over the directly required `sc_tls` v0.9.0 session's OpenSSL
 bridge (`d6496a88f9a08288b9fb418a40144095175deb86`) for direct `tls://` (with
 `wss://` verified by `TransportLeanin` over that same `sc_tls` v0.9.0 session);
@@ -820,7 +826,9 @@ both pin moves are compile-cone source-compatible with no source migration and
 leave the client API unchanged; available and not adopted, deferred migrations:
 H2 non-retaining client streaming (#240, `TransportLeanin` client streaming with
 `retainBody := false`), adaptive HTTPS `.negotiate` ALPN backend (#241),
-server-side TLS (#238, `packages/http-server-leanin`) and `Tls.Server`;
+server-side TLS (#238, `packages/http-server-leanin`), the H1 streaming-sink
+`Expect: 100-continue` policy (#242, `packages/http-server-leanin`), standalone
+HTTP/3 (#249, `packages/transport-quic`) and `Tls.Server`;
 the LeanIn client retries an
 established loss and replays retained state through the shared
 `Nats.Client.Recovery` decisions, while client-certificate authentication (mTLS)
@@ -872,8 +880,8 @@ import no LeanIn module, and the transport package's two private helper
 theorems state lookup and membership facts over this repository's handler lists;
 by inspection their statements and proofs mention no LeanIn declaration. They
 are not in the gate, so this is a source-level observation rather than an axiom
-audit. The transport package builds on LeanIn pinned at `v0.34.0`
-(`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`;
+audit. The transport package builds on LeanIn pinned at `v0.34.1`
+(`8fd028ee28d00368e40c2fcfad1c31258f4ef099`;
 `packages/transport-leanin/lakefile.lean:67`), and the four audited LeanIn model
 modules — `Cancel`, `Cell`, `OwnerLifetime` and `Ordering`, 128 source theorems
 checked by LeanIn's own explicit, compile-failing audit
