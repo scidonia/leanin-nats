@@ -1780,8 +1780,10 @@ private def connectErrorToChannel : WebSocket.ConnectError → Channel.Error
 `WebSocketLeanin` dial (verified TLS before the Upgrade for `wss://`) over the
 worker's hooks/clock/stop controls. For `wss://` the endpoint's `Tls.Config`
 travels in `WebSocket.Config`; the WebSocket adapter validates it, maps the
-client certificate/key pair and applies `serverName` as the effective URL
-authority with a resolver back to the endpoint host. The channel's read stop is
+client certificate/key pair and maps `Tls.Config.serverName` to
+`TransportLeanin.Config.tlsServerName`, keeping the URL authority, resolver
+input and Upgrade `Host` authority the endpoint host with no resolver mapping.
+The channel's read stop is
 separate from the wire stop the session's close handshake waits on: close
 cancels the read stop to release a parked view read, while the session's own
 close frame still waits on its captured controls. -/

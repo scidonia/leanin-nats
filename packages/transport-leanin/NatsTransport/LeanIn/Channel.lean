@@ -102,11 +102,11 @@ TLS adapter's over `sc_tls` v0.9.0: this module validates the endpoint's
 `Tls.Config` before dialing a `tls://` or `wss://` endpoint and passes the
 endpoint host and the adapter's `Config` through, whose `serverName` selects the
 effective verified identity while the endpoint host remains what TCP dials.
-For `wss://`, `WebSocket.Config` carries the effective name into the URL
-authority and maps it back to the endpoint host through a resolver wrapper, so
-the Upgrade `Host` authority becomes the effective server name; sc-http-lean
-#248 supersedes that interim workaround with an override distinct from URL
-authority. Verification is mandatory: `Tls.Config.insecureSkipVerify := true` is
+For `wss://`, `WebSocket.Config` maps `Tls.Config.serverName` to the pinned
+`TransportLeanin.Config.tlsServerName` override, so TLS SNI and certificate
+verification use the override while the URL authority, resolver input and
+Upgrade `Host` authority stay the endpoint host, with no resolver mapping.
+Verification is mandatory: `Tls.Config.insecureSkipVerify := true` is
 refused with `Tls.Error.insecureSkipVerify` before any connection or TLS byte,
 and no configuration path disables verification.
 

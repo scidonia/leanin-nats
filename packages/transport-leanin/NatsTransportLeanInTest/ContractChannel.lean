@@ -7392,7 +7392,7 @@ private def wss8PeerScenario (hooks : Runtime.Hooks) (clock : Runtime.Clock)
         { name := "controlled-upgrade-host-authority", holds := false,
           detail := "no Upgrade request reached the controlled peer" } ]
   | .ok _channel => do
-      let expectedHost := s!"nats.test.invalid:{peer.port}"
+      let expectedHost := s!"127.0.0.1:{peer.port}"
       let trace? ← tlsPoll clock 500 (do
         let trace ← peer.trace
         if trace.upgradeResponseSent || trace.failure.isSome then pure (some trace)
