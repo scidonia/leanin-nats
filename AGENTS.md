@@ -361,7 +361,8 @@ says which instrument produced it.
   `packages/transport-leanin` drives it for direct `tls://` through its own
   `Tls.lean` over the directly required `sc_tls` v0.9.0 session; for `wss://` it
   maps the endpoint's `caFile`, `clientCertFile`/`clientKeyFile` and
-  `serverName` resolver into `WebSocketLeanin`/`TransportLeanin`, which
+  `serverName` override (`tlsServerName`) into
+  `WebSocketLeanin`/`TransportLeanin`, which
   drives that same shared `sc_tls` v0.9.0 session before the Upgrade.
 - `packages/transport-leanin`'s TLS boundary is its own `Tls.lean` adapter over
   the directly required `sc_tls` v0.9.0 session and its OpenSSL bridge, trusted on the

@@ -431,10 +431,10 @@ transport's direct `tls://` and `wss://` TLS peers reached through it, and the
 contracts observe the refusals and the accepted connections rather than proving
 that a peer was verified. `packages/transport-leanin` drives that session for
 direct `tls://` through its own `Tls.lean` adapter; for `wss://` the endpoint's
-`caFile`, `clientCertFile`/`clientKeyFile` and `serverName` resolver are mapped
-into `WebSocketLeanin`'s `TransportLeanin.Config`, whose
-`TransportLeanin` drives the same shared `sc_tls` v0.9.0 session before the
-Upgrade; no transport reimplements the bridge. The package's `Tls.Config`
+`caFile`, `clientCertFile`/`clientKeyFile` and `serverName` override
+(`tlsServerName`) are mapped into `WebSocketLeanin`'s `TransportLeanin.Config`,
+whose `TransportLeanin` drives the same shared `sc_tls` v0.9.0 session before
+the Upgrade; no transport reimplements the bridge. The package's `Tls.Config`
 extends `caFile` with the client identity pair, `serverName` override and the
 refused `insecureSkipVerify := true` (mandatory verification; sc-tls-lean #26),
 exposes `Tls.Facts` (#27), and reads the certificate/key/CA files per new

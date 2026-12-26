@@ -326,12 +326,12 @@ server. The module has no theorem; its pure checks are in `NatsTest/Cluster.lean
 adds `Connection.Config.seeds` (`:266`) after `endpoint` and exposes the lane-free
 `Connection.serverPool` (`:394`) and `Connection.currentEndpoint?` (`:403`).
 `Dispatch.lean` keeps `WorkerEngine.Config.seeds` (`:527`), resolves effective
-seed endpoints (`:1859`), known endpoints (`:1866`) and one endpoint per address
-(`:2011`), publishes the known list and attached endpoint through `RouteState`
-(`:1916`) behind a mutex slot (`:2297`), observes the advertised list at
-`:2508`, and selects the cyclic next known server (`:2025`) from initial retry
-(`:5032`), established recovery (`:3863`) and failed replacement attempts
-(`:3837`); caller close/drain stay terminal. The standalone driver
+seed endpoints (`:1861`), known endpoints (`:1868`) and one endpoint per address
+(`:2013`), publishes the known list and attached endpoint through `RouteState`
+(`:1918`) behind a mutex slot (`:2299`), observes the advertised list at
+`:2510`, and selects the cyclic next known server (`:2027`) from initial retry
+(`:5034`), established recovery (`:3865`) and failed replacement attempts
+(`:3839`); caller close/drain stay terminal. The standalone driver
 `NatsTransportLeanInTest/ContractCluster.lean` (`runClusterAll`, `:2068`;
 selectors at `:2097-2101`) and its contract
 `packages/transport-leanin/tests/L8-client-cluster-failover.contract.md` carry
