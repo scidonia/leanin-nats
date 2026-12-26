@@ -11,8 +11,10 @@
 # transport-leanin channel and client TLS and `wss://` selectors — including the
 # client certificate/key and server-name configuration, insecure-skip-verify
 # refusal, negotiated TLS facts, certificate reload and the `tls_required`
-# plaintext refusal — the service `tls` selector and the channel `wsf` framing
-# probe.
+# plaintext refusal — the client cluster discovery and failover selector
+# (`cluster`: pool contents and current server, later-INFO pool update and
+# seed ordering, and failover to another known server), the service `tls`
+# selector and the channel `wsf` framing probe.
 #
 # The auth-nkey live script generates its own operator and account credentials
 # with `nats auth` and starts its own brokers, so the gate needs `natscli` but
@@ -25,15 +27,19 @@
 # requires the selected driver, so an absent driver fails the step rather than
 # passing as a build-only success.
 #
-# The leanin-nats-transport package's drivers and selectors are listed explicitly
-# rather than derived. The plain TCP and WebSocket channel and client
-# selectors, the service and dispatch selectors and the broker-backed JetStream
-# selectors are in the default set; the channel and client TLS and `wss://`
-# selectors — including client certificate/key and server-name configuration,
-# insecure-skip-verify refusal, negotiated TLS facts, certificate reload and the
-# `tls_required` plaintext refusal — the service `tls` selector and the channel
-# `wsf` framing probe are in the slow set. The LeanIn source is the flake's
-# pinned input, and the package's own `.lake` fetches the same revision.
+# The leanin-nats-transport package's six contract driver executables (channel,
+# client, service, dispatch, JetStream and standalone cluster) and their
+# selectors are listed explicitly rather than derived. The plain TCP and
+# WebSocket channel and client selectors, the service and dispatch selectors and
+# the broker-backed JetStream selectors are in the default set; the channel and
+# client TLS and `wss://` selectors — including client certificate/key and
+# server-name configuration, insecure-skip-verify refusal, negotiated TLS facts,
+# certificate reload and the `tls_required` plaintext refusal — the client
+# cluster discovery and failover selector (`cluster`: pool contents and current
+# server, later-INFO pool update and seed ordering, and failover to another
+# known server), the service `tls` selector and the channel `wsf` framing probe
+# are in the slow set. The LeanIn source is the flake's pinned input, and the
+# package's own `.lake` fetches the same revision.
 #
 # The slow set generates temporary certificates and starts real brokers or
 # test-controlled loopback peers, so it is not part of the default gate. Set
@@ -83,7 +89,8 @@ step "packages/transport-leanin: build and contract drivers"
        nats-transport-leanin-contract-client \
        nats-transport-leanin-contract-service \
        nats-transport-leanin-contract-dispatch \
-       nats-transport-leanin-contract-jetstream)
+       nats-transport-leanin-contract-jetstream \
+       nats-transport-leanin-contract-cluster)
 
 if [[ -n "$sandbox" ]]; then
   printf '   skipped: the sandboxed check runs builds and pure checks; the workspace gate runs these LeanIn live selectors\n'
@@ -308,11 +315,20 @@ if [[ "${NATS_LEAN_SLOW:-0}" == "1" ]]; then
       && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-client "$selector")
   done
 
+  if [[ -z "$sandbox" ]]; then
+    step "packages/transport-leanin: client cluster discovery and failover"
+    (cd packages/transport-leanin \
+      && unset NATS_LEANIN_C4_TEST_MODE \
+      && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-cluster cluster)
+  else
+    printf '   skipped: the sandboxed check runs builds and pure checks; the workspace gate runs this LeanIn live scenario\n'
+  fi
+
   step "packages/transport-leanin: service tls check"
   (cd packages/transport-leanin \
     && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-service tls)
 
 else
-  printf '== slow contracts (NATS_LEAN_SLOW=1 to run): LeanIn channel TLS/WSS (including mTLS, server-name override, insecure-skip-verify refusal, TLS facts, certificate reload) and wsf, client tls/wss (including tls-required, connection TLS facts, TLS/WSS configuration), and service tls selectors\n'
+  printf '== slow contracts (NATS_LEAN_SLOW=1 to run): LeanIn channel TLS/WSS (including mTLS, server-name override, insecure-skip-verify refusal, TLS facts, certificate reload) and wsf, client tls/wss (including tls-required, connection TLS facts, TLS/WSS configuration), client cluster discovery and failover, and service tls selectors\n'
   printf '   run NATS_LEAN_SLOW=1 %s (or scripts/check-slow.sh) to include it\n' "$0"
 fi
