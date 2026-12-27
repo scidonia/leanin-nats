@@ -395,7 +395,7 @@ The core library does not provide these, and no theorem is about them:
   caller, not a broker-delivery guarantee. The driver is the optional package
   `packages/transport-leanin`, over sc-http-lean's `WebSocketLeanin` connection
   layer (`packages/websocket-leanin` over `packages/transport-leanin`, pinned
-  at rev `2c387ef7…`: dial through `TransportLeanin`, HTTP Upgrade, RFC 6455
+  at rev `55ecb905…`: dial through `TransportLeanin`, HTTP Upgrade, RFC 6455
   frame/message pump and Socket-pattern view, with its RFC 6455 contracts in
   `Http/WebSocket/*`, `packages/websocket-leanin/check/*` and
   `tests/websocket/*`), LeanIn's pinned TCP carrier and the package's verified
@@ -455,7 +455,7 @@ The core library does not provide these, and no theorem is about them:
   loop consumes the typed `PinnedBodyExit` `.done`/`.lost` outcomes and re-dials
   per episode, with no hand-built writer child or custom owner-route awaitable
   and no `Channel.connect` or `PinnedClient.transport` fallback.
-  Pinned v0.31.0 `WebSocketLeanin` supplies write admission, close fencing and
+  Pinned v0.33.0 `WebSocketLeanin` supplies write admission, close fencing and
   `Config.closeTimeout` plus the `Http.WebSocket.Session` core and W3's
   additive client surface; the adapter adopts the one-mailbox write path and
   mapped Config knobs, orders close stop-read → await settlement → close, and
@@ -814,16 +814,22 @@ schemes over LeanIn v0.34.1's pinned TCP carrier
 (`8fd028ee28d00368e40c2fcfad1c31258f4ef099`, its core inherited as the
 `leanin-core` path package under `.lake/packages/leanin/leanin-core`; #325
 owner-lane first-step fix; no public API change), with
-sc-http-lean v0.31.0's `WebSocketLeanin` connection layer
+sc-http-lean v0.33.0's `WebSocketLeanin` connection layer
 (`packages/websocket-leanin` over `packages/transport-leanin`, pinned at rev
-`2c387ef7…`, with #248's `tlsServerName` server-name override adopted here as
+`55ecb905…`, with #248's `tlsServerName` server-name override adopted here as
 the `Tls.Config.serverName` mapping, URL authority, Upgrade `Host` and resolver
 input staying the endpoint host with no resolver mapping) and the package's
 own `Tls.lean` over the directly required `sc_tls` v0.9.0 session's OpenSSL
 bridge (`d6496a88f9a08288b9fb418a40144095175deb86`) for direct `tls://` (with
 `wss://` verified by `TransportLeanin` over that same `sc_tls` v0.9.0 session);
 both pin moves are compile-cone source-compatible with no source migration and
-leave the client API unchanged; available and not adopted, deferred migrations:
+leave the client API unchanged; sc-http-lean v0.33.0 carries no nats-relevant
+API change: #251 end-to-end HTTP/3 client benchmark (loopback-only), #252
+explicit client protocol policy (auto negotiation never selects or probes H3;
+H3 opt-in), #254 `TransportQuic` congestion-write retry and congestion-refusal
+retry, and fixes #253 `TransportStd` HTTPS `BodySource` upload across
+TLS records (not adopted here); available
+and not adopted, deferred migrations:
 H2 non-retaining client streaming (#240, `TransportLeanin` client streaming with
 `retainBody := false`), adaptive HTTPS `.negotiate` ALPN backend (#241),
 server-side TLS (#238, `packages/http-server-leanin`), the H1 streaming-sink

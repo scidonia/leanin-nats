@@ -85,10 +85,11 @@ splits its core into the inherited `leanin-core` package at
 folds its native archives into the single `libleanin_LeanIn.so` loader. The
 WebSocket connection layer is
 sc-http-lean's `WebSocketLeanin` (`packages/websocket-leanin` over
-`packages/transport-leanin`), pinned at `sc-http-lean` v0.31.0
-(`2c387ef72e4edad454ca9ac283a18b0969accacd`; `flake.lock` node read-back holds
-`narHash` `sha256-zd9/Z8m30lGJrMY8h6JBAy2CffTxtBJGkYEEYeAZzb8=` and
-`lastModified` `1798275045`, the three Lake requirements and the package and
+`packages/transport-leanin`), pinned at `sc-http-lean` v0.33.0
+(`55ecb905da71ba356c24df17735f8a45f51f22c6`, annotated tag object
+`f680641b1b3a249846be1c82561db15001bde656`; `flake.lock` node read-back holds
+`narHash` `sha256-UKSwv6rpAK+ZBDtdcJ6GNps/GROZ7rf8K+RsXfnvWGg=` and
+`lastModified` `1798332344`, the three Lake requirements and the package and
 eleven example manifests carry that same `rev`/`inputRev`): the package's Lake requirements
 name `http` plus the sub-directory requirements `«transport-leanin»`
 (`packages/transport-leanin`) and `«websocket-leanin»`
@@ -152,7 +153,7 @@ connection engine, `tcp`/`tls` episodes run the compiled `PinnedConn`-carried
 awaits and a pinned `WebSocketLeanin` dial through `setupWebSocketChannel` (no
 `Runtime.connectPinned` body, no second connection, a persistent reader parked
 in the view read). The lane pairing is pinned at the `Task.Async.spawn` form and
-`DispatchRoute.capture`, not LeanIn internals. Pinned v0.31.0 `WebSocketLeanin`
+`DispatchRoute.capture`, not LeanIn internals. Pinned v0.33.0 `WebSocketLeanin`
 carries W1 write admission, close fencing and `Config.closeTimeout`, W2's
 canonical `Http.WebSocket.Session` core, and W3's additive client surface; this
 adapter adopts the one-mailbox write path (`openMailbox`, `offer`,
@@ -174,18 +175,24 @@ wording derives from the pinned `wrongStatus` message; the view-level
 `StreamError` has no cleanup-cause constructor; close-after-local-close TLS
 truncation is treated as peer-terminated release; an observed peer Close or
 abrupt view end is ordinary end of stream for NATS reconnect, while malformed
-frames stay protocol failures. sc-http-lean v0.31.0 moves the pin compile-cone
-source-compatible with no source migration and leaves the `WebSocketLeanin`
-client surface unchanged: it adds #248's `tlsServerName` server-name override
-(adopted here as the `Tls.Config.serverName` mapping) and leaves
-available-but-not-adopted surfaces that remain deferred migrations: H2
-non-retaining client streaming (#240, `TransportLeanin` client streaming with
-`retainBody := false`), the adaptive HTTPS `.negotiate` ALPN backend (#241),
-server-side TLS (#238, `packages/http-server-leanin`), the H1 streaming-sink
-`Expect: 100-continue` policy (#242, `packages/http-server-leanin`) and
-standalone HTTP/3 (#249, `packages/transport-quic`), not adopted; LeanIn
-v0.34.1 moves the pin for #325's owner-lane first-step fix with no public API
-change and the compile cone source-compatible. Its own `Tls.lean` module drives the directly
+frames stay protocol failures. sc-http-lean v0.33.0 moves the pin compile-cone
+source-compatible with no source migration, no compatibility shim and no
+nats-relevant API change, leaving the `WebSocketLeanin` client surface
+unchanged: it carries #251's end-to-end HTTP/3 client benchmark (loopback-only),
+#252's explicit client protocol policy (auto negotiation never selects or
+probes H3; H3 is opt-in) and #254's `TransportQuic` congestion-write retry and
+congestion-refusal retry, alongside v0.31's #248 `tlsServerName` server-name
+override (adopted here as the `Tls.Config.serverName` mapping), and fixes
+#253's `TransportStd` HTTPS `BodySource` upload across TLS records (not adopted
+here); available-but-not-adopted
+surfaces remain deferred migrations: H2 non-retaining client streaming (#240,
+`TransportLeanin` client streaming with `retainBody := false`), the adaptive
+HTTPS `.negotiate` ALPN backend (#241), server-side TLS (#238,
+`packages/http-server-leanin`), the H1 streaming-sink `Expect: 100-continue`
+policy (#242, `packages/http-server-leanin`) and standalone HTTP/3 (#249,
+`packages/transport-quic`), not adopted. LeanIn v0.34.1 moves the pin for
+#325's owner-lane first-step fix with no public API change and the compile cone
+source-compatible. Its own `Tls.lean` module drives the directly
 required `sc_tls` v0.9.0 `Tls` library for direct `tls://` over that connected
 handle; `wss://` maps its `caFile`, `clientCertFile`/`clientKeyFile` and
 `serverName` override (`tlsServerName`) into `WebSocketLeanin`'s
