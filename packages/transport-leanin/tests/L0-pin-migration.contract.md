@@ -1,8 +1,8 @@
 # Dependency pin declarations, package build and selector accounting
 
 The package pins LeanIn v0.34.1 at commit
-`8fd028ee28d00368e40c2fcfad1c31258f4ef099` and `sc-http-lean` v0.31.0 at commit
-`2c387ef72e4edad454ca9ac283a18b0969accacd`, and requires the shared `sc_tls`
+`8fd028ee28d00368e40c2fcfad1c31258f4ef099` and `sc-http-lean` v0.33.0 at commit
+`55ecb905da71ba356c24df17735f8a45f51f22c6`, and requires the shared `sc_tls`
 v0.9.0 directly because LeanIn v0.34.1 declares no `sc_tls` dependency of its
 own. Eight contracts (M1–M8) cover those declarations, the package build and
 driver load, the example packages' builds against the pinned declarations, the
@@ -43,7 +43,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-cluster cluster'
 ```
 
-## M1 — the manifest and root flake pin LeanIn v0.34.1, sc-http v0.31.0 and a direct sc_tls v0.9.0
+## M1 — the manifest and root flake pin LeanIn v0.34.1, sc-http v0.33.0 and a direct sc_tls v0.9.0
 
 - **Actor:** a package maintainer reading the package's dependency declarations.
 - **Boundary:** the package manifest
@@ -61,7 +61,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
        .[0].rev == "8fd028ee28d00368e40c2fcfad1c31258f4ef099") and
     ([.packages[] | select(.name == "http")] |
        length == 1 and
-       .[0].rev == "2c387ef72e4edad454ca9ac283a18b0969accacd") and
+       .[0].rev == "55ecb905da71ba356c24df17735f8a45f51f22c6") and
     ([.packages[] | select(.name == "sc_tls")] |
        length == 1 and
        .[0].rev == "d6496a88f9a08288b9fb418a40144095175deb86" and
@@ -70,7 +70,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   ' packages/transport-leanin/lake-manifest.json
 
   grep -q 'url = "github:scidonia/leanin/8fd028ee28d00368e40c2fcfad1c31258f4ef099";' flake.nix &&
-  grep -q 'url = "github:scidonia/sc-http-lean/2c387ef72e4edad454ca9ac283a18b0969accacd";' flake.nix &&
+  grep -q 'url = "github:scidonia/sc-http-lean/55ecb905da71ba356c24df17735f8a45f51f22c6";' flake.nix &&
   grep -q 'url = "github:scidonia/sc-tls-lean/d6496a88f9a08288b9fb418a40144095175deb86";' flake.nix &&
   grep -q 'sc-tls-lean-v09 = {' flake.nix &&
   ! grep -q 'sc-tls-lean-v08' flake.nix &&
@@ -80,10 +80,10 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
     (.nodes.leanin.locked.rev == "8fd028ee28d00368e40c2fcfad1c31258f4ef099") and
     (.nodes.leanin.locked.narHash == "sha256-Go2Qe1KkQKuOBHPaiAEJlDq9B4lELp1zirGMiSCu04A=") and
     (.nodes.leanin.locked.lastModified == 1798196047) and
-    (.nodes["sc-http-lean"].original.rev == "2c387ef72e4edad454ca9ac283a18b0969accacd") and
-    (.nodes["sc-http-lean"].locked.rev == "2c387ef72e4edad454ca9ac283a18b0969accacd") and
-    (.nodes["sc-http-lean"].locked.narHash == "sha256-zd9/Z8m30lGJrMY8h6JBAy2CffTxtBJGkYEEYeAZzb8=") and
-    (.nodes["sc-http-lean"].locked.lastModified == 1798275045) and
+    (.nodes["sc-http-lean"].original.rev == "55ecb905da71ba356c24df17735f8a45f51f22c6") and
+    (.nodes["sc-http-lean"].locked.rev == "55ecb905da71ba356c24df17735f8a45f51f22c6") and
+    (.nodes["sc-http-lean"].locked.narHash == "sha256-UKSwv6rpAK+ZBDtdcJ6GNps/GROZ7rf8K+RsXfnvWGg=") and
+    (.nodes["sc-http-lean"].locked.lastModified == 1798332344) and
     (.nodes["sc-tls-lean-v09"].original.rev == "d6496a88f9a08288b9fb418a40144095175deb86") and
     (.nodes["sc-tls-lean-v09"].locked.rev == "d6496a88f9a08288b9fb418a40144095175deb86") and
     (.nodes["sc-tls-lean-v09"].locked.narHash == "sha256-oKPMT2TZASCy22XdjVZKJT50BmMJaFegE943k+SwqGA=") and
@@ -96,14 +96,14 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 
 - **Then:** the manifest contains exactly one `leanin` package at rev
   `8fd028ee28d00368e40c2fcfad1c31258f4ef099`, exactly one `http` package at
-  `2c387ef72e4edad454ca9ac283a18b0969accacd`, and exactly one `sc_tls` at rev
+  `55ecb905da71ba356c24df17735f8a45f51f22c6`, and exactly one `sc_tls` at rev
   `d6496a88f9a08288b9fb418a40144095175deb86` with `inputRev` `v0.9.0` and
   `inherited: false`; root `flake.nix` URLs carry the new revs, declares
   `sc-tls-lean-v09` and carries no `sc-tls-lean-v08`; root `flake.lock` nodes
   `leanin`, `sc-http-lean`, and `sc-tls-lean-v09` carry matching original and
   locked revs and the regenerated `narHash`/`lastModified`
   (`sha256-Go2Qe1KkQKuOBHPaiAEJlDq9B4lELp1zirGMiSCu04A=`/`1798196047` for
-  `leanin`, `sha256-zd9/Z8m30lGJrMY8h6JBAy2CffTxtBJGkYEEYeAZzb8=`/`1798275045`
+  `leanin`, `sha256-UKSwv6rpAK+ZBDtdcJ6GNps/GROZ7rf8K+RsXfnvWGg=`/`1798332344`
   for `sc-http-lean`, `sha256-oKPMT2TZASCy22XdjVZKJT50BmMJaFegE943k+SwqGA=`/`1798128037`
   for `sc-tls-lean-v09`), the root node's `inputs` names `sc-tls-lean-v09`, and
   there is no `sc-tls-lean-v08` node or input.
@@ -349,15 +349,15 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
          .[0].rev == "8fd028ee28d00368e40c2fcfad1c31258f4ef099") and
       ([.packages[] | select(.name == "http")] |
          length == 1 and
-         .[0].rev == "2c387ef72e4edad454ca9ac283a18b0969accacd") and
+         .[0].rev == "55ecb905da71ba356c24df17735f8a45f51f22c6") and
       ([.packages[] | select(.name == "«transport-leanin»")] |
          length == 1 and
          .[0].subDir == "packages/transport-leanin" and
-         .[0].rev == "2c387ef72e4edad454ca9ac283a18b0969accacd") and
+         .[0].rev == "55ecb905da71ba356c24df17735f8a45f51f22c6") and
       ([.packages[] | select(.name == "«websocket-leanin»")] |
          length == 1 and
          .[0].subDir == "packages/websocket-leanin" and
-         .[0].rev == "2c387ef72e4edad454ca9ac283a18b0969accacd") and
+         .[0].rev == "55ecb905da71ba356c24df17735f8a45f51f22c6") and
       ([.packages[] | select(.name == "sc_tls")] |
          length == 1 and
          .[0].rev == "d6496a88f9a08288b9fb418a40144095175deb86" and
@@ -374,7 +374,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 - **Then:** each example `lake build` exits `0`; each manifest resolves exactly
   one `leanin` (rev `8fd028ee28d00368e40c2fcfad1c31258f4ef099`), one `http` and
   the two sc-http sub-packages (rev
-  `2c387ef72e4edad454ca9ac283a18b0969accacd`, matching `subDir`s), one
+  `55ecb905da71ba356c24df17735f8a45f51f22c6`, matching `subDir`s), one
   `sc_tls` (rev `d6496a88f9a08288b9fb418a40144095175deb86`, `inputRev`
   `v0.9.0`), and one inherited `«leanin-core»` path entry with dir
   `.lake/packages/leanin/leanin-core`.
@@ -417,8 +417,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
        .[0].type == "git" and
        .[0].url == "https://github.com/scidonia/sc-http-lean.git" and
        .[0].subDir == null and
-       .[0].rev == "2c387ef72e4edad454ca9ac283a18b0969accacd" and
-       .[0].inputRev == "2c387ef72e4edad454ca9ac283a18b0969accacd" and
+       .[0].rev == "55ecb905da71ba356c24df17735f8a45f51f22c6" and
+       .[0].inputRev == "55ecb905da71ba356c24df17735f8a45f51f22c6" and
        .[0].inherited == false) and
     ([.packages[] | select(.name == "sc_tls")] |
        length == 1 and
@@ -433,16 +433,16 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
        .[0].type == "git" and
        .[0].url == "https://github.com/scidonia/sc-http-lean.git" and
        .[0].subDir == "packages/transport-leanin" and
-       .[0].rev == "2c387ef72e4edad454ca9ac283a18b0969accacd" and
-       .[0].inputRev == "2c387ef72e4edad454ca9ac283a18b0969accacd" and
+       .[0].rev == "55ecb905da71ba356c24df17735f8a45f51f22c6" and
+       .[0].inputRev == "55ecb905da71ba356c24df17735f8a45f51f22c6" and
        .[0].inherited == false) and
     ([.packages[] | select(.name == "«websocket-leanin»")] |
        length == 1 and
        .[0].type == "git" and
        .[0].url == "https://github.com/scidonia/sc-http-lean.git" and
        .[0].subDir == "packages/websocket-leanin" and
-       .[0].rev == "2c387ef72e4edad454ca9ac283a18b0969accacd" and
-       .[0].inputRev == "2c387ef72e4edad454ca9ac283a18b0969accacd" and
+       .[0].rev == "55ecb905da71ba356c24df17735f8a45f51f22c6" and
+       .[0].inputRev == "55ecb905da71ba356c24df17735f8a45f51f22c6" and
        .[0].inherited == false) and
     ([.packages[] | select(.name == "«leanin-core»")] |
        length == 1 and
@@ -464,8 +464,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
          .[0].type == "git" and
          .[0].url == "https://github.com/scidonia/sc-http-lean.git" and
          .[0].subDir == null and
-         .[0].rev == "2c387ef72e4edad454ca9ac283a18b0969accacd" and
-         .[0].inputRev == "2c387ef72e4edad454ca9ac283a18b0969accacd" and
+         .[0].rev == "55ecb905da71ba356c24df17735f8a45f51f22c6" and
+         .[0].inputRev == "55ecb905da71ba356c24df17735f8a45f51f22c6" and
          .[0].inherited == true) and
       ([.packages[] | select(.name == "sc_tls")] |
          length == 1 and
@@ -480,16 +480,16 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
          .[0].type == "git" and
          .[0].url == "https://github.com/scidonia/sc-http-lean.git" and
          .[0].subDir == "packages/transport-leanin" and
-         .[0].rev == "2c387ef72e4edad454ca9ac283a18b0969accacd" and
-         .[0].inputRev == "2c387ef72e4edad454ca9ac283a18b0969accacd" and
+         .[0].rev == "55ecb905da71ba356c24df17735f8a45f51f22c6" and
+         .[0].inputRev == "55ecb905da71ba356c24df17735f8a45f51f22c6" and
          .[0].inherited == true) and
       ([.packages[] | select(.name == "«websocket-leanin»")] |
          length == 1 and
          .[0].type == "git" and
          .[0].url == "https://github.com/scidonia/sc-http-lean.git" and
          .[0].subDir == "packages/websocket-leanin" and
-         .[0].rev == "2c387ef72e4edad454ca9ac283a18b0969accacd" and
-         .[0].inputRev == "2c387ef72e4edad454ca9ac283a18b0969accacd" and
+         .[0].rev == "55ecb905da71ba356c24df17735f8a45f51f22c6" and
+         .[0].inputRev == "55ecb905da71ba356c24df17735f8a45f51f22c6" and
          .[0].inherited == true) and
       ([.packages[] | select(.name == "«leanin-core»")] |
          length == 1 and
@@ -544,9 +544,9 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   printf '%s\n' "$example_loop" | grep -Eq '^[[:space:]]*stage_leanin_deps "src/examples/\$example"$'
   grep -Eq '^[[:space:]]*stage_leanin_deps\(\) \{$' flake.nix
 
-  grep -Fxq 'require http from git "https://github.com/scidonia/sc-http-lean.git" @ "2c387ef72e4edad454ca9ac283a18b0969accacd"' packages/transport-leanin/lakefile.lean
-  grep -Fxq 'require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "2c387ef72e4edad454ca9ac283a18b0969accacd" / "packages/transport-leanin"' packages/transport-leanin/lakefile.lean
-  grep -Fxq 'require «websocket-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "2c387ef72e4edad454ca9ac283a18b0969accacd" / "packages/websocket-leanin"' packages/transport-leanin/lakefile.lean
+  grep -Fxq 'require http from git "https://github.com/scidonia/sc-http-lean.git" @ "55ecb905da71ba356c24df17735f8a45f51f22c6"' packages/transport-leanin/lakefile.lean
+  grep -Fxq 'require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "55ecb905da71ba356c24df17735f8a45f51f22c6" / "packages/transport-leanin"' packages/transport-leanin/lakefile.lean
+  grep -Fxq 'require «websocket-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "55ecb905da71ba356c24df17735f8a45f51f22c6" / "packages/websocket-leanin"' packages/transport-leanin/lakefile.lean
   grep -Fxq 'require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git" @ "v0.9.0"' packages/transport-leanin/lakefile.lean
   grep -Fxq 'require leanin from git "https://github.com/scidonia/leanin" @ "8fd028ee28d00368e40c2fcfad1c31258f4ef099"' packages/transport-leanin/lakefile.lean
 
@@ -555,10 +555,10 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
     (.nodes.leanin.locked.rev == "8fd028ee28d00368e40c2fcfad1c31258f4ef099") and
     (.nodes.leanin.locked.narHash == "sha256-Go2Qe1KkQKuOBHPaiAEJlDq9B4lELp1zirGMiSCu04A=") and
     (.nodes.leanin.locked.lastModified == 1798196047) and
-    (.nodes["sc-http-lean"].original.rev == "2c387ef72e4edad454ca9ac283a18b0969accacd") and
-    (.nodes["sc-http-lean"].locked.rev == "2c387ef72e4edad454ca9ac283a18b0969accacd") and
-    (.nodes["sc-http-lean"].locked.narHash == "sha256-zd9/Z8m30lGJrMY8h6JBAy2CffTxtBJGkYEEYeAZzb8=") and
-    (.nodes["sc-http-lean"].locked.lastModified == 1798275045) and
+    (.nodes["sc-http-lean"].original.rev == "55ecb905da71ba356c24df17735f8a45f51f22c6") and
+    (.nodes["sc-http-lean"].locked.rev == "55ecb905da71ba356c24df17735f8a45f51f22c6") and
+    (.nodes["sc-http-lean"].locked.narHash == "sha256-UKSwv6rpAK+ZBDtdcJ6GNps/GROZ7rf8K+RsXfnvWGg=") and
+    (.nodes["sc-http-lean"].locked.lastModified == 1798332344) and
     (.nodes["sc-tls-lean-v09"].original.rev == "d6496a88f9a08288b9fb418a40144095175deb86") and
     (.nodes["sc-tls-lean-v09"].locked.rev == "d6496a88f9a08288b9fb418a40144095175deb86") and
     (.nodes["sc-tls-lean-v09"].locked.narHash == "sha256-oKPMT2TZASCy22XdjVZKJT50BmMJaFegE943k+SwqGA=") and
@@ -588,7 +588,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   `sc-tls-lean-v09` original/locked revs matching the new pins and the
   regenerated `narHash`/`lastModified`
   (`sha256-Go2Qe1KkQKuOBHPaiAEJlDq9B4lELp1zirGMiSCu04A=`/`1798196047` for
-  `leanin`, `sha256-zd9/Z8m30lGJrMY8h6JBAy2CffTxtBJGkYEEYeAZzb8=`/`1798275045`
+  `leanin`, `sha256-UKSwv6rpAK+ZBDtdcJ6GNps/GROZ7rf8K+RsXfnvWGg=`/`1798332344`
   for `sc-http-lean`, `sha256-oKPMT2TZASCy22XdjVZKJT50BmMJaFegE943k+SwqGA=`/`1798128037`
   for `sc-tls-lean-v09`), the root node's `inputs` naming `sc-tls-lean-v09`,
   and no `sc-tls-lean-v08` node or input.
@@ -623,23 +623,26 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   ```sh
   set -euo pipefail
   files="AGENTS.md README.md packages/README.md packages/transport-leanin/README.md docs/architecture.md code_map/boundaries.md code_map/overview.md code_map/modules.md code_map/proofs.md"
-  stale='fba6003f499a8cd7fc6deeeb9bb158f2c369b27b|v0\.27\.0|8e75510b|efa698e8|bc212243|sc-tls-lean-v07|bf55551a|766d720d|v0\.28\.0|v0\.8\.0|sc-tls-lean-v08|4GKDoPuUzmyiqP5mpG/qNJYfFQETGcMAftVpjo8JNWI=|1798102434|v0\.29\.0|v0\.34\.0|b3e08795|49e73fd50da0d53ab2f9dbf07b659b24ef84397d|sha256-7aCe5oUtkRWTzvbo6P0Ay10dWgZiLVqSNXF4OmvgKgM=|1798153503|sha256-CW258p6joQioptfeRRP3yaMI3TZLhhHc6sniKUS5wGg=|1798042941|tracks a first-class|server-name resolver|resolver wrapper|resolver mapping (it|back)|wrapped resolver reaches|#248 supersedes'
+  stale='fba6003f499a8cd7fc6deeeb9bb158f2c369b27b|v0\.27\.0|8e75510b|efa698e8|bc212243|sc-tls-lean-v07|bf55551a|766d720d|v0\.28\.0|v0\.8\.0|sc-tls-lean-v08|4GKDoPuUzmyiqP5mpG/qNJYfFQETGcMAftVpjo8JNWI=|1798102434|v0\.29\.0|v0\.34\.0|b3e08795|49e73fd50da0d53ab2f9dbf07b659b24ef84397d|sha256-7aCe5oUtkRWTzvbo6P0Ay10dWgZiLVqSNXF4OmvgKgM=|1798153503|sha256-CW258p6joQioptfeRRP3yaMI3TZLhhHc6sniKUS5wGg=|1798042941|tracks a first-class|server-name resolver|resolver wrapper|resolver mapping (it|back)|wrapped resolver reaches|#248 supersedes|2c387ef72e4edad454ca9ac283a18b0969accacd|2c387ef7|v0\.31\.0|1f2e99df|sha256-zd9/Z8m30lGJrMY8h6JBAy2CffTxtBJGkYEEYeAZzb8=|1798275045|ac867fa99faa709a466ba97af05382996452fc81|ac867fa9|v0\.32\.0|0ced561b|sha256-WvhvduMEPD3xqCY33W9I3EF+MQAKdq7JpT+WRRlL+nc=|1798302689'
   folded_contains() {
     grep -qF "$2" <(tr -s '[:space:]' ' ' < "$1")
   }
+  folded_matches() {
+    grep -qE "$2" <(tr -s '[:space:]' ' ' < "$1")
+  }
   new_pins() {
     grep -qF 'v0.34.1' "$1"
-    grep -qF 'v0.31.0' "$1"
+    grep -qF 'v0.33.0' "$1"
     grep -qF 'v0.9.0' "$1"
     grep -qF '8fd028ee28d00368e40c2fcfad1c31258f4ef099' "$1"
-    grep -qE '2c387ef72e4edad454ca9ac283a18b0969accacd|2c387ef7…' "$1"
+    grep -qE '55ecb905da71ba356c24df17735f8a45f51f22c6|55ecb905…' "$1"
     grep -qF 'd6496a88f9a08288b9fb418a40144095175deb86' "$1"
   }
   lock_readbacks() {
     grep -qF 'sha256-Go2Qe1KkQKuOBHPaiAEJlDq9B4lELp1zirGMiSCu04A=' "$1"
     grep -qF '1798196047' "$1"
-    grep -qF 'sha256-zd9/Z8m30lGJrMY8h6JBAy2CffTxtBJGkYEEYeAZzb8=' "$1"
-    grep -qF '1798275045' "$1"
+    grep -qF 'sha256-UKSwv6rpAK+ZBDtdcJ6GNps/GROZ7rf8K+RsXfnvWGg=' "$1"
+    grep -qF '1798332344' "$1"
     grep -qF 'sha256-oKPMT2TZASCy22XdjVZKJT50BmMJaFegE943k+SwqGA=' "$1"
     grep -qF '1798128037' "$1"
     grep -qF 'sc-tls-lean-v09' "$1"
@@ -662,6 +665,18 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
     grep -qF 'not adopted' "$1"
     grep -qF '#325' "$1"
     folded_contains "$1" 'no public API change'
+    grep -qF '#251' "$1"
+    grep -qF '#252' "$1"
+    grep -qF '#254' "$1"
+    grep -qF '#253' "$1"
+    grep -qF 'TransportStd' "$1"
+    grep -qF 'BodySource' "$1"
+    folded_contains "$1" 'protocol policy'
+    folded_contains "$1" 'auto negotiation never selects'
+    folded_contains "$1" 'benchmark'
+    folded_contains "$1" 'fixes #253'
+    folded_matches "$1" 'congestion[- ](write|refusal)[- ]retry'
+    folded_contains "$1" 'no nats-relevant API change'
   }
   for f in $files; do
     if grep -Eq "$stale" "$f"; then exit 1; fi
@@ -727,7 +742,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   if grep -Eq "$stale" packages/transport-leanin/NatsTransport/LeanIn/Channel.lean packages/transport-leanin/NatsTransport/LeanIn/Tls.lean packages/transport-leanin/NatsTransport/LeanIn/WebSocket.lean; then exit 1; fi
   grep -qF 'over `sc_tls` v0.9.0' packages/transport-leanin/NatsTransport/LeanIn/Channel.lean
   grep -qF 'drives `sc_tls` v0.9.0 directly' packages/transport-leanin/NatsTransport/LeanIn/Tls.lean
-  grep -qF 'over `WebSocketLeanin` v0.31.0' packages/transport-leanin/NatsTransport/LeanIn/WebSocket.lean
+  grep -qF 'over `WebSocketLeanin` v0.33.0' packages/transport-leanin/NatsTransport/LeanIn/WebSocket.lean
   ```
 
 - **Then:** the read-back exits `0` with every loop and grep assertion
@@ -742,24 +757,36 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   `sha256-CW258p6joQioptfeRRP3yaMI3TZLhhHc6sniKUS5wGg=`, `1798042941`) plus the
   stale interim resolver phrases (`tracks a first-class`, `server-name resolver`,
   `resolver wrapper`, `resolver mapping (it|back)`, `wrapped resolver reaches`,
-  `#248 supersedes`); none of the nine current-state docs matches it or the
+  `#248 supersedes`) and the replaced sc-http v0.31.0 literals
+  (`2c387ef72e4edad454ca9ac283a18b0969accacd`, `2c387ef7`, `v0.31.0`,
+  `1f2e99df`, `sha256-zd9/Z8m30lGJrMY8h6JBAy2CffTxtBJGkYEEYeAZzb8=`,
+  `1798275045`) and the superseded sc-http v0.32.0 literals
+  (`ac867fa99faa709a466ba97af05382996452fc81`, `ac867fa9`, `v0.32.0`,
+  `0ced561b`, `sha256-WvhvduMEPD3xqCY33W9I3EF+MQAKdq7JpT+WRRlL+nc=`,
+  `1798302689`); none of the nine current-state docs matches it or the
   stale `M1–M6` wording, while the whole preserved `ROADMAP.leanin-022.md` and
   the whole preserved `docs/leanin-transport-roadmap.md` still match the
   detector (affirmative controls, so absence is not vacuous); all nine
   current-state docs name LeanIn
-  v0.34.1 at `8fd028ee28d00368e40c2fcfad1c31258f4ef099`, sc-http-lean v0.31.0
-  at `2c387ef72e4edad454ca9ac283a18b0969accacd` or the abbreviated `2c387ef7…`
+  v0.34.1 at `8fd028ee28d00368e40c2fcfad1c31258f4ef099`, sc-http-lean v0.33.0
+  at `55ecb905da71ba356c24df17735f8a45f51f22c6` or the abbreviated `55ecb905…`
   form, sc_tls v0.9.0 at `d6496a88f9a08288b9fb418a40144095175deb86`, the
-  accounting tokens `#248`, `tlsServerName`, `#242`, `100-continue`, `#249`,
-  `HTTP/3`, `#240`, `#241`, `#238`, `retainBody := false`, `.negotiate`,
-  `server-side TLS`, `Tls.Server`, `deferred migrations`, `not adopted`, `#325`
-  and `no public API change` (folded), and state
+  carried accounting tokens `#248`, `tlsServerName`, `#242`, `100-continue`,
+  `#249`, `HTTP/3`, `#240`, `#241`, `#238`, `retainBody := false`, `.negotiate`,
+  `server-side TLS`, `Tls.Server`, `deferred migrations`, `not adopted`, `#325`,
+  `no public API change` (folded) alongside the carried v0.32.0 release tokens
+  `#251`, `#252`, `#254`, `#253`, `TransportStd`, `BodySource`,
+  `protocol policy` (folded), `auto negotiation never selects` (folded),
+  `benchmark` (folded), `congestion[- ](write|refusal)[- ]retry` (folded
+  regex), `fixes #253` (folded, for the `TransportStd` HTTPS `BodySource`
+  upload across TLS records that v0.33.0 fixes and this repository does not
+  adopt) and `no nats-relevant API change` (folded), and state
   `compile-cone source-compatible` (folded whitespace allowed); the five files
   that carry lock read-backs (`AGENTS.md`, `README.md`, `packages/README.md`,
   `packages/transport-leanin/README.md`, `docs/architecture.md`) contain the
   new `narHash`/`lastModified` pairs
   (`sha256-Go2Qe1KkQKuOBHPaiAEJlDq9B4lELp1zirGMiSCu04A=`/`1798196047`,
-  `sha256-zd9/Z8m30lGJrMY8h6JBAy2CffTxtBJGkYEEYeAZzb8=`/`1798275045` and
+  `sha256-UKSwv6rpAK+ZBDtdcJ6GNps/GROZ7rf8K+RsXfnvWGg=`/`1798332344` and
   `sha256-oKPMT2TZASCy22XdjVZKJT50BmMJaFegE943k+SwqGA=`/`1798128037`) and
   `sc-tls-lean-v09`; the retained selector accounting holds: `AGENTS.md` keeps
   `Tls.Handshake`, `M2–M5 retain their selector accounting`, the focused
@@ -785,50 +812,57 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   `scripts/check.sh:331` (the `:93` build line remains valid); and the three
   source comments carry no stale literal: `Channel.lean` states `sc_tls` v0.9.0
   in its `over` comment, `Tls.lean` states it drives `sc_tls` v0.9.0 directly,
-  and `WebSocket.lean` states `WebSocketLeanin` v0.31.0 in its `over` comment.
+  and `WebSocket.lean` states `WebSocketLeanin` v0.33.0 in its `over` comment.
   The preserved historical pages (`ROADMAP.leanin-022.md` and the whole
   unchanged `docs/leanin-transport-roadmap.md`, including its dated body and
   embedded JSON) stay unchanged and are excluded from the current-state
   absence assertions; both match the stale detector affirmatively.
 - **Observable outcome:** the maintainer's current-state docs and source pin
-  comments consistently name LeanIn v0.34.1, sc-http-lean v0.31.0, sc_tls
+  comments consistently name LeanIn v0.34.1, sc-http-lean v0.33.0, sc_tls
   v0.9.0, the `sc-tls-lean-v09` input, the regenerated `flake.lock`
   read-backs, the adopted-vs-preserved accounting (`#248` `tlsServerName`
   adopted; `#242`/`#249` not adopted; `#240`/`#241`/`#238` and `Tls.Server`
-  deferred migrations; `#325` with no public API change), the retained
+  deferred migrations; `#325` with no public API change), the v0.33.0 release
+  accounting (`#251` loopback HTTP/3 client benchmark; `#252` explicit client
+  protocol policy with auto negotiation never selecting H3; `#254` `TransportQuic`
+  congestion-write/congestion-refusal retry; `#253` `TransportStd` HTTPS
+  `BodySource` upload across TLS records fixed in v0.33.0 and not adopted
+  here; no nats-relevant API change), the retained
   W3/selector accounting, the reconciled `scripts/check.sh` line ranges and no
   stale old-pin or `M1–M6` claim, while the preserved historical pages
   `ROADMAP.leanin-022.md` and the unchanged `docs/leanin-transport-roadmap.md`
   keep earlier pins and remain affirmative stale-detector controls.
 - **Reachability:** `red` at base
-  `3e09767eb73ed47ec6d73b9b40e3826a3e96fbfc`.
-- **Base observation:** at base `3e09767` the current-state docs carry LeanIn
-  v0.34.0 / `49e73fd50da0d53ab2f9dbf07b659b24ef84397d` and sc-http-lean
-  v0.29.0 / `b3e08795ea06af0ec02ef3d3d0487270b57b829f`, old lock read-backs
-  (`sha256-7aCe5oUtkRWTzvbo6P0Ay10dWgZiLVqSNXF4OmvgKgM=`/`1798153503`,
-  `sha256-CW258p6joQioptfeRRP3yaMI3TZLhhHc6sniKUS5wGg=`/`1798042941`) and
-  interim resolver workaround wording, lack the new pins, accounting and
-  line ranges, and `WebSocket.lean` says `v0.29.0`; the stale-literal `exit 1`
-  branches and/or positive new-pin/accounting/range greps fail at base as the
-  scenario's own `Then`. The whole preserved historical controls
-  `ROADMAP.leanin-022.md` and `docs/leanin-transport-roadmap.md` still match
-  old literals at base.
+  `2cf81f67bf35b7ed42eb58a2cdcbaa5bb14b452e`.
+- **Base observation:** at base `2cf81f6` the current-state docs carry LeanIn
+  v0.34.1 at `8fd028ee28d00368e40c2fcfad1c31258f4ef099` and sc-http-lean
+  v0.31.0 / `2c387ef72e4edad454ca9ac283a18b0969accacd` with old tag `1f2e99df`
+  and old lock read-backs
+  (`sha256-zd9/Z8m30lGJrMY8h6JBAy2CffTxtBJGkYEEYeAZzb8=`/`1798275045`),
+  lack the v0.33.0 release accounting tokens and `fixes #253` wording, and
+  `WebSocket.lean` says `v0.31.0`; the stale-literal `exit 1` branch and/or positive
+  new-pin/accounting/source-comment greps fail at base as the scenario's own
+  `Then`. The whole preserved historical controls `ROADMAP.leanin-022.md` and
+  `docs/leanin-transport-roadmap.md` still match old literals at base.
 - **Expected failure:** M8's own explicit stale-literal `exit 1` on a match in
   the current-state docs and/or positive new-pin,
   lock-read-back, accounting, line-range or source-comment grep assertions
   failing at base; no setup failure is involved.
 - **Focused command:** the read-back block above against an isolated
-  `git archive 3e09767eb73ed47ec6d73b9b40e3826a3e96fbfc` copy (red) and
+  `git archive 2cf81f67bf35b7ed42eb58a2cdcbaa5bb14b452e` copy (red) and
   against the worktree root (green). Light read-back, no heavy lock needed.
 - **Why:** the current-state documentation and source pin comments must name
   the declarations the manifest and lock actually carry, the `flake.lock`
   read-backs, the `sc-tls-lean-v09` input, the adopted-versus-preserved
-  accounting for the LeanIn v0.34.0→v0.34.1 and sc-http v0.29.0→v0.31.0 moves
+  accounting for the LeanIn v0.34.1 and sc-http v0.31.0→v0.33.0 moves
   (`#248` `tlsServerName` adopted; `#242` `100-continue` and `#249` standalone
   HTTP/3 not adopted; `#240`/`#241`/`#238` and `Tls.Server` deferred migrations;
-  `#325` with no public API change), the reconciled `scripts/check.sh` line
-  ranges and counts, and the retained selector accounting without stale
-  old-pin or `M1–M6` claims, while the preserved historical pages
-  (`ROADMAP.leanin-022.md` and the unchanged `docs/leanin-transport-roadmap.md`)
-  remain a record of earlier pins and act as the stale-detector affirmative
-  controls.
+  `#325` with no public API change; `#251` benchmark, `#252` explicit protocol
+  policy and `#254` congestion retry carried from v0.32.0; v0.33.0 fixes #253
+  `TransportStd` HTTPS `BodySource` upload across TLS records, not adopted
+  here; no nats-relevant API change), the reconciled
+  `scripts/check.sh` line ranges and counts, and the retained selector
+  accounting without stale old-pin or `M1–M6` claims, while the preserved
+  historical pages (`ROADMAP.leanin-022.md` and the unchanged
+  `docs/leanin-transport-roadmap.md`) remain a record of earlier pins and act
+  as the stale-detector affirmative controls.
