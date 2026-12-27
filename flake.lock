@@ -44,17 +44,17 @@
     "sc-http-lean": {
       "flake": false,
       "locked": {
-        "lastModified": 1798275045,
-        "narHash": "sha256-zd9/Z8m30lGJrMY8h6JBAy2CffTxtBJGkYEEYeAZzb8=",
+        "lastModified": 1798332344,
+        "narHash": "sha256-UKSwv6rpAK+ZBDtdcJ6GNps/GROZ7rf8K+RsXfnvWGg=",
         "owner": "scidonia",
         "repo": "sc-http-lean",
-        "rev": "2c387ef72e4edad454ca9ac283a18b0969accacd",
+        "rev": "55ecb905da71ba356c24df17735f8a45f51f22c6",
         "type": "github"
       },
       "original": {
         "owner": "scidonia",
         "repo": "sc-http-lean",
-        "rev": "2c387ef72e4edad454ca9ac283a18b0969accacd",
+        "rev": "55ecb905da71ba356c24df17735f8a45f51f22c6",
         "type": "github"
       }
     },
