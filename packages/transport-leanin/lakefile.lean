@@ -27,7 +27,7 @@ open System Lake DSL
 -/
 
 package «leanin-nats-transport» where
-  version := v!"0.2.0"
+  version := v!"0.3.0"
   license := "Apache-2.0"
   licenseFiles := #["../../LICENSE"]
 
