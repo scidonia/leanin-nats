@@ -335,7 +335,7 @@ seed endpoints (`:1861`), known endpoints (`:1868`) and one endpoint per address
 `NatsTransportLeanInTest/ContractCluster.lean` (`runClusterAll`, `:2068`;
 selectors at `:2097-2101`) and its contract
 `packages/transport-leanin/tests/L8-client-cluster-failover.contract.md` carry
-CD1–CD5; `scripts/check.sh:93` builds the driver and `scripts/check.sh:334` runs
+CD1–CD5; `scripts/check.sh:93` builds the driver and `scripts/check.sh:344` runs
 the `cluster` selector in the slow block (sandbox-skipped).
 
 ## `Nats.Headers` — the `HMSG` header block, as views
@@ -729,16 +729,16 @@ The policy `FromJson` instances (`:346-370`) accept exactly the policy's
 
 ### `Nats.JetStream.Config.Consumer` — a consumer's configuration
 
-`ConsumerConfig` (`:67`) holds the modeled consumer settings: `name` and
+`ConsumerConfig` (`:75`) holds the modeled consumer settings: `name` and
 `durable_name` as `Option String`, the three policy members `ack_policy`,
 `deliver_policy` and `replay_policy`, the other optional settings
 `opt_start_seq`, `opt_start_time`, `ack_wait`, `max_deliver`, `filter_subject`,
 `deliver_subject`, `deliver_group`, `max_ack_pending` and `max_waiting`, the
-array members `backoff` and `filter_subjects` (`:103`, `:105`), the pull batch
-bound `max_batch` (`:108`), the always-written boolean `flow_control` (`:111`) and
-`idle_heartbeat` (`:113`).
+array members `backoff` and `filter_subjects` (`:111`, `:113`), the pull batch
+bound `max_batch` (`:116`), the always-written boolean `flow_control` (`:119`) and
+`idle_heartbeat` (`:121`).
 
-`ConsumerConfig.ofJson?` (`:289`) requires no member. The policies default to
+`ConsumerConfig.ofJson?` (`:297`) requires no member. The policies default to
 `none`, `all` and `instant`; an absent `Option` member is `none`; and the six
 numeric limits — `max_deliver`, `ack_wait`, `max_ack_pending`, `max_waiting`,
 `max_batch` and `idle_heartbeat` — decode a present zero as `none` as well,
@@ -746,11 +746,17 @@ leaving the server's contextual default in place. `backoff` and `filter_subjects
 default to empty and refuse a present `null`, wrong-typed array or wrong-typed
 element; `flow_control` defaults to `false`; a present `null` is a wrong-typed
 member rather than `none`. The two name members must agree when both are present
-(`checkNames`, `:272`). `toJson` (`:348`) omits every `none` member, which is the
+(`checkNames`, `:280`). `toJson` (`:356`) omits every `none` member, which is the
 wire form of no override, omits empty `backoff`/`filter_subjects`, and always
 writes `flow_control` and the three policies. The policy `FromJson` instances
-(`:140-157`) accept the supported spellings including `flow_control` and
+(`:151-166`) accept the supported spellings including `flow_control` and
 `last_per_subject`, and refuse `undefined`; an unsupported spelling is a refusal.
+A queue group's cumulative acknowledgement crosses its members: the server
+settles every pending delivery at or below the acknowledgement's consumer
+sequence across the whole group, so one member's acknowledgement can settle a
+delivery another member holds. The server also refuses a push consumer whose
+`ack_policy` is `none` and whose `max_ack_pending` is positive; `none`
+acknowledges on delivery and keeps no pending entry to bound.
 
 ### `Nats.JetStream.Api.Error` — the shared error object
 
@@ -1345,48 +1351,71 @@ contract.
 ### `Nats.JetStream.Runtime` — push, flow and pull loops
 
 `Nats/JetStream/Runtime/Push.lean` is the transport-neutral push-consumer loop.
-`Ops` (`:150`) supplies `subscribe`, `subscribeWithQueue` (`:164`), `next`,
+`Ops` (`:176`) supplies `subscribe`, `subscribeWithQueue` (`:190`), `next`,
 `settle`, `flush`, `unsubscribe`, `nowMs` and an `errorMessage` projection;
 `subscribeWithQueue`'s default ignores the group and delegates to `subscribe`, so
 a transport without a queue-group route keeps the subject-only subscription.
-`Config` (`:197`) carries the delivery configuration, the subject,
-`deliverGroup` (`:206`) and `maxInFlight` (`:219`): `none` is unbounded dispatch
+`Config` (`:223`) carries the delivery configuration, the subject,
+`deliverGroup` (`:232`) and `maxInFlight` (`:245`): `none` is unbounded dispatch
 with each settlement published when its handler completes, `some n` takes a slot
-before dispatch and holds the next delivery until a slot frees, publishing the
-explicit acknowledgement and failure negative acknowledgement in
-consumer-delivery order, and `some 0` is refused before subscribing with
-`invalid Push config: maxInFlight must be positive`. `run` (`:1634`) subscribes
-through `subscribeWithQueue`, orders the interest flush, reads one delivery at a
-time and hands it to a task of its own,
+before dispatch and holds the next delivery until a slot frees, publishing every
+settlement — the explicit acknowledgement, failure negative acknowledgement,
+`.term`, `working`, cumulative `.all` acknowledgements once the completion
+frontier allows them, and deferred retries — in consumer-delivery order, and
+`some 0` is refused before subscribing with `invalid Push config: maxInFlight
+must be positive`. A grouped non-explicit consumer is refused before subscribing
+as `.handler "invalid Push config: a grouped push consumer requires explicit
+acknowledgement"`; a `.none` consumer with a finite `maxAckPending` as
+`"invalid Push config: ack_policy none cannot declare maxAckPending"`; and an
+`.all` or `.flowControl` consumer with a finite `maxAckPending` as `"invalid Push
+config: a cumulative acknowledgement policy requires maxAckPending none"`.
+`run` (`:1674`) subscribes through `subscribeWithQueue`, orders the interest
+flush, reads one delivery at a time and hands it to a task of its own,
 while every delivery-engine decision and settlement is made under one coordinator
 mutex. A handler's outcome is published as a settlement on the delivery's own
 reply subject, a redelivery of a sequence whose handler is still running is
 remembered rather than dispatched again, and the loop waits for every handler task
-before returning. Under `.all` or `.flow_control` a cumulative acknowledgement is
-withheld until every earlier accepted delivery has a terminal decision.
+before returning. Under `.explicit`, `.all` and `.flowControl` a `.working`
+outcome publishes `+WPI` on the delivery's exact raw reply and keeps the delivery
+pending so its acknowledgement wait restarts; under `.all` or `.flowControl` a
+cumulative acknowledgement is withheld until every earlier accepted delivery has
+a terminal decision, and `.working` or `.nak` keeps a sequence nonterminal while
+`.term` is terminal and drains withheld acknowledgements. Under `.none` the loop
+is dispatch-only and ignores every handler outcome, `.working` included; the
+service binding refuses `.working` under push `.none` before any result or
+settlement publication, leaving raw `Msg.reply` or `AckKind.inProgress` as the
+escape hatch.
 
 `Nats/JetStream/Runtime/Flow.lean` keeps Push's loop and adds `reply` and
-`nextWithin` to its `Ops` (`:163`); `run` (`:985`) intercepts a status-100
+`nextWithin` to its `Ops` (`:182`); `run` (`:1004`) intercepts a status-100
 flow-control request and answers its reply subject, recognizes a status-100 idle
 heartbeat (including a `Nats-Consumer-Stalled` reply subject), refreshes a
 liveness bound, supports drain and an ordered mode, and withholds a control reply
-until every piece of work the loop accepted has finished. `AckPolicy.flowControl`
-is accepted and accounted like `all` in the Flow loop; a documented limitation is
-that `Ops.reply` publishes an empty body (`:167`) while the server's flow-control
-acknowledgement path reads `Nats-Last-Consumer`/`Nats-Last-Stream` response
-headers (`Runtime/Flow.lean:34-42`), which that signature cannot express. It has
-no broker contract for its external control signal.
+until every piece of work the loop accepted has finished. It runs its
+configuration through `Push.run`, so it inherits Push's pre-subscription refusals
+and adds none of its own; `AckPolicy.flowControl` is accepted and accounted like
+`all` in the Flow loop, and a documented limitation is that `Ops.reply` publishes
+an empty body (`:186`) while the server's flow-control acknowledgement path reads
+`Nats-Last-Consumer`/`Nats-Last-Stream` response headers
+(`Runtime/Flow.lean:34-42`), which that signature cannot express. It has no
+broker contract for its external control signal.
 
 `Nats/JetStream/Runtime/Pull.lean` is the completion-paced pull loop. `Ops`
-(`:143`) supplies a one-shot `fetch`, `settle`, `nowMs` and `ended`; `run`
-(`:704`) keeps one fetch in flight for the bounded window's free capacity, asks
+(`:160`) supplies a one-shot `fetch`, `settle`, `nowMs` and `ended`; `run`
+(`:721`) keeps one fetch in flight for the bounded window's free capacity, asks
 for that capacity as `batch`, passes the remaining deadline as `expires`
 nanoseconds and a local millisecond wait, dispatches each delivery to its own
 handler, and holds a window slot until
 that handler has returned and its settlement has completed. It refreshes the
 record for a redelivery while a handler is still active, drains accepted work when
 the deadline or the transport's end arrives, and turns a raising handler into a
-negative acknowledgement before reporting the failure.
+negative acknowledgement before reporting the failure. The runtime itself keeps
+every acknowledgement policy, but the service binding refuses a non-explicit pull
+binding (`.all`, `.none` or `.flowControl`) before any pull operation as an
+`invalidConfiguration` failure, because the loop requires a parsed
+acknowledgement reply for every delivery and always settles it; under the
+supported explicit policy `.working` publishes `+WPI` on the exact raw reply,
+leaves the server delivery pending and redelivers.
 
 **Left to other layers.** All three loops are `IO` and none names a concrete
 transport; `examples/jetstream-service/` supplies the LeanIn operations. Their checks
@@ -1450,37 +1479,51 @@ completion or settlement.
 ## `Nats.JetStream.Service` — the push/pull service binding
 
 `Nats/JetStream/Service.lean` binds one handler to one JetStream consumer.
-`Spec` (`:77`) holds the delivery engine's configuration and the push route the
-consumer names; `Mode` (`:92`) selects push — `Push.Ops` and an optional
+`Spec` (`:155`) holds the delivery engine's configuration and the push route the
+consumer names; `Mode` (`:171`) selects push — `Push.Ops` and an optional
 `maxInFlight` — or pull — `Pull.Ops`, a window and an absolute deadline;
-`Outcome` (`:102`) is `.ack`, `.nak`, `.working` or `.term`; `Reply` (`:114`) is
-a bare settlement or an answer on a caller inbox; and `Binding` (`:128`) carries
-the spec, mode, handler, publication surface and refusal reporter. `run` (`:211`)
+`Outcome` (`:181`) is `.ack`, `.nak`, `.working` or `.term`; `Reply` (`:195`) is
+a bare settlement or an answer on a caller inbox; and `Binding` (`:209`) carries
+the spec, mode, handler, publication surface and refusal reporter. `run` (`:317`)
 validates the mode's own settings before any transport call, forwards the
-configuration unchanged to `Push.run` or `Pull.run`, maps each outcome
-one-to-one, and ends as `End` (`:144`) or `Failure` (`:154`).
+configuration to `Push.run` or `Pull.run` (with a `.working`-refusal side channel
+for push `.none`), maps each outcome one-to-one, and ends as `End` (`:225`) or
+`Failure` (`:235`).
 
-The promise boundary is explicit-acknowledgement only. `.ack` publishes `+ACK`,
+The promise boundary covers explicit acknowledgement and, for an ungrouped push
+binding with `maxAckPending := none`, cumulative `.all`: `.ack` publishes `+ACK`,
 a raised handler is the runtime's `-NAK`, a refused result publication settles
-`-NAK`, and `.term` publishes `+TERM`; `.working` is passed through as `+WPI`
-and is not promised. An `.all` or `.none` consumer is passed to the runtime as a
-whole and is likewise unpromised. A `Reply.answer`'s publication is awaited
-inside the handler wrapper, so a delivery's result precedes its settlement; the
-order is per delivery, not across deliveries. A push binding without a deliver
-subject, a push window of zero and a pull window of zero are
-`invalidConfiguration` failures before any transport call. The push mode joins
-the consumer's queue group through `Ops.subscribeWithQueue`; the pull mode reads
-neither the group nor the deliver subject, whose fetch route belongs to the
-transport. This module is imported by nothing in `Nats.lean`.
+`-NAK`, `.working` publishes `+WPI` on the delivery's exact raw reply after the
+handler and after any answered result publication as a nonterminal settlement
+whose redelivery reaches the handler again, and `.term` publishes `+TERM`. Under
+push `.all` the completion frontier withholds later cumulative acknowledgements
+while an earlier sequence is nonterminal (`.working` or `.nak`) and `.term`
+drains them. An ungrouped push `.none` binding with `maxAckPending := none` is
+dispatch-only and settles nothing; a handler asking for `.working` under push
+`.none` returns `.error (.unsupportedOutcome .working)` before any result or
+settlement publication. The binding refuses before any transport call: a push
+binding without a deliver subject, a push window of zero, a grouped binding whose
+policy is not `.explicit` (`"a grouped service requires explicit acknowledgement"`),
+a `.flowControl` push binding, a `.none` or `.all` push binding with a finite
+`maxAckPending`, a pull window of zero, and a non-explicit pull binding
+(`"pull mode requires explicit acknowledgement"`). A raw `Msg.reply` publication
+or `AckKind.inProgress` remains the escape hatch where the binding refuses and is
+not library-managed there. A `Reply.answer`'s publication is awaited inside the
+handler wrapper, so a delivery's result precedes its settlement; the order is per
+delivery, not across deliveries, and a finite push window publishes every
+settlement in consumer-delivery order. The push mode joins the consumer's queue
+group through `Ops.subscribeWithQueue` only under explicit acknowledgement; the
+pull mode reads neither the group nor the deliver subject, whose fetch route
+belongs to the transport. This module is imported by nothing in `Nats.lean`.
 
 ## `Nats.JetStream.Service.Policy` — dedupe, retry and dead letter
 
 `Nats/JetStream/Service/Policy.lean` wraps one binding's handler. `Config`
-(`:97`) holds a positive `capacity`, a positive `maxAttempts`, `delayMs`, the
-caller's `key` projection and the dead-letter subject; `Store` (`:117`) is the
-bounded dedupe log behind one mutex, with `new` (`:124`), `decided?` (`:129`),
-`record` (`:136`) and `size` (`:142`); and `Policy` (`:149`) carries the
-configuration and store, built by `new` (`:156`) and run by `run` (`:277`).
+(`:124`) holds a positive `capacity`, a positive `maxAttempts`, `delayMs`, the
+caller's `key` projection and the dead-letter subject; `Store` (`:144`) is the
+bounded dedupe log behind one mutex, with `new` (`:151`), `decided?` (`:156`),
+`record` (`:163`) and `size` (`:169`); and `Policy` (`:176`) carries the
+configuration and store, built by `new` (`:183`) and run by `run` (`:312`).
 
 A delivery whose key is recorded settles from the store without a second handler
 invocation. A raised handler is `-NAK`ed after `delayMs` while its attempt count
@@ -1488,14 +1531,20 @@ is below `maxAttempts`; at the bound the policy publishes a `DeadLetter` on the
 dead-letter subject through the binding's own publish surface and then settles
 `+TERM`. Only terminal `.ack` and `.term` decisions are recorded — `.nak` and
 `.working` are expected again — and a delivery with no parsed acknowledgement
-address is never recorded. The store holds at most `capacity` decisions, newest
+address is never recorded. Under explicit acknowledgement a handler's `.working`
+passes through as `+WPI` without a dedupe record, so a redelivery with the same
+key reaches the handler again; a later terminal `.ack` or `.term` records the
+decision, and retry/dead-letter accounting remains the acknowledgement address's
+delivery count. The store holds at most `capacity` decisions, newest
 first; eviction forgets the oldest and never rewrites a surviving decision.
 Concurrent deliveries with the same key may both reach the handler, because the
 lookup and the handler run are separate critical sections. A zero `capacity` or
-`maxAttempts` is refused as `invalidConfiguration` before any transport call, and
-`run` then calls `Service.run`, whose own mode validation also precedes
-transport. The module imports `Model`, `Service` and `Std.Sync.Mutex` and
-deliberately not `Invariants`, so the shipped path carries no proof dependency; it is
+`maxAttempts`, or a binding whose `spec.delivery.ackPolicy` is not `.explicit`,
+is refused as `invalidConfiguration` before any transport call (the non-explicit
+message is `the delivery policy requires explicit acknowledgement`), and `run`
+then calls `Service.run`, whose own mode validation also precedes transport. The
+module imports `Model`, `Service` and `Std.Sync.Mutex` and deliberately not
+`Invariants`, so the shipped path carries no proof dependency; it is
 outside `Nats.lean` too.
 
 ### The pure log model
@@ -1773,7 +1822,7 @@ The service model has its own group in `NatsTest`: `NatsTest/Service.lean`
 side — literal header blocks and payloads through acceptance and completion,
 the response relation's positive and negative controls, wildcard fulfillment
 and completion, and the service error formatter — inside the ten-group,
-605-check `nats-test` tally. The LeanIn package's `service` checks exercise its
+622-check `nats-test` tally. The LeanIn package's `service` checks exercise its
 own service routes over that model against a broker or a loopback peer (see
 [boundaries](boundaries.md)).
 
@@ -1963,22 +2012,22 @@ check passed.
 | `NatsTest/JetStream/Object.lean` | 14 | `:798` | the metadata round trip and its encodings, the zero-time placeholder beside a nonzero in-memory value, omitted optionals, refusals paired with an accepted document, metadata and chunk subjects across the padding boundaries, the chunk boundary, an assembled-content digest over two chunks, and NIST's digest vectors; incremental SHA-256 over split shapes beside the one-shot digest with reordered/dropped-byte controls; streaming chunk framing sizes, reconstruction and buffer bound with wrong-size and missing-`finish` controls; upload chunk records, rejected out-of-order/oversized/empty chunks and derived metadata; resume selection by index and per-chunk digest with unknown/mispositioned/mismatched refusals; and chunk-info validation accepting a valid listing and an empty object while refusing wrong count, subject, non-increasing sequences, indices and sizes |
 | `NatsTest/JetStream/Delivery.lean` | 14 | `:320` | literal acknowledgement addresses and times: an acknowledgement, a term and max-deliver exhaustion each settle their delivery and attempt contiguous floor advancement; an earlier active pending delivery blocks the advance; a never-delivered numeric gap is skipped; a negative acknowledgement, a working acknowledgement and an ordinary expiry keep the delivery pending; and `flow_control` settles like `all` |
 | `NatsTest/JetStream/Submit.lean` | 6 | `:304` | publish-acknowledgement classification of stored, duplicate and refused receipts; an attempt settling only on its exact inbox; deadline, no-responders and close outcomes; retry identity and the duplicate-window store count; route correlation keeping the two settlements apart |
-| `NatsTest/JetStream/RuntimePush.lean` | 10 | `:1500` | the push loop's scripted subscribe, flush, delivery, handler dispatch and settlement: settlement only after the handler returns, the time carried by negative and working decisions, term and no-address deliveries, a refused settlement, a raising handler's withdrawal, a redelivery while its handler runs, `.none` dispatch without settlement, the cumulative acknowledgement withheld behind an earlier unfinished delivery, and `flow_control` settling like `all` |
+| `NatsTest/JetStream/RuntimePush.lean` | 14 | `:1751` | the push loop's scripted subscribe, flush, delivery, handler dispatch and settlement: settlement only after the handler returns, the time carried by negative and working decisions, term and no-address deliveries, a refused settlement, a raising handler's withdrawal, a redelivery while its handler runs, `.none` dispatch without settlement, the cumulative acknowledgement withheld behind an earlier unfinished delivery, `flow_control` settling like `all`, the grouped non-explicit and `.none`/cumulative finite-`maxAckPending` refusals before any transport call, and the bounded-window cumulative publication order |
 | `NatsTest/JetStream/RuntimeFlow.lean` | 11 | `:1325` | flow-control and idle-heartbeat replies, the control reply withheld until accepted work finishes, the deferred retry's ticket, the liveness stall, ordered mode's gap refusal, a reply batch not overlapped by a later one, and the `flow_control` acknowledgement policy withholding the reply |
 | `NatsTest/JetStream/RuntimePull.lean` | 19 | `:1287` | the bounded window's fill and free-capacity fetch, the window slot held through the settlement, deadline and transport-end draining, a raising handler's negative acknowledgement, a redelivery after a negative acknowledgement starting a fresh handler, and an in-flight redelivery republished on its refreshed subject |
-| `NatsTest/JetStream/Service.lean` | 3 | `:312` | grouped explicit-ack push binding subscriptions and settlements, the no-group control, and forwarding a `.working` outcome as one working settlement without a terminal ack or term |
+| `NatsTest/JetStream/Service.lean` | 16 | `:1011` | grouped explicit-ack push binding subscriptions and settlements, the no-group control, forwarding a `.working` outcome as one working settlement without a terminal ack or term, grouped non-explicit refusals, ungrouped `.none` dispatch and refusal, `.flowControl` and `.all` finite-`maxAckPending` refusals, ungrouped `.all` cumulative settlement, pull non-explicit refusal before fetch, `.working` exposure and withholding under `.all` and refusal under `.none`, and the delivery policy's explicit-binding validation before transport |
 | `NatsTest/Service.lean` | 9 | `:369` | exact and wildcard requests copying inbound headers into their pending entries, the handler callback receiving them, `completeWith` projecting the answer's response, no-answer completion, a response relation's positive and negative controls, wildcard fulfillment and completion preserving every typed response, and the service error formatter binding exactly its two fields with no status line and no other field |
 
-605 checks are registered in total, 272 of them in the JetStream group's
+622 checks are registered in total, 289 of them in the JetStream group's
 twenty-one check modules (twenty-two imports including the compile-only
 `Umbrellas`) — 20 stream config, 15 consumer config, 14 acknowledgement, 23
 stream administration, 16 consumer administration, 12 consumer transitions, 13
 pull request and status, 7 fetch receive, 6 message get, 7 stream message delete,
 8 account info, 27 administration client, 7 direct get, 20 KV, 14 object, 14
-delivery, 6 submit, 10 runtime push, 11 runtime flow, 19 runtime pull and 3
+delivery, 6 submit, 14 runtime push, 11 runtime flow, 19 runtime pull and 16
 service binding. The per-group entries in the table above are their registered
 counts: 31 wire, 32 `INFO`, 66 auth, 87 machine, 13 cluster, 65 client-model,
-28 recovery, 272 JetStream, 2 JWT handshake and 9 service, totaling 605 in ten
+28 recovery, 289 JetStream, 2 JWT handshake and 9 service, totaling 622 in ten
 groups, including the `NatsTest.Recovery` group's 28 checks.
 `NatsTest/JetStream/Umbrellas.lean` compiles the two JetStream entry points and
 `#check`s `StreamConfig`, `Api.Consumer.CreateResult`,

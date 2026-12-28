@@ -657,7 +657,7 @@ which state lookup and membership facts over this repository's handler lists;
 by inspection their statements and proofs mention no LeanIn declaration. They
 are not in the gate, so this is a source-level observation rather than an axiom
 audit. `Nats/JetStream/Runtime/Flow.lean`'s liveness bound is a runtime
-heartbeat-stall deadline (`:76-84,161-168`), not a LeanIn liveness or
+heartbeat-stall deadline (`:105-113,194-197`), not a LeanIn liveness or
 composition theorem.
 
 ## Replacement results and the suite (C26–C31)

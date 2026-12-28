@@ -83,9 +83,11 @@ A policy is built from a `Config` and run over a binding and a client:
 | `key` | a delivery's dedupe key, or `none` when the delivery is not deduped |
 | `deadLetter` | the subject an exhausted delivery's dead letter is published on |
 
-A zero `capacity` or `maxAttempts` is `.error (.invalidConfiguration …)` before
-any transport call; `run` then calls `Service.run`, whose own mode validation
-also precedes transport.
+A zero `capacity` or `maxAttempts`, or a binding whose `spec.delivery.ackPolicy`
+is not `.explicit`, is `.error (.invalidConfiguration …)` before any transport
+call; the non-explicit refusal carries the message `the delivery policy requires
+explicit acknowledgement`. `run` then calls `Service.run`, whose own mode
+validation also precedes transport.
 
 ### Dedupe
 
@@ -94,8 +96,13 @@ decision is handled, and the settlement the handler decided (`.ack` or
 `.term`) is recorded before that settlement is handed to the runtime. `.nak`
 and `.working` are not terminal and are not recorded — the delivery is
 expected again — and a delivery with no parsed acknowledgement address is
-never recorded, because the runtime cannot settle it. A delivery with no key
-records nothing.
+never recorded, because the runtime cannot settle it. Under explicit
+acknowledgement a handler's `.working` outcome passes through as a nonterminal
+`+WPI`, so the redelivery carrying the same key reaches the handler again and a
+later terminal `.ack` or `.term` records the decision; retry and dead-letter
+attempt accounting remains the acknowledgement address's delivery count, with
+the dead letter published before `+TERM`. A delivery with no key records
+nothing.
 
 A later delivery carrying a recorded key settles with the recorded outcome and
 reaches neither the handler nor the dead-letter path.
@@ -310,7 +317,7 @@ always runs with `-DV`, which adds the protocol trace the drivers read and
 changes no broker behaviour; the trace path is passed in
 `NATS_JETSTREAM_DLQ_BROKER_LOG` and the port in `NATS_JETSTREAM_DLQ_PORT`.
 
-The three drivers are library callers, not the command-line server: each
+The four drivers are library callers, not the command-line server: each
 connects its own setup client to ensure the stream and consumer through the
 example's helpers, opens an observer connection for the subjects it checks (a
 connection's own publications are not delivered back to it because the
@@ -332,17 +339,19 @@ From the repository root:
 nix develop -c bash examples/jetstream-dlq/scripts/test.sh duplicate
 nix develop -c bash examples/jetstream-dlq/scripts/test.sh dead-letter
 nix develop -c bash examples/jetstream-dlq/scripts/test.sh eviction
+nix develop -c bash examples/jetstream-dlq/scripts/test.sh policy-boundary
 ```
 
-No argument is `duplicate`; the selector is one of `duplicate`, `dead-letter`
-or `eviction`, and anything else exits `2`. A passing run prints the broker's
+No argument is `duplicate`; the selector is one of `duplicate`, `dead-letter`,
+`eviction` or `policy-boundary`, and anything else exits `2`. A passing run
+prints the broker's
 version line and one `PASS` line naming the scenario, and exits `0`; a failed
 check prints `FAIL` with the observed values and exits `1`. A failure before
 the checks — a failed build, a broker that never reports its port, or a missing
 driver — exits nonzero without a `PASS` line.
 
-The three selectors are registered in the workspace gate: `scripts/check.sh`
-builds this package and runs JDP1–JDP3 as live steps (the sandboxed check
+The four selectors are registered in the workspace gate: `scripts/check.sh`
+builds this package and runs JDP1–JDP4 as live steps (the sandboxed check
 skips them). A focused run is still available:
 
 | scenario | what a passing run shows |
@@ -350,6 +359,7 @@ skips them). A focused run is still available:
 | JDP1, duplicate | with two deliveries carrying the same `Idempotency-Key`, the handler runs once, both deliveries receive a complete `+ACK` on their own raw reply, the first item's inbox receives exactly one `dlq:` result for its traced body, the duplicate's inbox receives nothing, and the run ends `.ok .closed` |
 | JDP2, dead letter | a failing item is handled exactly `maxAttempts` (3) times, consecutive invocations are at least `delayMs` apart less a 5 ms truncation allowance, exactly one `policy.dlq` publication carries `attempts` 3, the composed failure text and `dlq.work.push`, it precedes the only `+TERM` on the failing delivery's raw reply, no `+ACK` or inbox result appears for the item, and the run ends `.ok .closed` |
 | JDP3, eviction | with capacity two and the burst `A(k1)`, `B(k2)`, `C(k3)`, `D(k1)`, `E(k3)`, the handler count is 3 after `C` and 4 after `D` (the oldest decision was evicted) and still 4 after `E` (a resident key settles from the store), `Store.size` is exactly 2, all five deliveries get their own `+ACK`, `A`–`D` receive one result each and `E` none, and the run ends `.ok .closed` |
+| JDP4, policy boundary | the explicit working/dedupe phase delivers a keyed item whose first handler invocation returns `.settle .working`: exactly one `+WPI` and no `+ACK` land on its raw reply, the broker redelivery reaches handler invocation 2, which answers `.answer` with `.ack` after the result publication and records the key, so a later same-key item settles from the store without a handler invocation; the dead-letter control handles a failing item three times, publishes one `DeadLetter` with `attempts` 3 then `+TERM`; and non-explicit bindings are refused before any `SUB` with the exact policy message |
 
 ## Scope of the broker evidence
 
@@ -390,7 +400,7 @@ handling.
   preservation theorems the runtime does not import.
 - `Nats/JetStream/Service.lean` for the binding, its settlement mapping, and
   the promise boundary the policy composes.
-- `examples/jetstream-dlq/tests/` for the three scenarios described above.
+- `examples/jetstream-dlq/tests/` for the four scenarios described above.
 - `examples/jetstream-service/README.md` for the plain binding without a
   policy — the push and pull routes, the delivery configuration each binding
   carries, and the answer-before-settlement order.

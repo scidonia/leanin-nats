@@ -5,7 +5,7 @@
 # package's build and live scenarios: echo; jetstream-echo (JE1–JE3); the
 # thirteen JetStream KV scenarios (KV1–KV13); the thirteen JetStream object
 # scenarios (JO1–JO13); the JetStream administration scenarios (AD1–AD12); the JetStream
-# service scenarios (JS1–JS4); the queue scenario (JQ1); the push-window
+# service scenarios (JS1–JS4 and JSB3–JSB6; JSB1 and JSB2 are focused non-gate selectors); the queue scenario (JQ1); the push-window
 # scenarios (PW1 and PW1-CAP); the service-micro scenarios (SM1–SM7); and the
 # dead-letter scenarios (JDP1–JDP4). In the slow set it runs the
 # transport-leanin channel and client TLS and `wss://` selectors — including the

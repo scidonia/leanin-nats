@@ -30,12 +30,15 @@ handler completes, so settlements may follow handler-completion order. A finite
 `some n` takes a handler slot before dispatching and holds the next delivery
 until a slot frees, so at most `n` handler invocations run at once. It bounds
 executing handler invocations, not the deliveries the loop reads or holds. A
-bounded run publishes the explicit acknowledgement and the failure negative
-acknowledgement in consumer-delivery order, so a slow earlier handler does not
-let a later delivery settle first; `.all` acknowledgements, `working` decisions
-and deferred retries remain supported but are outside that ordering. A finite
-window must be positive: `some 0` is refused before subscribing, as `.handler`
-with `invalid Push config: maxInFlight must be positive`.
+bounded run publishes every settlement — the explicit acknowledgement, the
+failure negative acknowledgement, `.term`, `working`, cumulative `.all`
+acknowledgements once the completion frontier allows them, and deferred retries
+— in consumer-delivery order, so a slow earlier handler does not let a later
+delivery settle first. A finite window must be positive: `some 0` is refused
+before subscribing, as `.handler` with `invalid Push config: maxInFlight must
+be positive`. The same pre-subscription validation refuses a grouped
+non-explicit consumer, a `.none` consumer with a finite `maxAckPending`, and an
+`.all` or `.flowControl` consumer with a finite `maxAckPending`.
 
 ## The scenarios
 

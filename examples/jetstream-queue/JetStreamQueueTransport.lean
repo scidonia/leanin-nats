@@ -13,9 +13,14 @@
   `ConsumerConfig` to queue-`SUB` route is not independently supported or
   verified by JQ1: the example's grouped claim is the direct `Push.run` route,
   driven by a caller that builds `Push.Config` from a consumer naming
-  `deliver_group` and supplies its own `Push.Ops`.  The flow runtime, ordered
-  delivery, flow control, grouped `ack_policy=all` and grouped
-  `ack_policy=none` are outside it.
+  `deliver_group` and supplies its own `Push.Ops`.  Grouped non-explicit
+  acknowledgement policies are refused before transport: `Push.run` returns
+  `.handler "invalid Push config: a grouped push consumer requires explicit
+  acknowledgement"` and the Service binding returns `.invalidConfiguration "a
+  grouped service requires explicit acknowledgement"`; grouped explicit
+  acknowledgement is unchanged.  The flow runtime, ordered delivery and flow
+  control are outside JQ1; it inherits Push's grouped non-explicit refusal, and
+  no grouped behavior is claimed for it beyond that refusal.
 -/
 import TransportBridge
 import Nats.JetStream.Config.Consumer

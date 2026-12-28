@@ -28,8 +28,8 @@
 #
 # A scenario whose driver parses the broker's protocol trace runs its broker
 # with `-DV`, which adds the trace and changes no broker behaviour, and its log
-# path is passed in `NATS_JETSTREAM_SERVICE_BROKER_LOG`.  JS1's, JS2's and
-# JS3's assertions do that: they bind publications, deliveries and settlements
+# path is passed in `NATS_JETSTREAM_SERVICE_BROKER_LOG`.  The JS1–JS3 and
+# JSB1–JSB6 drivers do that: they bind publications, deliveries and settlements
 # on the broker's connections.  A driver that parses the trace selects it the
 # same way.
 #
