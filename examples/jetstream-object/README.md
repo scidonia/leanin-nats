@@ -1,10 +1,11 @@
 # JetStream object store
 
 A client for a JetStream object store — one metadata message plus a sequence of
-content chunks — and the thirteen scenarios that state what its operations do,
+content chunks — and the fourteen scenarios that state what its operations do,
 from a multi-chunk object's lifecycle against a real broker through streamed
 transfer, object info, resumable uploads, digest verification, link resolution,
-sealing, metadata updates and the bucket lifecycle.
+sealing, metadata updates, the bucket lifecycle and a domain-configured API and
+watch-fetch prefix round trip.
 
 An object is stored as an ordinary stream's messages, not by an API of its own.
 The pure values and the transport-neutral client are core modules; this example
@@ -43,19 +44,26 @@ supplies the socket.
   broker lives there.
 - **The client.** `Nats.JetStream.Object.Client` is transport-neutral. Its
   `Broker` record is a `request`, a `publish`, an acknowledged `publishAck` and
-  a bounded `pullBatch` (`Nats/JetStream/Object/Client.lean:104`). The public
+  a bounded `pullBatch` (`Nats/JetStream/Object/Client.lean:115`). The client
+  also carries `apiPrefix : ApiPrefix := .default`: `$JS.API` by default,
+  `ApiPrefix.ofDomain?` gives `$JS.<domain>.API` for one subject token,
+  `ApiPrefix.ofPrefix?` accepts any dotted-token imported/remapped root, and
+  `create` takes it as an optional trailing parameter. Every JetStream API
+  request derives from it, while object data subjects stay
+  `$O.<bucket>.M...`/`$O.<bucket>.C...` and payloads, digests and rollup headers
+  stay unchanged. The public
   operations are written against that record: client construction and bucket
   lifecycle (`create`, `createBucket`, `bucketStatus`, `updateBucket`, `seal`,
-  `deleteBucket` at `:332`, `:429`, `:490`, `:556`, `:579`, `:595`), content
+  `deleteBucket` at `:344`, `:442`, `:504`, `:572`, `:597`, `:614`), content
   (`put`, `putFromSource`, `metadata`, `get`, `getToSink`, `resumeUpload`,
-  `info`, `list`, `delete` at `:644`, `:747`, `:863`, `:1019`, `:1071`,
-  `:1249`, `:1344`, `:1467`, `:1568`), links and annotation (`link`,
-  `bucketLink`, `update` at `:1650`, `:1671`, `:1700`), and the metadata watch
-  (`watch`, `watchNext`, `stopWatch` at `:1835`, `:1867`, `:1883`). The layer's
-  failures are its own typed `Error` (`:166-221`), including the streaming and
+  `info`, `list`, `delete` at `:663`, `:766`, `:882`, `:1039`, `:1091`,
+  `:1269`, `:1364`, `:1487`, `:1588`), links and annotation (`link`,
+  `bucketLink`, `update` at `:1671`, `:1692`, `:1721`), and the metadata watch
+  (`watch`, `watchNext`, `stopWatch` at `:1856`, `:1889`, `:1905`). The layer's
+  failures are its own typed `Error` (`:184-239`), including the streaming and
   resume outcomes `source`, `sink` and `resumeRefused`, and `Error.message`
-  renders one in words naming the state a caller can act on (`:234-279`).
-  `PutOutcome` (`:291-297`) distinguishes a completed upload's metadata from an
+  renders one in words naming the state a caller can act on (`:252-296`).
+  `PutOutcome` (`:309-315`) distinguishes a completed upload's metadata from an
   incomplete `Upload` plus the error that stopped it.
 
 `JetStreamObjectTcp.lean` is the example's adapter and its default target. It
@@ -63,9 +71,14 @@ supplies the `Broker` from an already-started `TransportBridge.Client`,
 mapping that client's request, publish, acknowledged publish and pull
 operations onto the seam (`:53-71`); it maps a request that produced no
 message — a deadline, no responder, or a close before the answer — to words
-rather than to an empty reply (`JetStreamObjectTcp.lean:31-40`), and builds the
-client through the core's factory, which validates the bucket as one subject
-token (`:77-79`; `Nats/JetStream/Object/Client.lean:332-338`). The adapter
+rather than to an empty reply (`JetStreamObjectTcp.lean:35-40`), and its
+`clientFor transport bucket timeoutMs apiPrefix` builds the client through the
+core's factory, which validates the bucket as one subject token and takes the
+optional trailing `apiPrefix` (`JetStreamObjectTcp.lean:78-82`;
+`Nats/JetStream/Object/Client.lean:344-351`). `TransportBridge.Config` carries
+the same `apiPrefix` and passes it to the LeanIn `Client.Config`, so a started
+bridge addresses both API requests and watch-fetch `CONSUMER.MSG.NEXT` under
+the configured root. The adapter
 sequences no object operation and classifies no broker error; both stay in the
 core client.
 
@@ -73,9 +86,13 @@ core client.
 
 - The bucket is the stream `OBJ_<bucket>` over `$O.<bucket>.M.>` and
   `$O.<bucket>.C.>`, with `allow_rollup_hdrs` on, `limits` retention and `new`
-  discard (`Nats/JetStream/Object/Client.lean:15-53` states the broker facts
+  discard (`Nats/JetStream/Object/Client.lean:25-64` states the broker facts
   these paths rest on, including the acknowledged publication a sealed stream
   refuses and the link document's shape).
+- A configured `apiPrefix` moves only the JetStream API request root: object
+  metadata and chunk subjects remain `$O.<bucket>.M.<name>` and
+  `$O.<bucket>.C.<nuid>`, and payload bytes, digests and the `Nats-Rollup: sub`
+  header are unchanged.
 - An object's metadata lives at `$O.<bucket>.M.<name>`, where `<name>` is the
   padded base64url of the object name's UTF-8 bytes
   (`Nats/JetStream/Object/Meta.lean:158`), so a slash, whitespace or non-ASCII
@@ -201,7 +218,7 @@ chunks may remain, and the failure is reported as the typed `Error.purgeFailed`
 naming the object, never as success. JO2 states this relation over a
 caller-supplied fake broker.
 
-## The thirteen scenarios
+## The fourteen scenarios
 
 | scenario | driver | fixture | what a passing run shows |
 | --- | --- | --- | --- |
@@ -218,12 +235,17 @@ caller-supplied fake broker.
 | JO11, resumable upload | `JetStreamObjectResumeContract.lean` | the isolated real broker plus deterministic failing and continuation `Source` values | in two buckets, a first `putFromSource` acknowledges one chunk and fails with `Error.source`, leaving one orphan chunk and no metadata; `resumeUpload` completes by `ResumePoint.index 1` and by the stored chunk's per-chunk digest, publishing only chunks 1 and 2 and the metadata, leaving exactly three chunks with the submitted bytes and digest, which public `get` returns |
 | JO12, resume refusal | `JetStreamObjectResumeRefusalContract.lean` | the isolated real broker for the missing-prefix, stored-prefix-at-index-0 and untouched-prefix cases, plus a caller-supplied fake `Broker` for the unsupported-response and listed-prefix cases | after a raw subject-filtered purge removes the stored prefix, `resumeUpload` returns `Error.resumeRefused` naming the stored chunk subject and publishes nothing; on a stored one-chunk prefix, `ResumePoint.index 0` returns `Error.resumeRefused` naming the subject with no publication and the stored chunk count unchanged, while `ResumePoint.index 1` on the same upload completes with 307200 bytes, 3 chunks and the submitted digest; an untouched prefix completes; a fake reply omitting `state.subjects` returns `Error.resumeRefused` with no captured publication, while a fake listing the subject completes without republishing chunk 0 |
 | JO13, digest mismatch | `JetStreamObjectDigestMismatchContract.lean` | the isolated real broker plus a wrapper around the real `Broker` that flips one byte of the second chunk before storage | `getToSink` on the corrupted object returns `Error.digestMismatch` with the metadata digest as expected and the corrupted stored digest as actual, after delivering the three stored blocks within the chunk bound; `get` returns the same typed mismatch; an uncorrupted control object succeeds through both reads |
+| JO14, domain API prefix | `JetStreamObjectJO14Contract.lean` | the isolated real broker configured `jetstream { domain: JO14DOM }` with `-DV`, plus a domain-configured bridge and `JetStreamObjectTcp.clientFor` at `$JS.JO14DOM.API` | bucket lifecycle, object put/get/metadata/info/list/link/update/delete/seal, and metadata watch fetch all bind typed outcomes; the trace binds exact configured `$JS.JO14DOM.API...` API and `CONSUMER.MSG.NEXT.OBJ_JO14B.JO14WATCH` fetch subjects, the server mapping to `$JS.API...`, `$O.JO14B.M.<name>`/`$O.JO14B.C.<nuid>` data subjects, exact rollup headers, payload/digest bytes and the parsed `$JS.ACK` stream/consumer/sequence (no domain-token form claim); a same-run default-prefix control on its own connection sends exact `$JS.API...` requests with equal bodies and observes the same stored payload and metadata |
 
 The fixtures differ on purpose, and so does what their runs establish. JO1,
-JO3–JO11 and JO13 are broker observations: their relations bind submitted input
+JO3–JO11, JO13 and JO14 are broker observations: their relations bind submitted input
 to the broker's own returns and stored messages, and their broker facts are
 scoped to `nats-server` v2.15.3 with JetStream enabled and a temporary store —
-not to another version, another configuration, or a cluster. JO12's three
+not to another version, another configuration, or a cluster. JO14's
+domain-configured server also accepts `$JS.API` on its default account, so it
+binds the configured connection's traced wire subjects with a same-run
+default-prefix control, and its parsed acknowledgement check claims no
+domain-token form. JO12's three
 real-broker cases — missing-prefix refusal, stored-prefix-at-index-0 refusal
 with its index-1 control, and the untouched-prefix control — are broker
 observations, while its unsupported-response and listed-prefix-control cases
@@ -254,24 +276,28 @@ nix develop -c bash examples/jetstream-object/scripts/test.sh JO10
 nix develop -c bash examples/jetstream-object/scripts/test.sh JO11
 nix develop -c bash examples/jetstream-object/scripts/test.sh JO12
 nix develop -c bash examples/jetstream-object/scripts/test.sh JO13
+nix develop -c bash examples/jetstream-object/scripts/test.sh JO14
 ```
 
 `scripts/test.sh` selects the driver from its first argument, JO1 by default
-(`:126-197`), and builds the package first (`:219-222`). Every broker-backed
-driver — JO1, JO3–JO13 — starts an isolated broker, takes its kernel-chosen port
+(`:135-211`), and builds the package first (`:242-245`). Every broker-backed
+driver — JO1, JO3–JO14 — starts an isolated broker, takes its kernel-chosen port
 from the readiness line, and passes that port to the driver as its first
-argument and in `NATS_JETSTREAM_OBJECT_PORT` (`:224-270`); JO2 starts no broker
-and takes no port (`:271-277`). The broker-backed paths build the selected
+argument and in `NATS_JETSTREAM_OBJECT_PORT` (`:247-303`); JO14 additionally
+runs its broker with `jetstream { domain: JO14DOM }` and `-DV`, passing
+`NATS_JETSTREAM_OBJECT_BROKER_LOG` so its driver parses the trace, and no
+other selector sets that variable; JO2 starts no broker
+and takes no port (`:304-311`). The broker-backed paths build the selected
 native driver and run `.lake/build/bin/<driver>` under a 120-second timeout;
 JO2 remains the core-only `lake env lean --run` path. The exit trap removes the
 broker process and the store directory on every path out, including an
-interrupted run (`:203-217`). An unknown selector exits 2, and an absent driver
-fails the run (`:193-196`, `:263-267`, `:272-275`), so a wrong selector cannot
+interrupted run (`:226-240`). An unknown selector exits 2, and an absent driver
+fails the run (`:207-210`, `:290-294`, `:305-308`), so a wrong selector cannot
 pass as a build-only success.
 
 A passing run prints one `PASS` line and exits `0`; a failure prints `FAIL` with
 the failed case and the observed values and exits `1`. The broker-backed runs
-print the broker's `--version` line first (`:227`).
+print the broker's `--version` line first (`:250`).
 
 To build only the adapter, change into the example's directory — it has no flake
 of its own — and select the repository's flake:
@@ -288,22 +314,23 @@ driver's first argument
 (`examples/jetstream-object/tests/JO1-jetstream-object-operations.contract.md:144-158`);
 JO2's takes no port
 (`examples/jetstream-object/tests/JO2-jetstream-object-purge-failure.contract.md:90-101`).
-JO3–JO13 each start through the same selector with their contract's own Running
+JO3–JO14 each start through the same selector with their contract's own Running
 section.
 
-The workspace gate runs JO1–JO13 as separate steps
-(`scripts/check.sh:212-236`) beside the JetStream KV example's thirteen
-(`scripts/check.sh:186-210`). Each selector runs through `scripts/test.sh`.
+The workspace gate runs JO1–JO14 as separate steps
+(`scripts/check.sh:215-241`) beside the JetStream KV example's fourteen
+(`scripts/check.sh:187-213`). Each selector runs through `scripts/test.sh`.
 
 ## See also
 
 - `tests/JO1-jetstream-object-operations.contract.md` through
-  `tests/JO13-jetstream-object-digest-mismatch.contract.md` for the thirteen
+  `tests/JO14-jetstream-object-domain-api-prefix.contract.md` for the fourteen
   contracts, their fixtures and the observed-facts sections.
 - `examples/jetstream-kv/README.md` for the sibling key-value bucket client and
-  its thirteen live scenarios.
+  its fourteen live scenarios.
 - `Nats/JetStream/Object/Transfer.lean` for the streaming and resumable-upload
   values and pure rules.
 - `Nats/JetStream/Object/Client.lean` for the exchange sequence of each
-  operation, and `Nats/JetStream/Get.lean` for the shared message-get request and
+  operation, `Nats/JetStream/ApiPrefix.lean` for the API-root value, and
+  `Nats/JetStream/Get.lean` for the shared message-get request and
   typed response the client reads metadata and chunks through.
