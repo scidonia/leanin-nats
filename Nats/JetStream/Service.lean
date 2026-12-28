@@ -36,24 +36,37 @@
   names no group keeps the subject-only subscription, and a transport without
   a queue-aware route keeps its subject-only behavior, as `Push.Ops` documents.
 
-  Promise boundary.  The binding promises a settlement only under an
-  explicit-acknowledgement consumer (`ack_policy := .explicit`): `.ack`
-  publishes `+ACK`, a handler that raises is settled `-NAK` by the runtime's
-  existing rule, a refused result publication settles `-NAK`, and `.term`
-  publishes `+TERM`.  `.working` is passed through as `+WPI` and is not
-  promised.  An acknowledgement policy other than `.explicit` (`.all` or
-  `.none`) is passed to the runtime as a whole; `.all` is not promised by this
-  module, while an ungrouped `.none` binding with `maxAckPending := none` is
-  dispatch-only: the runtime hands each delivery to the handler without taking
-  it into the engine, publishing a settlement, or keeping acknowledgement
-  bookkeeping, and a delivery without a parsed address is not a failure.  A
-  `.none` binding that declares a finite `maxAckPending` is refused before any
+  Promise boundary.  The binding promises a settlement under an
+  explicit-acknowledgement consumer (`ack_policy := .explicit`) and, for an
+  ungrouped push binding with `maxAckPending := none`, under a cumulative
+  `.all` consumer: `.ack` publishes `+ACK`, a handler that raises is settled
+  `-NAK` by the runtime's existing rule, a refused result publication settles
+  `-NAK`, and `.term` publishes `+TERM`.  Under `.all` the runtime settles
+  cumulatively through its local completion frontier: an acknowledgement is
+  withheld until every accepted delivery at or below its consumer sequence has
+  a terminal handler decision, `.working` and `.nak` leave a delivery
+  nonterminal and withhold later acknowledgements until a redelivery decides
+  terminally, and `.term` is terminal and drains withheld acknowledgements.
+  `.working` is passed through as `+WPI` and is not promised.  An ungrouped
+  `.none` binding with `maxAckPending := none` is dispatch-only: the runtime
+  hands each delivery to the handler without taking it into the engine,
+  publishing a settlement, or keeping acknowledgement bookkeeping, and a
+  delivery without a parsed address is not a failure.  A `.flowControl` push
+  binding is refused before any transport call as an `invalidConfiguration`
+  failure with the message `flow_control acknowledgement is not supported by
+  the service binding`, because the protocol creates no acknowledgement
+  subscription for that policy and settlement cannot be promised.  A `.none`
+  push binding that declares a finite `maxAckPending` is refused before any
   transport call as an `invalidConfiguration` failure with the message
   `an ack_policy none push service cannot declare maxAckPending`, because the
   server rejects a push consumer whose `ack_policy` is `none` and whose
-  `max_ack_pending` is positive.  A deliver group is supported by the binding
-  only under `.explicit`: a grouped binding whose acknowledgement policy is
-  `.all`, `.none` or `.flowControl` is refused before any transport call as an
+  `max_ack_pending` is positive.  A `.all` push binding that declares a finite
+  `maxAckPending` is refused the same way with the message `a cumulative
+  acknowledgement policy requires maxAckPending none`, because a local pending
+  bound can refuse a delivery that a later cumulative acknowledgement would
+  settle server-side.  A deliver group is supported by the binding only under
+  `.explicit`: a grouped binding whose acknowledgement policy is `.all`,
+  `.none` or `.flowControl` is refused before any transport call as an
   `invalidConfiguration` failure with the message `a grouped service requires
   explicit acknowledgement`, so the binding makes no settlement or
   group-delivery promise for those combinations.
@@ -61,9 +74,11 @@
   Result before settlement.  A `Reply.answer`'s publication is awaited inside
   the handler wrapper, so a delivery's settlement is never published before its
   own result.  The promise is per delivery: across deliveries an unbounded push
-  run may publish answers in handler-completion order, while a finite push
-  window orders the explicit acknowledgement and the failure negative
-  acknowledgement by delivery order and answers still follow handler order.
+  run may publish answers and settlements in handler-completion order, while a
+  finite push window publishes every settlement in consumer-delivery order —
+  the explicit acknowledgement, the failure negative acknowledgement, `.term`,
+  `working`, cumulative `.all` acknowledgements once the completion frontier
+  allows them, and deferred retries — and answers still follow handler order.
 
   A refused result publication settles `.nak` whatever outcome the handler
   supplied.  `Binding.onRefused` is called with the inbox and the transport's
@@ -82,16 +97,20 @@
   spec names a delivery subject is not refused; the field is unread.  Each mode
   refuses its own invalid setting before any transport call: a push binding
   without a deliver subject, a push window of zero, a grouped push binding whose
-  acknowledgement policy is not `.explicit`, a `.none` push binding with a
-  finite `maxAckPending`, a pull window of zero, or a pull binding whose
-  acknowledgement policy is `.none` is an `invalidConfiguration` failure.
+  acknowledgement policy is not `.explicit`, a `.flowControl` push binding, a
+  `.none` or `.all` push binding with a finite `maxAckPending`, a pull window of
+  zero, or a pull binding whose acknowledgement policy is not `.explicit` is an
+  `invalidConfiguration` failure.  A grouped push binding is refused before the
+  policy-specific checks, so a grouped non-explicit binding reports the grouped
+  message.
 
-  The pull mode refuses a `.none` binding before any pull operation as
-  `invalidConfiguration` with the message `pull mode requires explicit
-  acknowledgement`, because the pull runtime requires a parsed acknowledgement
-  reply for every delivery and always publishes a settlement, while an
-  `AckNone` consumer has no acknowledgement subscription or reply, so `.none`
-  is not dispatch-only under pull.
+  The pull mode refuses a non-explicit binding (`.all`, `.none` or
+  `.flowControl`) before any pull operation as `invalidConfiguration` with the
+  message `pull mode requires explicit acknowledgement`, because the pull
+  runtime requires a parsed acknowledgement reply for every delivery and always
+  publishes a settlement, while an `AckNone` consumer has no acknowledgement
+  subscription or reply, so `.none` is not dispatch-only under pull, and a
+  cumulative or flow-control consumer has no completion frontier there.
 
   This module is not imported by `Nats.lean` and is outside the core's import
   graph: a caller imports `Nats.JetStream.Service` explicitly and supplies its
@@ -242,10 +261,11 @@ pull deadline is reached, and report the typed end.
 The handler is part of the value, so a caller constructs one `Binding` and runs
 it with the client alone.  The mode decides which runtime runs: the push mode
 refuses a spec without a deliver subject, a zero in-flight window, a grouped
-binding whose acknowledgement policy is not `.explicit` and a `.none` binding
-that declares a finite `maxAckPending` before it calls any push operation, and
-the pull mode refuses a zero window and a `.none` acknowledgement policy before
-it calls any pull operation.  A clean push end is `.closed`; the pull mode's
+binding whose acknowledgement policy is not `.explicit`, a `.flowControl`
+binding, and a `.none` or `.all` binding that declares a finite `maxAckPending`
+before it calls any push operation, and the pull mode refuses a zero window and
+any non-explicit acknowledgement policy before it calls any pull operation.  A
+clean push end is `.closed`; the pull mode's
 deadline is `.deadline`, its clean transport end is `.closed`, and a transport
 end with a cause becomes `.closedWith` that cause.  Every runtime failure is
 reported as the matching `Failure`.
@@ -267,10 +287,17 @@ def run {Client Subscription Error : Type} (binding : Binding Client Subscriptio
           binding.spec.delivery.ackPolicy != .explicit then
         return .error (.invalidConfiguration
           "a grouped service requires explicit acknowledgement")
+      else if binding.spec.delivery.ackPolicy == .flowControl then
+        return .error (.invalidConfiguration
+          "flow_control acknowledgement is not supported by the service binding")
       else if binding.spec.delivery.ackPolicy == .none &&
           binding.spec.delivery.maxAckPending.isSome then
         return .error (.invalidConfiguration
           "an ack_policy none push service cannot declare maxAckPending")
+      else if binding.spec.delivery.ackPolicy == .all &&
+          binding.spec.delivery.maxAckPending.isSome then
+        return .error (.invalidConfiguration
+          "a cumulative acknowledgement policy requires maxAckPending none")
       else
         let config : Push.Config :=
           { delivery := binding.spec.delivery
@@ -288,7 +315,7 @@ def run {Client Subscription Error : Type} (binding : Binding Client Subscriptio
     if window = 0 then
       return .error (.invalidConfiguration
         "the pull window must be at least one")
-    else if binding.spec.delivery.ackPolicy == .none then
+    else if binding.spec.delivery.ackPolicy != .explicit then
       return .error (.invalidConfiguration
         "pull mode requires explicit acknowledgement")
     else

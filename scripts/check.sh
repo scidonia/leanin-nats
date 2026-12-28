@@ -277,6 +277,8 @@ live "examples/jetstream-service: grouped non-explicit acknowledgement policy is
 
 live "examples/jetstream-service: ungrouped none push dispatches without settlement and pull refuses none (JSB4)" bash examples/jetstream-service/scripts/test.sh JSB4
 
+live "examples/jetstream-service: ungrouped all push settles cumulatively and refuses unsafe policy configurations (JSB5)" bash examples/jetstream-service/scripts/test.sh JSB5
+
 step "examples/jetstream-queue: build"
 (cd examples/jetstream-queue && lake build)
 

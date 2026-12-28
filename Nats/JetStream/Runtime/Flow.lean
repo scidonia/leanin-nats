@@ -41,6 +41,14 @@
   accepted and settles like `all` here, but the server's flow-control response
   header expectation is not met by this transport surface.
 
+  This loop runs its configuration through `Push.run`, so it inherits Push's
+  pre-subscription refusals: a zero `maxInFlight`, a grouped non-explicit
+  acknowledgement policy, a `.none` consumer with a finite `maxAckPending`, and
+  a cumulative `.all` or `.flowControl` consumer with a finite `maxAckPending`
+  are rejected before any transport call as `.handler` failures beginning
+  `invalid Push config:`.  This module adds no validation of its own and keeps
+  the flow-control reply-header limitation described above.
+
   A control reply is published only after every piece of work the loop accepted
   has finished, under every acknowledgement policy, `.none` included:
 

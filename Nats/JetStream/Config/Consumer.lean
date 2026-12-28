@@ -48,6 +48,14 @@
   message of the stream, not at the last message of each subject;
   `last_per_subject` starts at the last message of every subject.
 
+  A queue group's cumulative acknowledgement crosses its members: the server
+  settles every pending delivery at or below the acknowledgement's consumer
+  sequence across all members of the group, so one member's acknowledgement can
+  settle a delivery another member holds.  The server also refuses a push
+  consumer whose `ack_policy` is `none` and whose `max_ack_pending` is
+  positive; `none` acknowledges on delivery and keeps no pending entry to
+  bound.
+
   A consumer has two names and they are the same name when both are present:
   `name` is the ephemeral name and `durable_name` the durable one, and the
   server requires them to match.  A configuration whose two names disagree is

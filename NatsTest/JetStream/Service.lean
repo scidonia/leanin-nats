@@ -42,9 +42,13 @@
   handler runs and whose result is still published but is settled not at all;
   a second `.none` run delivers a message with no reply subject and requires
   the handler to run without a missing-address failure.  A push `.none` binding
-  with a finite `maxAckPending` is refused before any transport call, and a
-  pull `.none` binding is refused before any fetch, while an explicit pull
-  control reaches the fetch operation.
+  with a finite `maxAckPending` is refused before any transport call, a push
+  `.flowControl` binding is refused before any transport call, an ungrouped
+  `.all` push binding with a finite `maxAckPending` is refused before any
+  transport call, and an ungrouped `.all` push binding with no pending bound
+  settles its delivery `+ACK`.  A pull binding whose acknowledgement policy is
+  `.all`, `.none` or `.flowControl` is refused before any fetch, while an
+  explicit pull control reaches the fetch operation.
 -/
 import Nats.JetStream.Service
 import NatsTest.Harness
@@ -486,17 +490,7 @@ private def runPullPolicyCase (ackPolicy : AckPolicy) : IO Observation := do
   let outcome ← Nats.JetStream.Service.run binding ()
   let fetchCount ← fetches.get
   match ackPolicy with
-  | .none =>
-    let expected : Nats.JetStream.Service.Failure String :=
-      .invalidConfiguration "pull mode requires explicit acknowledgement"
-    let refused :=
-      match outcome with
-      | .error failure => failure == expected
-      | .ok _ => false
-    pure
-      { ok := fetchCount == 0 && refused
-        detail := s!"fetches {fetchCount}, outcome {repr outcome}" }
-  | _ =>
+  | .explicit =>
     let expected : Nats.JetStream.Service.Failure String :=
       .pull (.transport "reached fetch")
     let reached :=
@@ -505,6 +499,16 @@ private def runPullPolicyCase (ackPolicy : AckPolicy) : IO Observation := do
       | .ok _ => false
     pure
       { ok := fetchCount == 1 && reached
+        detail := s!"fetches {fetchCount}, outcome {repr outcome}" }
+  | _ =>
+    let expected : Nats.JetStream.Service.Failure String :=
+      .invalidConfiguration "pull mode requires explicit acknowledgement"
+    let refused :=
+      match outcome with
+      | .error failure => failure == expected
+      | .ok _ => false
+    pure
+      { ok := fetchCount == 0 && refused
         detail := s!"fetches {fetchCount}, outcome {repr outcome}" }
 
 /-- Run one grouped binding whose acknowledgement policy is not `.explicit`
@@ -615,18 +619,128 @@ def refusesNoneWithMaxAckPending : IO Result := do
      before any transport call"
   attempt name runPushNoneMaxAckPendingRefusal
 
-/-- A pull service refuses a `.none` consumer before any fetch, while an
-explicit pull control reaches the fetch operation. -/
-def pullNoneRefusedBeforeFetch : IO Result := do
+/-- A push service refuses a flow-control acknowledgement binding or an
+ungrouped `.all` binding that declares a finite `maxAckPending` before any
+transport call. -/
+private def runPushConfigurationRefusal (ackPolicy : AckPolicy)
+    (maxAckPending : Option Nat) (expectedMessage : String) : IO Observation := do
+  let address := scriptedAddress 7 1
+  let delivery := deliveredWork address
+  let script ← newScript [delivery]
+  let handled ← IO.mkRef ([] : List Nats.Msg)
+  let binding : Nats.JetStream.Service.Binding Unit Unit String :=
+    { spec :=
+        { delivery := deliveryWithPending ackPolicy maxAckPending
+          deliverSubject := some deliverySubject }
+      mode := .push (scriptOps script) none
+      handler := fun message _ => do
+        handled.modify (fun messages => messages ++ [message])
+        pure (.settle .ack)
+      publish := fun _ _ _ => pure (.ok ()) }
+  let outcome ← Nats.JetStream.Service.run binding ()
+  let subscriptions ← script.subscriptions.get
+  let flushes ← script.flushes.get
+  let reads ← script.reads.get
+  let settlements ← script.settlements.get
+  let handledMessages ← handled.get
+  let expected : Nats.JetStream.Service.Failure String :=
+    .invalidConfiguration expectedMessage
+  let refused :=
+    match outcome with
+    | .error failure => failure == expected
+    | .ok _ => false
+  pure
+    { ok :=
+        subscriptions.isEmpty && flushes.isEmpty && reads.isEmpty &&
+          handledMessages.isEmpty && settlements.isEmpty && refused
+      detail :=
+        s!"subscriptions {repr subscriptions}, flushes {repr flushes}, \
+           reads {repr reads}, handled {repr handledMessages}, settlements \
+           {repr settlements}, outcome {repr outcome}" }
+
+/-- A push service refuses the flow-control acknowledgement policy before any
+transport call. -/
+def refusesPushFlowControl : IO Result := do
   let name :=
-    "a pull service refuses a none consumer before fetching, while an \
-     explicit pull consumer reaches fetch"
+    "a push service refuses the flow-control acknowledgement policy before \
+     any transport call"
+  attempt name
+    (runPushConfigurationRefusal .flowControl none
+      "flow_control acknowledgement is not supported by the service binding")
+
+/-- An ungrouped `.all` push service that declares a finite `maxAckPending` is
+refused before any transport call. -/
+def refusesPushAllWithMaxAckPending : IO Result := do
+  let name :=
+    "an ungrouped all push service that declares maxAckPending is refused \
+     before any transport call"
+  attempt name
+    (runPushConfigurationRefusal .all (some 10)
+      "a cumulative acknowledgement policy requires maxAckPending none")
+
+/-- Run one ungrouped push binding with cumulative acknowledgment over one
+delivery whose handler settles `.ack`.
+
+The binding must pass validation, subscribe with no group, flush once, read
+the delivery, publish exactly one `+ACK` on that delivery's own reply, and end
+`.closed`. -/
+private def runPushAllCase : IO Observation := do
+  let address := scriptedAddress 7 1
+  let reply := acknowledgementSubject address
+  let delivery := deliveredWork address
+  let script ← newScript [delivery]
+  let binding : Nats.JetStream.Service.Binding Unit Unit String :=
+    { spec :=
+        { delivery := deliveryWithPolicy .all
+          deliverSubject := some deliverySubject }
+      mode := .push (scriptOps script) none
+      handler := fun _ _ => pure (.settle .ack)
+      publish := fun _ _ _ => pure (.ok ()) }
+  let outcome ← Nats.JetStream.Service.run binding ()
+  let subscriptions ← script.subscriptions.get
+  let flushes ← script.flushes.get
+  let reads ← script.reads.get
+  let settlements ← script.settlements.get
+  let completed :=
+    match outcome with
+    | .ok .closed => true
+    | _ => false
+  pure
+    { ok :=
+        subscriptions == [(deliverySubject, none)] &&
+          flushes == [5000] &&
+          reads == [delivery] &&
+          settlements == [(reply, .ack)] && completed
+      detail :=
+        s!"subscriptions {repr subscriptions}, flushes {repr flushes}, \
+           reads {repr reads}, settlements {repr settlements}, \
+           outcome {repr outcome}" }
+
+/-- An ungrouped push service with cumulative acknowledgement passes
+configuration validation and settles a delivery `+ACK` on its own reply. -/
+def pushAllSettlesCumulatively : IO Result := do
+  let name :=
+    "an ungrouped all push service settles its delivery +ACK on its own reply"
+  attempt name runPushAllCase
+
+/-- A pull service refuses a non-explicit consumer (`.all`, `.none` or
+`.flowControl`) before any fetch, while an explicit pull control reaches the
+fetch operation. -/
+def pullNonExplicitRefusedBeforeFetch : IO Result := do
+  let name :=
+    "a pull service refuses a non-explicit consumer (all, none or \
+     flow-control) before fetching, while an explicit pull consumer reaches \
+     fetch"
   attempt name do
     let none ← runPullPolicyCase .none
+    let all ← runPullPolicyCase .all
+    let flowControl ← runPullPolicyCase .flowControl
     let explicit ← runPullPolicyCase .explicit
     pure
-      { ok := none.ok && explicit.ok
-        detail := s!"none: {none.detail}; explicit: {explicit.detail}" }
+      { ok := none.ok && all.ok && flowControl.ok && explicit.ok
+        detail :=
+          s!"none: {none.detail}; all: {all.detail}; flow-control: \
+             {flowControl.detail}; explicit: {explicit.detail}" }
 
 /-- Every JetStream service check. -/
 def run : IO (List Result) := do
@@ -639,8 +753,12 @@ def run : IO (List Result) := do
   let dispatchOnly ← noneDispatchesWithoutSettlement
   let unaddressed ← noneAcceptsUnaddressedDelivery
   let nonePending ← refusesNoneWithMaxAckPending
-  let pullNone ← pullNoneRefusedBeforeFetch
+  let pushFlowControl ← refusesPushFlowControl
+  let pushAllPending ← refusesPushAllWithMaxAckPending
+  let pushAll ← pushAllSettlesCumulatively
+  let pullNonExplicit ← pullNonExplicitRefusedBeforeFetch
   return [grouped, control, working, all, none, flowControl, dispatchOnly,
-    unaddressed, nonePending, pullNone]
+    unaddressed, nonePending, pushFlowControl, pushAllPending, pushAll,
+    pullNonExplicit]
 
 end NatsTest.JetStream.Service

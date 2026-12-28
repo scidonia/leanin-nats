@@ -112,11 +112,13 @@
   as a slot frees rather than needing a watcher task of its own.
 
   The service binding's pull mode refuses a consumer whose `ack_policy` is
-  `.none` before any pull operation as an `invalidConfiguration` failure,
-  because this loop requires a parsed acknowledgement reply for every delivery
-  and always settles each delivery, while an `AckNone` consumer has no
-  acknowledgement subscription or reply and so is not dispatch-only under pull.
-  The runtime itself changes nothing for that policy.
+  `.all`, `.none` or `.flowControl` before any pull operation as an
+  `invalidConfiguration` failure, because this loop requires a parsed
+  acknowledgement reply for every delivery and always settles each delivery:
+  an `AckNone` consumer has no acknowledgement subscription or reply and so is
+  not dispatch-only under pull, and a cumulative or flow-control consumer has no
+  completion frontier here.  The runtime itself changes nothing for those
+  policies.
 
   <https://docs.nats.io/nats-concepts/jetstream/consumers#pullconsumers>
 -/
