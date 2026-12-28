@@ -59,6 +59,14 @@
   and keeps no bookkeeping, so the loop dispatches without taking a delivery or
   publishing a settlement.
 
+  Configuration is validated before any transport call.  A zero
+  `maxInFlight`, a grouped consumer whose acknowledgement policy is not
+  `.explicit`, and a `.none` consumer that also declares a finite
+  `maxAckPending` are rejected as `.handler` failures whose messages begin
+  `invalid Push config:`.  The server refuses a push consumer whose
+  `ack_policy` is `none` and whose `max_ack_pending` is positive, so the
+  runtime refuses that configuration before subscribing.
+
   A stream sequence has at most one handler running at a time.  A delivery of a
   sequence whose handler is still running is the server's redelivery of the
   same message, not a second message: it reaches no second handler and settles
@@ -1606,8 +1614,11 @@ The zero window is rejected before subscription as `.handler` with the
 diagnostic `invalid Push config: maxInFlight must be positive`, and a grouped
 consumer whose acknowledgement policy is `.all`, `.none` or `.flowControl` is
 rejected before subscription as `.handler` with the diagnostic `invalid Push
-config: a grouped push consumer requires explicit acknowledgement`; these
-configuration refusals occur before any transport call.
+config: a grouped push consumer requires explicit acknowledgement`.  A `.none`
+consumer that declares a finite `maxAckPending` is rejected after those checks,
+before subscription, as `.handler` with the diagnostic `invalid Push config:
+ack_policy none cannot declare maxAckPending`; these configuration refusals
+occur before any transport call.
 
 The configured `deliverGroup`, when present, is passed to the transport's
 queue-aware subscription, so a consumer that names a group joins it; the
@@ -1644,6 +1655,10 @@ def run {Client Subscription Error : Type} (ops : Ops Client Subscription Error)
   if config.deliverGroup.isSome && config.delivery.ackPolicy != .explicit then
     return .error (.handler
       "invalid Push config: a grouped push consumer requires explicit acknowledgement")
+  if config.delivery.ackPolicy == .none &&
+      config.delivery.maxAckPending.isSome then
+    return .error (.handler
+      "invalid Push config: ack_policy none cannot declare maxAckPending")
 
   match ← ops.subscribeWithQueue client config.subject config.deliverGroup with
   | .error error => return .error (.transport error)

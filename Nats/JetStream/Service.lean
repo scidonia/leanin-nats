@@ -42,10 +42,18 @@
   existing rule, a refused result publication settles `-NAK`, and `.term`
   publishes `+TERM`.  `.working` is passed through as `+WPI` and is not
   promised.  An acknowledgement policy other than `.explicit` (`.all` or
-  `.none`) is passed to the runtime as a whole and is not promised by this
-  module.  A deliver group is supported by the binding only under `.explicit`:
-  a grouped binding whose acknowledgement policy is `.all`, `.none` or
-  `.flowControl` is refused before any transport call as an
+  `.none`) is passed to the runtime as a whole; `.all` is not promised by this
+  module, while an ungrouped `.none` binding with `maxAckPending := none` is
+  dispatch-only: the runtime hands each delivery to the handler without taking
+  it into the engine, publishing a settlement, or keeping acknowledgement
+  bookkeeping, and a delivery without a parsed address is not a failure.  A
+  `.none` binding that declares a finite `maxAckPending` is refused before any
+  transport call as an `invalidConfiguration` failure with the message
+  `an ack_policy none push service cannot declare maxAckPending`, because the
+  server rejects a push consumer whose `ack_policy` is `none` and whose
+  `max_ack_pending` is positive.  A deliver group is supported by the binding
+  only under `.explicit`: a grouped binding whose acknowledgement policy is
+  `.all`, `.none` or `.flowControl` is refused before any transport call as an
   `invalidConfiguration` failure with the message `a grouped service requires
   explicit acknowledgement`, so the binding makes no settlement or
   group-delivery promise for those combinations.
@@ -74,8 +82,16 @@
   spec names a delivery subject is not refused; the field is unread.  Each mode
   refuses its own invalid setting before any transport call: a push binding
   without a deliver subject, a push window of zero, a grouped push binding whose
-  acknowledgement policy is not `.explicit`, or a pull window of zero is an
-  `invalidConfiguration` failure.
+  acknowledgement policy is not `.explicit`, a `.none` push binding with a
+  finite `maxAckPending`, a pull window of zero, or a pull binding whose
+  acknowledgement policy is `.none` is an `invalidConfiguration` failure.
+
+  The pull mode refuses a `.none` binding before any pull operation as
+  `invalidConfiguration` with the message `pull mode requires explicit
+  acknowledgement`, because the pull runtime requires a parsed acknowledgement
+  reply for every delivery and always publishes a settlement, while an
+  `AckNone` consumer has no acknowledgement subscription or reply, so `.none`
+  is not dispatch-only under pull.
 
   This module is not imported by `Nats.lean` and is outside the core's import
   graph: a caller imports `Nats.JetStream.Service` explicitly and supplies its
@@ -225,10 +241,11 @@ pull deadline is reached, and report the typed end.
 
 The handler is part of the value, so a caller constructs one `Binding` and runs
 it with the client alone.  The mode decides which runtime runs: the push mode
-refuses a spec without a deliver subject, a zero in-flight window and a grouped
-binding whose acknowledgement policy is not `.explicit` before it calls any
-push operation, and the pull mode refuses a zero window before it calls any
-pull operation.  A clean push end is `.closed`; the pull mode's
+refuses a spec without a deliver subject, a zero in-flight window, a grouped
+binding whose acknowledgement policy is not `.explicit` and a `.none` binding
+that declares a finite `maxAckPending` before it calls any push operation, and
+the pull mode refuses a zero window and a `.none` acknowledgement policy before
+it calls any pull operation.  A clean push end is `.closed`; the pull mode's
 deadline is `.deadline`, its clean transport end is `.closed`, and a transport
 end with a cause becomes `.closedWith` that cause.  Every runtime failure is
 reported as the matching `Failure`.
@@ -250,6 +267,10 @@ def run {Client Subscription Error : Type} (binding : Binding Client Subscriptio
           binding.spec.delivery.ackPolicy != .explicit then
         return .error (.invalidConfiguration
           "a grouped service requires explicit acknowledgement")
+      else if binding.spec.delivery.ackPolicy == .none &&
+          binding.spec.delivery.maxAckPending.isSome then
+        return .error (.invalidConfiguration
+          "an ack_policy none push service cannot declare maxAckPending")
       else
         let config : Push.Config :=
           { delivery := binding.spec.delivery
@@ -267,6 +288,9 @@ def run {Client Subscription Error : Type} (binding : Binding Client Subscriptio
     if window = 0 then
       return .error (.invalidConfiguration
         "the pull window must be at least one")
+    else if binding.spec.delivery.ackPolicy == .none then
+      return .error (.invalidConfiguration
+        "pull mode requires explicit acknowledgement")
     else
       let config : Pull.Config :=
         { delivery := binding.spec.delivery

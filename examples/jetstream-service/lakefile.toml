@@ -95,6 +95,17 @@ name = "jetstream-service-grouped-policy-contract"
 root = "JetStreamServiceGroupedPolicyContract"
 moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 
+# A test-only executable: the live ungrouped none acknowledgement-policy
+# contract.  It is an in-process library caller that runs push `.none`
+# services and direct `Push.run` consumers, checks finite `maxAckPending`
+# refusals and pull `.none` refusal, and observes the broker's protocol trace.
+# It is not a default target; the gate builds it by name before it runs the
+# acknowledgement-policy scenario.
+[[lean_exe]]
+name = "jetstream-service-ack-policy-none-contract"
+root = "JetStreamServiceAckPolicyNoneContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+
 # Native scenario drivers for JS1-JS3; scripts/test.sh builds the selected
 # one by name. JS4 drives only the pull server's process boundary and keeps
 # the interpreter runner.

@@ -275,6 +275,8 @@ live "examples/jetstream-service: pull failure exit (JS4)" bash examples/jetstre
 
 live "examples/jetstream-service: grouped non-explicit acknowledgement policy is refused before transport (JSB3)" bash examples/jetstream-service/scripts/test.sh JSB3
 
+live "examples/jetstream-service: ungrouped none push dispatches without settlement and pull refuses none (JSB4)" bash examples/jetstream-service/scripts/test.sh JSB4
+
 step "examples/jetstream-queue: build"
 (cd examples/jetstream-queue && lake build)
 

@@ -40,7 +40,10 @@
   earlier one, had not decided, so the withholding is observed rather than
   inferred from timing.  A grouped consumer whose acknowledgement policy is not
   `.explicit` is refused before subscribing as the exact handler configuration
-  failure, with no subscription, flush, read, handler or settlement.
+  failure, with no subscription, flush, read, handler or settlement.  An
+  ungrouped `.none` consumer that declares a finite `maxAckPending` is refused
+  the same way before any transport call, while a valid `.none` consumer
+  dispatches without taking or settling.
 -/
 import Nats.JetStream.Runtime.Push
 import NatsTest.Harness
@@ -1549,11 +1552,59 @@ def refusesGroupedNonExplicit : IO Result := do
     let flowControl ← groupedRefusalRun .flowControl
     pure [all, none, flowControl]
 
+/-- The configuration for an ungrouped consumer with `ackPolicy` and
+`maxAckPending`, over the controlled delivery subject. -/
+private def pendingConfig (ackPolicy : AckPolicy) (maxAckPending : Option Nat) :
+    Push.Config :=
+  { delivery :=
+      { ackPolicy := ackPolicy
+        ackWait := 30
+        maxDeliver := some 3
+        maxAckPending := maxAckPending }
+    subject := deliverySubject }
+
+/-- Run an ungrouped `.none` consumer that declares a finite `maxAckPending`.
+
+The operations record a subscription, flush, read or settlement in the effect
+log, and the handler records an invocation.  A run must report the exact
+handler configuration failure with an empty effect log and no handler call, so
+no transport operation and no settlement happened. -/
+private def noneMaxAckPendingRefusalRun : IO Observation := do
+  let client ← IO.mkRef ([] : List Effect)
+  let handled ← IO.mkRef ([] : List (Nats.Msg × Option AckAddress))
+  let outcome ←
+    Push.run (scriptedOps (.ok ()) (.ok ())) client
+      (pendingConfig .none (some 10)) (recordingHandler client handled)
+  let effects ← client.get
+  let pairs ← handled.get
+  let expected : Push.Failure String :=
+    .handler "invalid Push config: ack_policy none cannot declare maxAckPending"
+  let reported : Bool :=
+    match outcome with
+    | .error failure => failure == expected
+    | .ok () => false
+  pure
+    { ok := effects.isEmpty && pairs.isEmpty && reported
+      detail :=
+        s!"effects {repr effects}, handled {repr pairs}, outcome {repr outcome}" }
+
+/-- An ungrouped push consumer whose acknowledgement policy is `.none` and
+whose `maxAckPending` is finite is refused before any transport call as the
+exact handler configuration failure, with no subscription, flush, read, handler
+or settlement. -/
+def refusesNoneWithMaxAckPending : IO Result := do
+  let name :=
+    "an ungrouped none push consumer that declares maxAckPending is refused \
+     before any transport call"
+  attempt name do
+    pure [← noneMaxAckPendingRefusalRun]
+
 /-- Every check of the push runtime: its subscription and interest flush, the
 settlement each handler outcome publishes at the time it was decided, the
 failures a delivery without an address and a refused settlement report, the
 acknowledgement-policy semantics that decide when a settlement may be
-published, and the grouped non-explicit configuration refusals. -/
+published, and the grouped non-explicit and none/maxAckPending configuration
+refusals. -/
 def run : IO (List Result) := do
   let subscription ← subscribesFlushesAndDispatches
   let settlement ← acknowledgesAfterHandler
@@ -1566,9 +1617,11 @@ def run : IO (List Result) := do
   let retry ← retriedDeliveryPrecedesLaterAck
   let flowControl ← flowControlSettlesLikeAll
   let groupedRefusal ← refusesGroupedNonExplicit
+  let nonePendingRefusal ← refusesNoneWithMaxAckPending
   let results : List Result :=
     [ subscription, settlement, negative, refusal, exception, redelivery
-    , dispatchOnly, cumulative, retry, flowControl, groupedRefusal ]
+    , dispatchOnly, cumulative, retry, flowControl, groupedRefusal
+    , nonePendingRefusal ]
   return results
 
 end NatsTest.JetStream.RuntimePush

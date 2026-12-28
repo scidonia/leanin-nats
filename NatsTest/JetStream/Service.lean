@@ -36,6 +36,15 @@
   policy — `.all`, `.none` and `.flowControl` — and require the exact
   `invalidConfiguration` failure before the transport is called: no
   subscription, interest flush, delivery read or settlement.
+
+  The ungrouped `.none` checks compare an explicit control, which settles the
+  addressed delivery after publishing its result, with a `.none` binding whose
+  handler runs and whose result is still published but is settled not at all;
+  a second `.none` run delivers a message with no reply subject and requires
+  the handler to run without a missing-address failure.  A push `.none` binding
+  with a finite `maxAckPending` is refused before any transport call, and a
+  pull `.none` binding is refused before any fetch, while an explicit pull
+  control reaches the fetch operation.
 -/
 import Nats.JetStream.Service
 import NatsTest.Harness
@@ -305,6 +314,199 @@ private def runWorkingCase : IO Observation := do
            reads {repr reads}, settlements {repr settlements}, \
            outcome {repr outcome}" }
 
+/-- A delivery with no reply subject: nothing can be settled for it. -/
+private def unaddressedWork : Nats.Msg :=
+  { subject := viewOfString deliverySubject
+    reply := none
+    payload := viewOfString "work:no-reply" }
+
+/-- A consumer configuration with `ackPolicy` and a finite `maxAckPending`. -/
+private def deliveryWithPending (ackPolicy : AckPolicy)
+    (maxAckPending : Option Nat) : Delivery.Config :=
+  { deliveryWithPolicy ackPolicy with maxAckPending := maxAckPending }
+
+/-- Run one bound push service over one addressed delivery whose handler
+publishes a result and settles `.ack`.
+
+The explicit run must settle the delivery `+ACK` on its own reply after the
+result publication, and the `.none` run must dispatch to the handler and
+publish the result without any settlement.  Both runs subscribe with no group
+and flush once. -/
+private def runPushPolicyCase (ackPolicy : AckPolicy) : IO Observation := do
+  let address := scriptedAddress 7 1
+  let reply := acknowledgementSubject address
+  let delivery := deliveredWork address
+  let script ← newScript [delivery]
+  let handled ← IO.mkRef ([] : List Nats.Msg)
+  let published ← IO.mkRef ([] : List String)
+  let binding : Nats.JetStream.Service.Binding Unit Unit String :=
+    { spec :=
+        { delivery := deliveryWithPolicy ackPolicy
+          deliverSubject := some deliverySubject }
+      mode := .push (scriptOps script) none
+      handler := fun message _ => do
+        handled.modify (fun messages => messages ++ [message])
+        pure (.answer "results.inbox" "ok".toUTF8 .ack)
+      publish := fun _ inbox _body => do
+        published.modify (fun entries => entries ++ [inbox])
+        pure (.ok ()) }
+  let outcome ← Nats.JetStream.Service.run binding ()
+  let subscriptions ← script.subscriptions.get
+  let flushes ← script.flushes.get
+  let reads ← script.reads.get
+  let settlements ← script.settlements.get
+  let handledMessages ← handled.get
+  let publishedInboxes ← published.get
+  let expectedSettlements : List (String × Delivery.Settlement) :=
+    match ackPolicy with
+    | .explicit => [(reply, .ack)]
+    | _ => []
+  let completed :=
+    match outcome with
+    | .ok .closed => true
+    | _ => false
+  pure
+    { ok :=
+        subscriptions == [(deliverySubject, none)] &&
+          flushes == [5000] &&
+          reads == [delivery] &&
+          handledMessages == [delivery] &&
+          publishedInboxes == ["results.inbox"] &&
+          settlements == expectedSettlements && completed
+      detail :=
+        s!"subscriptions {repr subscriptions}, flushes {repr flushes}, \
+           reads {repr reads}, handled {repr handledMessages}, published \
+           {repr publishedInboxes}, settlements {repr settlements}, \
+           outcome {repr outcome}" }
+
+/-- Run one ungrouped `.none` push binding over a delivery with no reply
+subject.
+
+The handler must run and the run must end `.closed` with no settlement and no
+missing-address failure, because dispatch alone settles nothing under
+`.none`. -/
+private def runPushNoneUnaddressedCase : IO Observation := do
+  let delivery := unaddressedWork
+  let script ← newScript [delivery]
+  let handled ← IO.mkRef ([] : List Nats.Msg)
+  let binding : Nats.JetStream.Service.Binding Unit Unit String :=
+    { spec :=
+        { delivery := deliveryWithPolicy .none
+          deliverSubject := some deliverySubject }
+      mode := .push (scriptOps script) none
+      handler := fun message _ => do
+        handled.modify (fun messages => messages ++ [message])
+        pure (.settle .ack)
+      publish := fun _ _ _ => pure (.ok ()) }
+  let outcome ← Nats.JetStream.Service.run binding ()
+  let subscriptions ← script.subscriptions.get
+  let flushes ← script.flushes.get
+  let reads ← script.reads.get
+  let settlements ← script.settlements.get
+  let handledMessages ← handled.get
+  let completed :=
+    match outcome with
+    | .ok .closed => true
+    | _ => false
+  pure
+    { ok :=
+        subscriptions == [(deliverySubject, none)] &&
+          flushes == [5000] &&
+          reads == [delivery] &&
+          handledMessages == [delivery] &&
+          settlements.isEmpty && completed
+      detail :=
+        s!"subscriptions {repr subscriptions}, flushes {repr flushes}, \
+           reads {repr reads}, handled {repr handledMessages}, settlements \
+           {repr settlements}, outcome {repr outcome}" }
+
+/-- Run one ungrouped `.none` push binding whose consumer declares a finite
+`maxAckPending`.
+
+A run must return the exact `invalidConfiguration` failure before any
+transport call, with no subscription, flush, read, handler or settlement. -/
+private def runPushNoneMaxAckPendingRefusal : IO Observation := do
+  let address := scriptedAddress 7 1
+  let delivery := deliveredWork address
+  let script ← newScript [delivery]
+  let handled ← IO.mkRef ([] : List Nats.Msg)
+  let binding : Nats.JetStream.Service.Binding Unit Unit String :=
+    { spec :=
+        { delivery := deliveryWithPending .none (some 10)
+          deliverSubject := some deliverySubject }
+      mode := .push (scriptOps script) none
+      handler := fun message _ => do
+        handled.modify (fun messages => messages ++ [message])
+        pure (.settle .ack)
+      publish := fun _ _ _ => pure (.ok ()) }
+  let outcome ← Nats.JetStream.Service.run binding ()
+  let subscriptions ← script.subscriptions.get
+  let flushes ← script.flushes.get
+  let reads ← script.reads.get
+  let settlements ← script.settlements.get
+  let handledMessages ← handled.get
+  let expected : Nats.JetStream.Service.Failure String :=
+    .invalidConfiguration
+      "an ack_policy none push service cannot declare maxAckPending"
+  let refused :=
+    match outcome with
+    | .error failure => failure == expected
+    | .ok _ => false
+  pure
+    { ok :=
+        subscriptions.isEmpty && flushes.isEmpty && reads.isEmpty &&
+          handledMessages.isEmpty && settlements.isEmpty && refused
+      detail :=
+        s!"subscriptions {repr subscriptions}, flushes {repr flushes}, \
+           reads {repr reads}, handled {repr handledMessages}, settlements \
+           {repr settlements}, outcome {repr outcome}" }
+
+/-- Run one pull binding whose acknowledgement policy is `ackPolicy`.
+
+The scripted pull transport records each fetch attempt and refuses it, so a
+`.none` run must be refused as `invalidConfiguration` with no fetch, while an
+explicit control must pass validation and reach the fetch, reporting the
+transport refusal. -/
+private def runPullPolicyCase (ackPolicy : AckPolicy) : IO Observation := do
+  let fetches ← IO.mkRef (0 : Nat)
+  let ops : Pull.Ops Unit String :=
+    { fetch := fun _ _ _ => do
+        fetches.modify (fun count => count + 1)
+        pure (.error "reached fetch")
+      settle := fun _ _ _ => pure (.ok ())
+      nowMs := pure 0
+      ended := fun _ => pure none }
+  let binding : Nats.JetStream.Service.Binding Unit Unit String :=
+    { spec :=
+        { delivery := deliveryWithPolicy ackPolicy
+          deliverSubject := some deliverySubject }
+      mode := .pull ops 1 1000
+      handler := fun _ _ => pure (.settle .ack)
+      publish := fun _ _ _ => pure (.ok ()) }
+  let outcome ← Nats.JetStream.Service.run binding ()
+  let fetchCount ← fetches.get
+  match ackPolicy with
+  | .none =>
+    let expected : Nats.JetStream.Service.Failure String :=
+      .invalidConfiguration "pull mode requires explicit acknowledgement"
+    let refused :=
+      match outcome with
+      | .error failure => failure == expected
+      | .ok _ => false
+    pure
+      { ok := fetchCount == 0 && refused
+        detail := s!"fetches {fetchCount}, outcome {repr outcome}" }
+  | _ =>
+    let expected : Nats.JetStream.Service.Failure String :=
+      .pull (.transport "reached fetch")
+    let reached :=
+      match outcome with
+      | .error failure => failure == expected
+      | .ok _ => false
+    pure
+      { ok := fetchCount == 1 && reached
+        detail := s!"fetches {fetchCount}, outcome {repr outcome}" }
+
 /-- Run one grouped binding whose acknowledgement policy is not `.explicit`
 over one scripted delivery.
 
@@ -382,6 +584,50 @@ def refusesGroupedFlowControl : IO Result := do
      any transport call"
   attempt name (runGroupedRefusalCase .flowControl)
 
+/-- An ungrouped push service with explicit acknowledgement publishes its
+result and settles the delivered work `+ACK`, while a `.none` service with no
+finite `maxAckPending` dispatches the work and publishes the result without any
+settlement. -/
+def noneDispatchesWithoutSettlement : IO Result := do
+  let name :=
+    "an explicit push service publishes its result and settles +ACK, while a \
+     none push service dispatches and publishes its result without settlement"
+  attempt name do
+    let explicit ← runPushPolicyCase .explicit
+    let none ← runPushPolicyCase .none
+    pure
+      { ok := explicit.ok && none.ok
+        detail := s!"explicit: {explicit.detail}; none: {none.detail}" }
+
+/-- A `.none` push service dispatches a delivery with no reply subject to its
+handler and ends cleanly, without a settlement or a missing-address failure. -/
+def noneAcceptsUnaddressedDelivery : IO Result := do
+  let name :=
+    "a none push service dispatches a delivery without a reply subject \
+     without settling or reporting a missing address"
+  attempt name runPushNoneUnaddressedCase
+
+/-- An ungrouped `.none` push service that declares a finite `maxAckPending` is
+refused before any transport call. -/
+def refusesNoneWithMaxAckPending : IO Result := do
+  let name :=
+    "an ungrouped none push service that declares maxAckPending is refused \
+     before any transport call"
+  attempt name runPushNoneMaxAckPendingRefusal
+
+/-- A pull service refuses a `.none` consumer before any fetch, while an
+explicit pull control reaches the fetch operation. -/
+def pullNoneRefusedBeforeFetch : IO Result := do
+  let name :=
+    "a pull service refuses a none consumer before fetching, while an \
+     explicit pull consumer reaches fetch"
+  attempt name do
+    let none ← runPullPolicyCase .none
+    let explicit ← runPullPolicyCase .explicit
+    pure
+      { ok := none.ok && explicit.ok
+        detail := s!"none: {none.detail}; explicit: {explicit.detail}" }
+
 /-- Every JetStream service check. -/
 def run : IO (List Result) := do
   let grouped ← settlesEachWorkOnce
@@ -390,6 +636,11 @@ def run : IO (List Result) := do
   let all ← refusesGroupedAll
   let none ← refusesGroupedNone
   let flowControl ← refusesGroupedFlowControl
-  return [grouped, control, working, all, none, flowControl]
+  let dispatchOnly ← noneDispatchesWithoutSettlement
+  let unaddressed ← noneAcceptsUnaddressedDelivery
+  let nonePending ← refusesNoneWithMaxAckPending
+  let pullNone ← pullNoneRefusedBeforeFetch
+  return [grouped, control, working, all, none, flowControl, dispatchOnly,
+    unaddressed, nonePending, pullNone]
 
 end NatsTest.JetStream.Service

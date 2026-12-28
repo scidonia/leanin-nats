@@ -111,6 +111,13 @@
   start, so a close that arrives while handlers are running is observed as soon
   as a slot frees rather than needing a watcher task of its own.
 
+  The service binding's pull mode refuses a consumer whose `ack_policy` is
+  `.none` before any pull operation as an `invalidConfiguration` failure,
+  because this loop requires a parsed acknowledgement reply for every delivery
+  and always settles each delivery, while an `AckNone` consumer has no
+  acknowledgement subscription or reply and so is not dispatch-only under pull.
+  The runtime itself changes nothing for that policy.
+
   <https://docs.nats.io/nats-concepts/jetstream/consumers#pullconsumers>
 -/
 import Nats.JetStream.Delivery
