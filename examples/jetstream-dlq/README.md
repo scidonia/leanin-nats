@@ -327,7 +327,8 @@ dead-letter scenario, timed — wrapper around `handleDelivery`. Each parses the
 broker's trace: a publication is paired only with the payload line that follows
 it on the same connection and accepted only when the size the frame declares
 agrees with the traced bytes, and a delivery is identified by its raw `$JS.ACK`
-reply decoding to `DLQ` and `dlq-worker`.
+reply decoding to `DLQ` and the scenario's consumer name (`dlq-worker` in
+JDP1–JDP3, `jdp4-working-worker` in JDP4).
 
 The drivers are non-default `lean_exe` targets: they import
 `JetStreamDlqTrace`, the trace helper no default target builds, so the harness
