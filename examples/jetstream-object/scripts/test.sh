@@ -17,6 +17,7 @@
 #   JO11           resume upload:      JetStreamObjectResumeContract.lean
 #   JO12           resume refusal:     JetStreamObjectResumeRefusalContract.lean
 #   JO13           digest mismatch:    JetStreamObjectDigestMismatchContract.lean
+#   JO14           domain API/fetch prefix plus default control: JetStreamObjectJO14Contract.lean
 #
 # JO1 runs against an isolated real broker: `nats-server -js` with a store
 # directory under this run's temporary directory, listening on a kernel-chosen
@@ -98,8 +99,12 @@
 # observes `getToSink` and `get` returning the typed digest mismatch on the
 # corrupted object and succeeding on the control.
 #
+# JO14 additionally runs its broker with `jetstream { domain: JO14DOM }` and
+# `-DV`, passing the broker log path in `NATS_JETSTREAM_OBJECT_BROKER_LOG`; its
+# driver parses the protocol trace.  No other selector sets that variable.
+#
 # The example's adapter is built first, and every broker-backed driver (JO1 and
-# JO3–JO13) is built as a native target and run as its binary from this
+# JO3–JO14) is built as a native target and run as its binary from this
 # directory. Every broker-backed driver receives the broker's port as its first
 # argument and in `NATS_JETSTREAM_OBJECT_PORT`; JO2 is core-only and keeps
 # `lake env lean --run`, taking no port. The driver is required: a run without
@@ -121,6 +126,7 @@
 #   nix develop -c bash examples/jetstream-object/scripts/test.sh JO11
 #   nix develop -c bash examples/jetstream-object/scripts/test.sh JO12
 #   nix develop -c bash examples/jetstream-object/scripts/test.sh JO13
+#   nix develop -c bash examples/jetstream-object/scripts/test.sh JO14
 set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -193,8 +199,13 @@ case "$selector" in
     target="jetstream-object-digest-mismatch-contract"
     with_broker=1
     ;;
+  JO14)
+    driver="JetStreamObjectJO14Contract.lean"
+    target="jetstream-object-jo14-contract"
+    with_broker=1
+    ;;
   *)
-    echo "unknown scenario selector '$selector': expected JO1, JO2, JO3, JO4, JO5, JO6, JO7, JO8, JO9, JO10, JO11, JO12 or JO13" >&2
+    echo "unknown scenario selector '$selector': expected JO1, JO2, JO3, JO4, JO5, JO6, JO7, JO8, JO9, JO10, JO11, JO12, JO13 or JO14" >&2
     exit 2
     ;;
 esac
@@ -202,6 +213,15 @@ esac
 tmp="$(mktemp -d)"
 broker_pid=""
 port=""
+domain_broker=0
+if [[ "$selector" == "JO14" ]]; then
+  domain_broker=1
+  cat > "$tmp/domain.conf" <<'EOF'
+jetstream {
+  domain: JO14DOM
+}
+EOF
+fi
 
 cleanup() {
   if [[ -n "$broker_pid" ]]; then
@@ -230,9 +250,13 @@ if [[ "$with_broker" == 1 ]]; then
   echo "== $(nats-server --version)"
 
   # `-p -1` lets the kernel choose a free port; the server reports it on its
-  # readiness line, which is what this loop reads.  The broker's protocol trace
-  # is not needed: the driver observes the broker through its JetStream API.
-  nats-server -a 127.0.0.1 -p -1 -js -sd "$tmp/store" > "$tmp/broker.log" 2>&1 &
+  # readiness line, which is what this loop reads.  JO14 configures a JetStream
+  # domain and `-DV` adds the protocol trace its driver parses.
+  if (( domain_broker )); then
+    nats-server -a 127.0.0.1 -p -1 -js -DV -sd "$tmp/store" -c "$tmp/domain.conf" > "$tmp/broker.log" 2>&1 &
+  else
+    nats-server -a 127.0.0.1 -p -1 -js -sd "$tmp/store" > "$tmp/broker.log" 2>&1 &
+  fi
   broker_pid=$!
 
   for _ in {1..200}; do
@@ -269,8 +293,14 @@ if [[ "$with_broker" == 1 ]]; then
     exit 1
   fi
 
-  NATS_JETSTREAM_OBJECT_PORT="$port" \
-    timeout 120 ".lake/build/bin/$target" "$port"
+  if (( domain_broker )); then
+    NATS_JETSTREAM_OBJECT_PORT="$port" \
+      NATS_JETSTREAM_OBJECT_BROKER_LOG="$tmp/broker.log" \
+      timeout 120 ".lake/build/bin/$target" "$port"
+  else
+    NATS_JETSTREAM_OBJECT_PORT="$port" \
+      timeout 120 ".lake/build/bin/$target" "$port"
+  fi
 else
   if [[ ! -f "$driver" ]]; then
     echo "$driver is absent: the $selector driver is required." >&2

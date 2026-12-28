@@ -1,7 +1,8 @@
 # JetStream KV
 
-A key-value client over a real JetStream broker, and the thirteen live scenarios
-that state what its public operations return.
+A key-value client over a real JetStream broker, and the fourteen live scenarios
+that state what its public operations return, including a domain-configured
+API/fetch prefix round trip and a same-run default-prefix control.
 
 A bucket is a stream `KV_<bucket>` over the subject filter `$KV.<bucket>.>`, with
 each key one subject under that filter and the subject retaining up to the
@@ -145,9 +146,19 @@ here run the adapter against a local broker that `scripts/test.sh` starts.
   bounded filtered info request per page until the reported total is covered.
   There is no retry and no implicit read before a write beyond `updateBucket`'s
   documented configuration read, so compare-and-update's operand is the
-  caller's revision alone. The deadline defaults to 5000 ms, is
-  client configuration rather than a hidden constant, and is passed to the
+  caller's revision alone. The deadline defaults to 5000 ms, is client
+  configuration rather than a hidden constant, and is passed to the
   host unchanged; a transport timeout is never converted into a broker outcome.
+- **A configured API prefix moves only API requests.** `Kv.Client` carries
+  `apiPrefix : ApiPrefix := .default` (`$JS.API` by default,
+  `ApiPrefix.ofDomain?` gives `$JS.<domain>.API` for one subject token, and
+  `ApiPrefix.ofPrefix?` accepts any dotted-token imported/remapped root), and
+  the example's `JetStreamKv.client tcp` takes it as a trailing optional
+  parameter with the default 5000 ms deadline. Every bucket, stream and consumer
+  API request derives from it, while KV data subjects stay
+  `$KV.<bucket>.<key>`, mutation headers/TTL and payload bytes stay unchanged,
+  and `watchNext`'s `CONSUMER.MSG.NEXT` fetch uses the LeanIn bridge handle's
+  `apiPrefix` (`$JS.API` by default; the bridge `Config` carries the field).
 
 ## The bucket and the key
 
@@ -164,8 +175,15 @@ a get returns the stored message.
 `scripts/test.sh` runs one scenario without a broker of your own. It builds the
 package, starts `nats-server -a 127.0.0.1 -p -1 -js -sd <temporary store>` on a
 kernel-chosen loopback port, runs the selected driver with that port, and
-removes the broker, its log and the store on exit. No argument runs KV1;
-`KV2` through `KV13` select the other twelve, and a selector that names no
+removes the broker, its log and the store on exit. KV14 is the exception: it
+runs the broker with `jetstream { domain: KV14DOM }` and `-DV`, passing the
+broker log path in `NATS_JETSTREAM_KV_BROKER_LOG` so the driver parses the
+protocol trace; no other selector sets that variable. Because a
+domain-configured server also accepts `$JS.API` on its default account, KV14
+binds the configured connection's traced wire subjects and pairs them with a
+same-run default-prefix control, and its parsed acknowledgement check claims no
+domain-token form. No argument runs KV1;
+`KV2` through `KV14` select the other thirteen, and a selector that names no
 scenario exits `2`. From the repository root:
 
 ```bash
@@ -182,6 +200,7 @@ nix develop -c bash examples/jetstream-kv/scripts/test.sh KV10   # KV10
 nix develop -c bash examples/jetstream-kv/scripts/test.sh KV11   # KV11
 nix develop -c bash examples/jetstream-kv/scripts/test.sh KV12   # KV12
 nix develop -c bash examples/jetstream-kv/scripts/test.sh KV13   # KV13
+nix develop -c bash examples/jetstream-kv/scripts/test.sh KV14   # KV14
 ```
 
 A passing run prints the broker's version and one `PASS` line and exits
@@ -192,7 +211,7 @@ the selected driver is absent, so an advertised route cannot pass as a
 build-only success. The scenarios' broker claims are scoped to
 `nats-server v2.15.3` as provided by the flake's shell.
 
-## The thirteen scenarios
+## The fourteen scenarios
 
 | scenario | driver | what a passing run shows |
 | --- | --- | --- |
@@ -209,6 +228,9 @@ build-only success. The scenarios' broker claims are scoped to
 | KV11, per-entry TTL | `JetStreamKvKV11Contract.lean` | a bucket created with `allowMsgTtl := true` reports `allow_msg_ttl: true` in the raw stream config and one with the default reports `false`; a non-TTL bucket accepts a headerless put and refuses a TTL publish with `(400, 10166)` storing nothing; a no-TTL control key survives while a 1s TTL key is readable immediately and then reads `Missing.noMessage` (`404, 10037`); `createIfAbsent` and `compareAndUpdate` carry `Nats-TTL` beside the expected-sequence header, keep the `(400, 10071)` conflict on an existing or stale key, and a TTL update over a retained non-TTL seed revision expires to that seed; a sub-second TTL is refused before any exchange and `(400, 10165)` stays a typed API error |
 | KV12, wildcard pattern watches | `JetStreamKvKV12Contract.lean` | a `Target.pattern "a.*"` watch delivers `a.1` then `a.2` in stream order and excludes deeper `a.x.y` and sibling `b.1` keys, with each entry bound to its put's sequence, subject, payload and kind; a later non-matching publish is not delivered; a `Target.pattern "a.>"` watch delivers `a.1`, `a.2` and `a.x.y` while excluding siblings; `stopWatch` succeeds |
 | KV13, bucket purge and tombstone policy | `JetStreamKvKV13Contract.lean` | a bucket holding puts plus a `DEL` marker for `gone` and a `PURGE` marker for `purgedKey` reports the six stored messages and exact per-key counts; both markers read as `Missing.deleted` before the purge; `purgeBucket` returns the observed stored count; afterward the stream, its configuration and its existing consumer remain while messages are zero, keys and history are empty, every key reads `Missing.noMessage` (`404, 10037`) rather than `Missing.deleted`, and a later put succeeds with a new sequence; the fake-host branches keep `notPurged`, `apiError`, `malformed`, `request`, `transport` and pre-exchange `invalidRequest` distinct |
+| KV14, domain API prefix | `JetStreamKvKV14Contract.lean` | against a broker configured `jetstream { domain: KV14DOM }` with `-DV`, a bridge and KV client configured with `$JS.KV14DOM.API` create `KV14B`, put and read `kv14key`, watch with `KV14WATCH` and return the stored entry from `watchNext`; the trace binds exact configured API and fetch subjects (`$JS.KV14DOM.API.CONSUMER.MSG.NEXT.KV_KV14B.KV14WATCH`), the server mapping to `$JS.API...`, unprefixed `$KV.KV14B.kv14key` publish/delivery bytes and headers, and the parsed `$JS.ACK` stream/consumer/sequence (no domain-token form claim); a same-run default-prefix control fetches the same entry with `$JS.API.CONSUMER.MSG.NEXT.KV_KV14B.KV14WATCHD` and an identical request body |
+
+The contract documents behind the scenarios are in `tests/`; each driver
 
 ## See also
 
@@ -218,8 +240,9 @@ build-only success. The scenarios' broker claims are scoped to
   `Nats/JetStream/Kv/Key.lean` and `Nats/JetStream/Kv/Purge.lean` for the
   bucket settings, the subject and wildcard-filter mapping, the headers a
   mutation carries and the bucket-purge request/response model.
-- `Nats/JetStream/Get.lean` and `Nats/JetStream/Ack.lean` for the stored-message
-  and publish-acknowledgement models the client decodes.
-- `tests/` for the contract documents behind the thirteen scenarios, and
+- `Nats/JetStream/Get.lean`, `Nats/JetStream/Ack.lean` and
+  `Nats/JetStream/ApiPrefix.lean` for the stored-message, publish-acknowledgement
+  and API-root models the client uses.
+- `tests/` for the contract documents behind the fourteen scenarios, and
   `JetStreamKvSupport.lean` for the LeanIn host and its `withClient` connection
   helper.

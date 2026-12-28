@@ -2,8 +2,9 @@
 
 A transport-neutral client for JetStream stream, consumer, message and account
 administration, the direct-get request/response model, one adapter that runs
-the administration client over the LeanIn transport, and twelve live scenarios
-that state what the administration and direct-get operations do.
+the administration client over the LeanIn transport, and fourteen live scenarios
+that state what the administration and direct-get operations do, including a
+domain-configured round trip and an account-local mapped/imported prefix.
 
 `Nats/JetStream/Admin/Client.lean` is the client. It builds each administration
 request over the existing leaf shapes, performs one bounded request/reply
@@ -21,6 +22,13 @@ this directory run it against a local broker that `scripts/test.sh` starts.
   module imports `Lean.Data.Json`, `Nats.Request`, the `Api.Stream`,
   `Api.Consumer`, `Api.Msg` and `Api.Account` leaves, and the
   `Nats.JetStream.Get` leaf; it imports no transport and opens no connection.
+  It also carries `apiPrefix : ApiPrefix := .default`, and every operation
+  derives its API request subject under that root: `$JS.API` by default,
+  `$JS.<domain>.API` from `ApiPrefix.ofDomain?` (one subject token; reserved
+  server names remain a server refusal), or a dotted-token imported/remapped
+  prefix from `ApiPrefix.ofPrefix?`. The subjects named below are the default
+  `$JS.API...` routes; a configured prefix replaces only that root, leaving
+  request bodies, response decoding and data subjects unchanged.
 - **One exchange per operation.** Create, info, update, delete, purge,
   pause/resume, account info and limits, and message get and delete are exactly
   one exchange each; a listing is a bounded sequence of page exchanges. There
@@ -30,8 +38,9 @@ this directory run it against a local broker that `scripts/test.sh` starts.
   `request` (the core's request settled without an answer), `transport`,
   `malformed`, `apiError` and `notDeleted`. A delete or purge answered
   `success: false` is `notDeleted`, never a successful deletion or purge.
-- **Streams.** `createStream` sends the complete `StreamConfig` — including the
-  modeled mirror and sources, republish, direct-access flags (`allow_direct`,
+- **Streams.** Under the client's `apiPrefix`, `createStream` sends the complete
+  `StreamConfig` — including the modeled mirror and sources, republish,
+  direct-access flags (`allow_direct`,
   `mirror_direct`, `allow_msg_ttl`), metadata, placement and compression — and
   returns `Api.Stream.StreamCreateResponse`, whose `did_create` records whether
   the request created the stream. `infoStream` takes an optional
@@ -80,7 +89,8 @@ this directory run it against a local broker that `scripts/test.sh` starts.
   `$JS.API.ACCOUNT.INFO` or `$JS.API.ACCOUNT.LIMITS` subject.
 - **Direct get is not an administration operation.** The closed set is
   eighteen operations. `Nats.JetStream.Api.Direct` models
-  `$JS.API.DIRECT.GET.<stream>`, its selector/body (`seq`, `last_by_subj`,
+  `$JS.API.DIRECT.GET.<stream>` (its subject builder also takes an optional
+  trailing `ApiPrefix`), its selector/body (`seq`, `last_by_subj`,
   `next_by_subj`, `batch`) and the raw response message decoder
   (`Nats-Stream`/`Nats-Subject`/`Nats-Sequence`/`Nats-Time-Stamp`, optional
   `Nats-Num-Pending`/`Nats-Last-Sequence`, payload and retained headers), with
@@ -109,8 +119,13 @@ this directory run it against a local broker that `scripts/test.sh` starts.
   returned unchanged, so the client's `transport` case carries exactly what the
   transport reported.
 - `client tcp` builds an administration client over that host with the default
-  5000 ms deadline; a caller that needs another bound builds
-  `{ client with timeoutMs := ... }`.
+  5000 ms deadline and an optional trailing
+  `(apiPrefix : Nats.JetStream.ApiPrefix := .default)`; a caller that needs
+  another bound builds `{ client with timeoutMs := ... }`. The bridge's
+  `Config` likewise carries `apiPrefix : Nats.JetStream.ApiPrefix := .default`
+  and passes it to the LeanIn `Client.Config`, so a started bridge addresses
+  both the administration client it feeds and its own protocol requests under
+  the configured root.
 - `withClient port action` starts the LeanIn client on `127.0.0.1:<port>`, runs
   the action and always closes the client. A connection failure returns before
   the action runs. A close failure replaces the action's result, because a
@@ -119,7 +134,7 @@ this directory run it against a local broker that `scripts/test.sh` starts.
   port must be in `0..65535`.
 - `TransportBridge.JetStream.publishWithAck` is a small facade over
   `Nats.Transport.LeanIn.JetStream.publishWithAck` that returns the stream
-  acknowledgement outcome; AD6–AD10 and AD12 use it for acknowledged,
+  acknowledgement outcome; AD6–AD10 and AD12–AD14 use it for acknowledged,
   stored-message setup and fixture seeding and it adds no core model.
 
 The adapter is example-only. Nothing in `Nats/JetStream/Admin/Client.lean`
@@ -129,7 +144,7 @@ imports it or depends on the transport.
 
 The example is its own Lake package. It requires the core package at `../..`
 and the LeanIn transport at `../../packages/transport-leanin`; its library
-`JetStreamAdmin` has the adapter as its only root, and its twelve scenario
+`JetStreamAdmin` has the adapter as its only root, and its fourteen scenario
 drivers are native non-default targets built by the scenario script. From the
 repository root:
 
@@ -146,11 +161,15 @@ a kernel-chosen loopback port, waits for the server's readiness line, and runs
 the selected driver with that port. AD11 is the exception: it starts the broker
 from a temporary config that declares explicit account limits under `APP` and
 `no_auth_user: app`, so a credential-less connection lands in that account.
+AD13 runs its broker with `jetstream { domain: AD13DOM }` and `-DV`, and AD14
+runs a static explicit-accounts `SYS`/`A`/`B` broker with `-DV`; both pass the
+trace log path in `NATS_JETSTREAM_ADMIN_BROKER_LOG` so the driver parses the
+protocol trace, and no other selector sets that variable.
 The broker, its log and the store are removed on exit; the broker listens on
 loopback only, and the driver has a 120 s timeout. The script prints the broker
 version it observed; the development shell provides `nats-server`, and the runs
 verified for this page printed `nats-server: v2.15.3`. No argument runs AD1;
-`AD2`–`AD12` select the other eleven, and any other selector exits `2`. From the
+`AD2`–`AD14` select the other thirteen, and any other selector exits `2`. From the
 repository root:
 
 ```bash
@@ -166,6 +185,8 @@ nix develop -c bash examples/jetstream-admin/scripts/test.sh AD9    # AD9
 nix develop -c bash examples/jetstream-admin/scripts/test.sh AD10   # AD10
 nix develop -c bash examples/jetstream-admin/scripts/test.sh AD11   # AD11
 nix develop -c bash examples/jetstream-admin/scripts/test.sh AD12   # AD12
+nix develop -c bash examples/jetstream-admin/scripts/test.sh AD13   # AD13
+nix develop -c bash examples/jetstream-admin/scripts/test.sh AD14   # AD14
 ```
 
 A passing run prints one `PASS` line and exits `0`; a failed relation prints
@@ -173,7 +194,7 @@ A passing run prints one `PASS` line and exits `0`; a failed relation prints
 when the selected driver is absent, so an advertised route cannot pass as a
 build-only success.
 
-## The twelve scenarios
+## The fourteen scenarios
 
 Each administration scenario's actor is a Lean application using the public
 `Nats.JetStream.Admin.Client`; AD4 and AD5 also exercise the public
@@ -181,15 +202,25 @@ Each administration scenario's actor is a Lean application using the public
 `Api.Direct` exchange over the example transport bridge, AD7 parses the
 message's returned header block with `Nats.Headers.parseHeaders`, AD9–AD11 use
 `TransportBridge` requests or public client operations as same-run controls,
-and AD12's info view is the public extended `ConsumerInfo`. The boundary is the
+AD12's info view is the public extended `ConsumerInfo`, AD13 runs a
+domain-configured client with a same-run default-prefix control on a second
+connection, and AD14 uses two authenticated bridge clients on a static
+explicit-accounts broker — account A at `$JS.MINE.API` mapped/imported to
+account B's JetStream API at `$JS.API`, plus an unmapped `$JS.OTHER.API`
+control — with no operator, JWT or resolver plane. The boundary is the
 loopback broker. For AD1–AD5 the broker's own leaf `STREAM.INFO` or
 `CONSUMER.INFO` answer, read through the leaf request builder on the same
 connection, is the state observer; the lifecycle and listing actions are the
 public administration client's. For AD7–AD12 the state observers are the public
 client's own reads — `getMessage`, `infoStream`, `infoConsumer` — and, for
-AD11, a raw `$JS.API.INFO` exchange through the bridge. A recognized API
-not-found from an observer proves absence; a transport failure, an undecodable
-reply or any other API error is a setup failure rather than an assertion.
+AD11, a raw `$JS.API.INFO` exchange through the bridge. AD13 and AD14 parse the
+broker's `-DV` trace and bind each connection's publications, reply inboxes,
+bodies, data-subject publications and `MAPPING` lines to the typed outcomes;
+because a domain-configured server also accepts `$JS.API` on its default
+account, those contracts bind the observed domain-prefixed wire subjects with a
+same-run default-prefix control. A recognized API not-found from an observer
+proves absence; a transport failure, an undecodable reply or any other API
+error is a setup failure rather than an assertion.
 
 | scenario | driver | what a passing run shows |
 | --- | --- | --- |
@@ -205,6 +236,8 @@ reply or any other API error is a setup failure rather than an assertion.
 | AD10, purge by subject filter | `JetStreamAdminAD10Contract.lean` | after creating `AD10_STREAM` and storing four messages on `ad10.orders.created`, `ad10.orders.updated` and `ad10.other`, `purgeStream` with `filter := some "ad10.orders.>"` returns `success: true` and `purged: 3`, leaving the `ad10.other` message readable and the three matching sequences as typed 404/10037, with `infoStream` reporting one message |
 | AD11, account info and limits | `JetStreamAdminAD11Contract.lean` | against the AD11-only broker config with `APP` account limits and `no_auth_user: app`, after creating one stream and one consumer, `accountInfo` binds all eight configured limits (`max_memory` 32000000, `max_storage` 96000000, `max_streams` 7, `max_consumers` 9, `max_ack_pending` 11, `memory_max_stream_bytes` 16000000, `storage_max_stream_bytes` 48000000, `max_bytes_required` true), usage `streams: 1` and `consumers: 1`, `domain: none`, `api.level >= 1`, `api.total >= 2`, `api.errors: 0` and `api.inflight: none`; `accountLimits` equals `info.limits`; a raw same-run `$JS.API.INFO` exchange agrees |
 | AD12, consumer pause and resume | `JetStreamAdminAD12Contract.lean` | with a durable explicit-ack pull consumer and three stored messages, `infoConsumer` before pausing binds `num_pending: 3`, zero ack-pending, redelivered, waiting, delivered and ack-floor fields, `paused: false` and `pause_remaining: none`; `pauseConsumer` with the fixed timestamp `2099-01-01T00:00:00Z` returns `paused: true`, that exact `pause_until` and a positive `pause_remaining`, and `infoConsumer` while paused reports `paused: true`, a positive `pause_remaining` and `num_pending: 3`; `resumeConsumer` returns `paused: false`, `pause_until: "0001-01-01T00:00:00Z"` and `pause_remaining: none`; the post-resume view is unpaused with the pending and stored counts preserved; pausing a missing consumer returns the typed 404/10014 `consumer not found` |
+| AD13, domain API prefix | `JetStreamAdminAD13Contract.lean` | against a broker configured `jetstream { domain: AD13DOM }` with `-DV`, a client configured with `$JS.AD13DOM.API` runs all eighteen administration operations, two acknowledged publishes, direct get through `Api.Direct` and paged listings (1025 streams/consumers); typed results bind the stream, consumer, account `domain: AD13DOM`, stored payloads and headers, while the trace binds exact configured `$JS.AD13DOM.API...` subjects, bodies, the server's mapping lines and unprefixed data-subject publications and payloads; a same-run default-prefix control on its own connection sends exact `$JS.API...` subjects with unchanged payloads |
+| AD14, mapped and imported prefix | `JetStreamAdminAD14Contract.lean` | against a static explicit-accounts `SYS`/`A`/`B` broker with `-DV` (account A mapping `$JS.MINE.API.>` to `$JS.API.>` and importing B's `$JS.API.>` service; B with `jetstream: enabled`), A's `$JS.MINE.API` client creates, inspects, publishes to and deletes `AD14_STREAM`/`AD14_CONSUMER`, each request traced and server-mapped to `$JS.API...`; B at default `$JS.API` observes the same stream, metadata and exact payload/header bytes and reads the stored message; an unmapped `$JS.OTHER.API` control returns `.error (.request .noResponders)` without changing B; A's connection has no direct `$JS.API` publication and data publishes stay on unprefixed `ad14.msg` |
 
 The contract documents behind the scenarios are in `tests/`; each driver
 compares parsed values — typed constructors and their fields, or parsed JSON
@@ -225,10 +258,12 @@ tokens.
   decoders.
 - `../../Nats/JetStream/Get.lean` for the `STREAM.MSG.GET` selector, request
   body and typed response that `getMessage` uses.
+- `../../Nats/JetStream/ApiPrefix.lean` for the checked API root, domain and
+  custom-prefix constructors.
 - `../../Nats/JetStream/Config/Stream.lean` and
   `../../Nats/JetStream/Config/Consumer.lean` for the configuration records and
   their JSON instances.
-- `tests/` for the AD1–AD12 contract documents
+- `tests/` for the AD1–AD14 contract documents
   (`AD1-jetstream-admin-stream-lifecycle.contract.md`,
   `AD2-jetstream-admin-consumer-lifecycle.contract.md`,
   `AD3-jetstream-admin-list-and-names.contract.md`,
@@ -239,6 +274,8 @@ tokens.
   `AD8-jetstream-admin-message-delete.contract.md`,
   `AD9-jetstream-admin-stream-purge.contract.md`,
   `AD10-jetstream-admin-purge-filter.contract.md`,
-  `AD11-jetstream-admin-account-info-limits.contract.md` and
-  `AD12-jetstream-admin-consumer-pause.contract.md`), and
+  `AD11-jetstream-admin-account-info-limits.contract.md`,
+  `AD12-jetstream-admin-consumer-pause.contract.md`,
+  `AD13-jetstream-admin-domain-api-prefix.contract.md` and
+  `AD14-jetstream-admin-account-prefix-remap.contract.md`), and
   `JetStreamAdminSupport.lean` for the LeanIn host and its `withClient` helper.

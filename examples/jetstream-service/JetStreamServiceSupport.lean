@@ -208,9 +208,11 @@ def exchange (client : Client) (subject : String) (body : Json) (timeoutMs : Nat
 `STREAM.INFO` decides: a stream description means the stream is already there
 and nothing is written, and only the server's 404 creates it.  A repeated run
 therefore reuses the stream instead of deleting state. -/
-def ensureStream (client : Client) : IO (Except String Unit) := do
+def ensureStream (client : Client)
+    (apiPrefix : Nats.JetStream.ApiPrefix := .default) :
+    IO (Except String Unit) := do
   let request ←
-    match Api.Stream.InfoRequest.make? "SERVICE" none with
+    match Api.Stream.InfoRequest.make? "SERVICE" none apiPrefix with
     | .ok request => pure request
     | .error message => return .error message
   match ← exchange client request.subject (Api.Stream.InfoRequest.body request) 5000 with
@@ -223,7 +225,7 @@ def ensureStream (client : Client) : IO (Except String Unit) := do
       if apiError.code != 404 then
         return .error s!"the SERVICE stream info failed: {describe apiError}"
       let create ←
-        match Api.Stream.CreateRequest.make? "SERVICE" serviceStream with
+        match Api.Stream.CreateRequest.make? "SERVICE" serviceStream apiPrefix with
         | .ok create => pure create
         | .error message => return .error message
       match ← exchange client create.subject (Api.Stream.CreateRequest.body create) 5000 with
@@ -242,9 +244,11 @@ As with the stream, `CONSUMER.INFO` decides and a 404 is the only case that
 creates, so the consumer's delivery position survives a restart of the
 service. -/
 private def ensureConsumerNamed (client : Client) (name : String)
-    (config : ConsumerConfig) : IO (Except String Unit) := do
+    (config : ConsumerConfig)
+    (apiPrefix : Nats.JetStream.ApiPrefix := .default) :
+    IO (Except String Unit) := do
   let request ←
-    match Api.Consumer.InfoRequest.make? serviceStreamName name with
+    match Api.Consumer.InfoRequest.make? serviceStreamName name apiPrefix with
     | .ok request => pure request
     | .error message => return .error message
   match ← exchange client request.subject (Api.Consumer.InfoRequest.body request) 5000 with
@@ -259,7 +263,7 @@ private def ensureConsumerNamed (client : Client) (name : String)
         return .error s!"the {name} consumer info failed: {describe apiError}"
       let create ←
         match Api.Consumer.CreateRequest.make? serviceStreamName name serviceStreamName
-          config with
+          config apiPrefix with
         | .ok create => pure create
         | .error message => return .error message
       match ← exchange client create.subject (Api.Consumer.CreateRequest.body create) 5000 with
@@ -273,12 +277,16 @@ private def ensureConsumerNamed (client : Client) (name : String)
           return .error s!"could not create the {name} consumer: {describe createError}"
 
 /-- Ensure the durable push consumer `push-worker` exists. -/
-def ensurePushConsumer (client : Client) : IO (Except String Unit) :=
-  ensureConsumerNamed client "push-worker" pushConsumer
+def ensurePushConsumer (client : Client)
+    (apiPrefix : Nats.JetStream.ApiPrefix := .default) :
+    IO (Except String Unit) :=
+  ensureConsumerNamed client "push-worker" pushConsumer apiPrefix
 
 /-- Ensure the durable pull consumer `pull-worker` exists. -/
-def ensurePullConsumer (client : Client) : IO (Except String Unit) :=
-  ensureConsumerNamed client pullConsumerName pullConsumer
+def ensurePullConsumer (client : Client)
+    (apiPrefix : Nats.JetStream.ApiPrefix := .default) :
+    IO (Except String Unit) :=
+  ensureConsumerNamed client pullConsumerName pullConsumer apiPrefix
 
 /-- The work subject a delivery mode names, or `none` for a mode this example
 does not serve.  The two consumers' filters are these two subjects, so the

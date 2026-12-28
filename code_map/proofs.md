@@ -688,9 +688,9 @@ and the suite is one entry point over one harness. `NatsTest/Main.lean:8-18` imp
 the ten check groups — wire, `INFO`, auth, the machine, the cluster pool, the client
 model, JetStream, the JWT handshake and the service model — and
 `NatsTest/Main.lean:23-34` runs them.
-`NatsTest.JetStream` imports twenty-two check modules — twenty-one that run and
-the compile-only umbrella (`NatsTest/JetStream.lean:7-28`) — and its `run` calls
-each run module's checks (`:33-57`); the client model is six modules under
+`NatsTest.JetStream` imports twenty-three check modules — twenty-two that run and
+the compile-only umbrella (`NatsTest/JetStream.lean:7-29`) — and its `run` calls
+each run module's checks (`:34-60`); the client model is six modules under
 `NatsTest.Client`.
 
 ## The fixed `INFO` object and the credentials payload (C35–C36)

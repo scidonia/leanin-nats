@@ -1,6 +1,7 @@
 /-
-  The stream administration exchanges: the `$JS.API.STREAM` request subjects,
-  their request bodies and the typed responses.
+  The stream administration exchanges: the stream administration request
+  subjects (by default `$JS.API.STREAM`, or the same routes under a configured
+  `ApiPrefix`), their request bodies and the typed responses.
 
   A stream name is the final token of every administration subject that
   addresses one stream, and a name that is not a single subject token would
@@ -49,6 +50,7 @@
 -/
 import Lean.Data.Json
 import Nats.Subject
+import Nats.JetStream.ApiPrefix
 import Nats.JetStream.Api.Error
 import Nats.JetStream.Config.Stream
 
@@ -63,50 +65,61 @@ open Lean
 
 namespace StreamSubject
 
-/-- The subject prefix every stream administration operation shares. -/
-private def subjectPrefix : String := "$JS.API.STREAM"
-
-/-- Build an administration subject with the stream name as its final token.
+/-- Build an administration subject under `apiPrefix` with the stream name as
+its final token.
 
 A name that is not a single subject token is refused: an empty name, a name
 carrying a period or a space, and a wildcard would each change what the subject
 means, and the server would route or refuse it rather than address the stream. -/
-private def subject? (operation : String) (stream : String) : Except String String :=
+private def subject? (operation : String) (stream : String)
+    (apiPrefix : ApiPrefix := .default) : Except String String :=
   if isToken stream then
-    pure s!"{subjectPrefix}.{operation}.{stream}"
+    pure (apiPrefix.subject s!"STREAM.{operation}.{stream}")
   else
     throw s!"{stream} is not a stream name: a stream name is a single nonempty subject token"
 
-/-- The `$JS.API.STREAM.CREATE.{stream}` subject. -/
-def create? (stream : String) : Except String String :=
-  subject? "CREATE" stream
+/-- The `$JS.API.STREAM.CREATE.{stream}` subject by default, or the same route
+under `apiPrefix`. -/
+def create? (stream : String) (apiPrefix : ApiPrefix := .default) :
+    Except String String :=
+  subject? "CREATE" stream apiPrefix
 
-/-- The `$JS.API.STREAM.INFO.{stream}` subject. -/
-def info? (stream : String) : Except String String :=
-  subject? "INFO" stream
+/-- The `$JS.API.STREAM.INFO.{stream}` subject by default, or the same route
+under `apiPrefix`. -/
+def info? (stream : String) (apiPrefix : ApiPrefix := .default) :
+    Except String String :=
+  subject? "INFO" stream apiPrefix
 
-/-- The `$JS.API.STREAM.DELETE.{stream}` subject. -/
-def delete? (stream : String) : Except String String :=
-  subject? "DELETE" stream
+/-- The `$JS.API.STREAM.DELETE.{stream}` subject by default, or the same route
+under `apiPrefix`. -/
+def delete? (stream : String) (apiPrefix : ApiPrefix := .default) :
+    Except String String :=
+  subject? "DELETE" stream apiPrefix
 
-/-- The `$JS.API.STREAM.UPDATE.{stream}` subject. -/
-def update? (stream : String) : Except String String :=
-  subject? "UPDATE" stream
+/-- The `$JS.API.STREAM.UPDATE.{stream}` subject by default, or the same route
+under `apiPrefix`. -/
+def update? (stream : String) (apiPrefix : ApiPrefix := .default) :
+    Except String String :=
+  subject? "UPDATE" stream apiPrefix
 
-/-- The `$JS.API.STREAM.PURGE.{stream}` subject. -/
-def purge? (stream : String) : Except String String :=
-  subject? "PURGE" stream
+/-- The `$JS.API.STREAM.PURGE.{stream}` subject by default, or the same route
+under `apiPrefix`. -/
+def purge? (stream : String) (apiPrefix : ApiPrefix := .default) :
+    Except String String :=
+  subject? "PURGE" stream apiPrefix
 
-/-- The account-wide `$JS.API.STREAM.LIST` subject.  It has no stream token and
-cannot fail, but returns the same `Except` shape as the stream-addressed
-constructors so a caller builds every subject the same way. -/
-def list? : Except String String :=
-  pure s!"{subjectPrefix}.LIST"
+/-- The account-wide `$JS.API.STREAM.LIST` subject by default, or the same
+route under `apiPrefix`.  It has no stream token and cannot fail, but returns
+the same `Except` shape as the stream-addressed constructors so a caller builds
+every subject the same way. -/
+def list? (apiPrefix : ApiPrefix := .default) : Except String String :=
+  pure (apiPrefix.subject "STREAM.LIST")
 
-/-- The account-wide `$JS.API.STREAM.NAMES` subject.  It has no stream token
-and cannot fail; it returns the same `Except` shape as the other constructors. -/
-def names? : Except String String :=
-  pure s!"{subjectPrefix}.NAMES"
+/-- The account-wide `$JS.API.STREAM.NAMES` subject by default, or the same
+route under `apiPrefix`.  It has no stream token and cannot fail; it returns
+the same `Except` shape as the other constructors. -/
+def names? (apiPrefix : ApiPrefix := .default) : Except String String :=
+  pure (apiPrefix.subject "STREAM.NAMES")
 
 end StreamSubject
 
@@ -154,7 +167,8 @@ server applies.
 `make?` is the checked constructor: it refuses a stream name that is not a
 single subject token and a configuration whose `name` names another stream. -/
 structure CreateRequest where
-  /-- `$JS.API.STREAM.CREATE.{stream}`. -/
+  /-- `$JS.API.STREAM.CREATE.{stream}` by default, or under the configured API
+  prefix. -/
   subject : String
   /-- The stream configuration; its `name` is the subject's stream. -/
   config : StreamConfig
@@ -162,10 +176,11 @@ structure CreateRequest where
 
 namespace CreateRequest
 
-/-- Build a create request for `stream`, refusing a name that is not a single
-subject token and a configuration naming another stream. -/
-def make? (stream : String) (config : StreamConfig) : Except String CreateRequest := do
-  let subject ← StreamSubject.create? stream
+/-- Build a create request for `stream` under `apiPrefix`, refusing a name that
+is not a single subject token and a configuration naming another stream. -/
+def make? (stream : String) (config : StreamConfig)
+    (apiPrefix : ApiPrefix := .default) : Except String CreateRequest := do
+  let subject ← StreamSubject.create? stream apiPrefix
   if config.name != stream then
     throw s!"a create request for stream {stream} carries a configuration naming {config.name}"
   pure { subject, config }
@@ -187,7 +202,8 @@ transform, the seal and deny flags, alternates, and other members added by
 newer servers — is not sent and is not preserved by an update built here.  The
 server applies the submitted configuration as the stream's configuration. -/
 structure UpdateRequest where
-  /-- `$JS.API.STREAM.UPDATE.{stream}`. -/
+  /-- `$JS.API.STREAM.UPDATE.{stream}` by default, or under the configured API
+  prefix. -/
   subject : String
   /-- The complete stream configuration; its `name` is the subject's stream. -/
   config : StreamConfig
@@ -195,10 +211,11 @@ structure UpdateRequest where
 
 namespace UpdateRequest
 
-/-- Build an update request for `stream`, refusing a name that is not a single
-subject token and a configuration naming another stream. -/
-def make? (stream : String) (config : StreamConfig) : Except String UpdateRequest := do
-  let subject ← StreamSubject.update? stream
+/-- Build an update request for `stream` under `apiPrefix`, refusing a name that
+is not a single subject token and a configuration naming another stream. -/
+def make? (stream : String) (config : StreamConfig)
+    (apiPrefix : ApiPrefix := .default) : Except String UpdateRequest := do
+  let subject ← StreamSubject.update? stream apiPrefix
   if config.name != stream then
     throw s!"an update request for stream {stream} carries a configuration naming {config.name}"
   pure { subject, config }
@@ -212,7 +229,8 @@ end UpdateRequest
 /-- A `STREAM.INFO` exchange: the request subject and the optional request
 members. -/
 structure InfoRequest where
-  /-- `$JS.API.STREAM.INFO.{stream}`. -/
+  /-- `$JS.API.STREAM.INFO.{stream}` by default, or under the configured API
+  prefix. -/
   subject : String
   /-- The optional members, or none for a request that asks for the whole
   stream description. -/
@@ -221,10 +239,11 @@ structure InfoRequest where
 
 namespace InfoRequest
 
-/-- Build an info request for `stream`, refusing a name that is not a single
-subject token. -/
-def make? (stream : String) (options : Option StreamInfoRequest) : Except String InfoRequest := do
-  let subject ← StreamSubject.info? stream
+/-- Build an info request for `stream` under `apiPrefix`, refusing a name that
+is not a single subject token. -/
+def make? (stream : String) (options : Option StreamInfoRequest)
+    (apiPrefix : ApiPrefix := .default) : Except String InfoRequest := do
+  let subject ← StreamSubject.info? stream apiPrefix
   pure { subject, options }
 
 /-- The request body: the encoded options, or the empty object when the
@@ -253,7 +272,7 @@ private def pageBody (offset : Option Int) (subject_filter : Option String) : Js
 /-- A `STREAM.LIST` exchange: the account-wide request subject, the offset this
 page starts at, and the optional subject filter. -/
 structure ListRequest where
-  /-- `$JS.API.STREAM.LIST`. -/
+  /-- `$JS.API.STREAM.LIST` by default, or under the configured API prefix. -/
   subject : String
   /-- How many matching streams to skip before this page. -/
   offset : Option Int := none
@@ -264,11 +283,12 @@ structure ListRequest where
 
 namespace ListRequest
 
-/-- Build a stream-list request.  The subject is account-wide, so no stream
-name is checked. -/
-def make? (offset : Option Int) (subject_filter : Option String) :
+/-- Build a stream-list request under `apiPrefix`.  The subject is
+account-wide, so no stream name is checked. -/
+def make? (offset : Option Int) (subject_filter : Option String)
+    (apiPrefix : ApiPrefix := .default) :
     Except String ListRequest := do
-  let subject ← StreamSubject.list?
+  let subject ← StreamSubject.list? apiPrefix
   pure { subject, offset, subject_filter }
 
 /-- The request body: the present paging and filter members. -/
@@ -280,7 +300,7 @@ end ListRequest
 /-- A `STREAM.NAMES` exchange: the account-wide request subject, the offset
 this page starts at, and the optional subject filter. -/
 structure NamesRequest where
-  /-- `$JS.API.STREAM.NAMES`. -/
+  /-- `$JS.API.STREAM.NAMES` by default, or under the configured API prefix. -/
   subject : String
   /-- How many matching stream names to skip before this page. -/
   offset : Option Int := none
@@ -291,11 +311,12 @@ structure NamesRequest where
 
 namespace NamesRequest
 
-/-- Build a stream-names request.  The subject is account-wide, so no stream
-name is checked. -/
-def make? (offset : Option Int) (subject_filter : Option String) :
+/-- Build a stream-names request under `apiPrefix`.  The subject is
+account-wide, so no stream name is checked. -/
+def make? (offset : Option Int) (subject_filter : Option String)
+    (apiPrefix : ApiPrefix := .default) :
     Except String NamesRequest := do
-  let subject ← StreamSubject.names?
+  let subject ← StreamSubject.names? apiPrefix
   pure { subject, offset, subject_filter }
 
 /-- The request body: the present paging and filter members. -/
@@ -306,16 +327,18 @@ end NamesRequest
 
 /-- A `STREAM.DELETE` exchange: the request subject and an empty body. -/
 structure DeleteRequest where
-  /-- `$JS.API.STREAM.DELETE.{stream}`. -/
+  /-- `$JS.API.STREAM.DELETE.{stream}` by default, or under the configured API
+  prefix. -/
   subject : String
   deriving Repr, DecidableEq, BEq
 
 namespace DeleteRequest
 
-/-- Build a delete request for `stream`, refusing a name that is not a single
-subject token. -/
-def make? (stream : String) : Except String DeleteRequest := do
-  let subject ← StreamSubject.delete? stream
+/-- Build a delete request for `stream` under `apiPrefix`, refusing a name that
+is not a single subject token. -/
+def make? (stream : String) (apiPrefix : ApiPrefix := .default) :
+    Except String DeleteRequest := do
+  let subject ← StreamSubject.delete? stream apiPrefix
   pure { subject }
 
 /-- The request body: an empty object. -/
@@ -333,7 +356,8 @@ it is `none`, so a request with no options is the empty object the server reads
 as a full purge.  The server's `filter` restricts the removal, and the `seq`
 and `keep` bounds, to messages whose subjects match it. -/
 structure StreamPurgeRequest where
-  /-- `$JS.API.STREAM.PURGE.{stream}`. -/
+  /-- `$JS.API.STREAM.PURGE.{stream}` by default, or under the configured API
+  prefix. -/
   subject : String
   /-- Purge messages strictly below this stream sequence. -/
   seq : Option UInt64 := none
@@ -345,12 +369,13 @@ structure StreamPurgeRequest where
 
 namespace StreamPurgeRequest
 
-/-- Build a purge request for `stream`, refusing a name that is not a single
-subject token and a request that sets both `seq` and `keep`. -/
+/-- Build a purge request for `stream` under `apiPrefix`, refusing a name that
+is not a single subject token and a request that sets both `seq` and `keep`. -/
 def make? (stream : String) (seq : Option UInt64 := none)
-    (filter : Option String := none) (keep : Option UInt64 := none) :
+    (filter : Option String := none) (keep : Option UInt64 := none)
+    (apiPrefix : ApiPrefix := .default) :
     Except String StreamPurgeRequest := do
-  let subject ← StreamSubject.purge? stream
+  let subject ← StreamSubject.purge? stream apiPrefix
   if seq.isSome && keep.isSome then
     throw "a stream purge request cannot set both seq and keep: \
       the server refuses a request carrying both bounds"

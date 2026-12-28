@@ -1,6 +1,7 @@
 /-
-  The JetStream direct-get exchange: the `$JS.API.DIRECT.GET.{stream}` request
-  subject, the selector a request carries, its body, and the raw response
+  The JetStream direct-get exchange: the direct-get request subject (by
+  default `$JS.API.DIRECT.GET.{stream}`, or the same route under a configured
+  `ApiPrefix`), the selector a request carries, its body, and the raw response
   message a direct-enabled stream answers with.
 
   Direct get reads a stored message from a stream's storage layer without the
@@ -62,6 +63,7 @@
 -/
 import Lean.Data.Json
 import Nats.Subject
+import Nats.JetStream.ApiPrefix
 import Nats.Msg
 import Nats.Headers
 import Nats.Wire
@@ -78,15 +80,17 @@ open Nats.Wire
 
 namespace DirectSubject
 
-/-- The `$JS.API.DIRECT.GET.{stream}` subject.
+/-- The `$JS.API.DIRECT.GET.{stream}` subject by default, or the same route
+under `apiPrefix`.
 
 A stream name is the subject's final token; a name that is not a single
 subject token is refused rather than concatenated, because it would change the
 subject's token count or inject a wildcard.  The server's alternate
 `$JS.API.DIRECT.GET.{stream}.{last_by_subj}` form is not built here. -/
-def get? (stream : String) : Except String String :=
+def get? (stream : String) (apiPrefix : ApiPrefix := .default) :
+    Except String String :=
   if isToken stream then
-    pure s!"$JS.API.DIRECT.GET.{stream}"
+    pure (apiPrefix.subject s!"DIRECT.GET.{stream}")
   else
     throw s!"{stream} is not a stream name: a stream name is a single nonempty subject token"
 
@@ -148,7 +152,8 @@ end DirectGetSelector
 
 /-- A direct-get exchange: the request subject and the selector it carries. -/
 structure DirectGetRequest where
-  /-- `$JS.API.DIRECT.GET.{stream}`. -/
+  /-- `$JS.API.DIRECT.GET.{stream}` by default, or under the configured API
+  prefix. -/
   subject : String
   /-- How the stored message or messages are selected. -/
   selector : DirectGetSelector
@@ -156,11 +161,12 @@ structure DirectGetRequest where
 
 namespace DirectGetRequest
 
-/-- Build a direct-get request for `stream`, refusing a name that is not a
-single subject token and a selector the server refuses. -/
-def make? (stream : String) (selector : DirectGetSelector) :
+/-- Build a direct-get request for `stream` under `apiPrefix`, refusing a name
+that is not a single subject token and a selector the server refuses. -/
+def make? (stream : String) (selector : DirectGetSelector)
+    (apiPrefix : ApiPrefix := .default) :
     Except String DirectGetRequest := do
-  let subject ← DirectSubject.get? stream
+  let subject ← DirectSubject.get? stream apiPrefix
   let selector ← DirectGetSelector.validate? selector
   pure { subject, selector }
 

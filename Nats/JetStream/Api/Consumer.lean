@@ -1,6 +1,7 @@
 /-
-  The consumer administration exchanges: the `$JS.API.CONSUMER` request
-  subjects, their request bodies and the typed responses.
+  The consumer administration exchanges: the consumer administration request
+  subjects (by default `$JS.API.CONSUMER`, or the same routes under a
+  configured `ApiPrefix`), their request bodies and the typed responses.
 
   A consumer operation addresses two names, the stream it belongs to and the
   consumer's own name, and both are tokens of the administration subject.  A
@@ -51,6 +52,7 @@
 -/
 import Lean.Data.Json
 import Nats.Subject
+import Nats.JetStream.ApiPrefix
 import Nats.JetStream.Api.Error
 import Nats.JetStream.Config.Consumer
 
@@ -65,59 +67,69 @@ open Lean
 
 namespace ConsumerSubject
 
-/-- The subject prefix every consumer administration operation shares. -/
-private def subjectPrefix : String := "$JS.API.CONSUMER"
-
-/-- Build an administration subject with the stream and consumer names as its
-final two tokens.
+/-- Build an administration subject under `apiPrefix` with the stream and
+consumer names as its final two tokens.
 
 Neither name may be anything but a single subject token: an empty name, a name
 carrying a period or a space, and a wildcard would each change the token count
 or what the subject means, and the server would route or refuse it rather than
 address the consumer.  Both names are checked, so a valid stream cannot carry
 an invalid consumer into the subject. -/
-private def subject? (operation : String) (stream consumer : String) :
-    Except String String := do
+private def subject? (operation : String) (stream consumer : String)
+    (apiPrefix : ApiPrefix := .default) : Except String String := do
   if !isToken stream then
     throw s!"{stream} is not a stream name: a stream name is a single nonempty subject token"
   if !isToken consumer then
     throw s!"{consumer} is not a consumer name: a consumer name is a single nonempty subject token"
-  pure s!"{subjectPrefix}.{operation}.{stream}.{consumer}"
+  pure (apiPrefix.subject s!"CONSUMER.{operation}.{stream}.{consumer}")
 
-/-- The `$JS.API.CONSUMER.CREATE.{stream}.{consumer}` subject. -/
-def create? (stream consumer : String) : Except String String :=
-  subject? "CREATE" stream consumer
+/-- The `$JS.API.CONSUMER.CREATE.{stream}.{consumer}` subject by default, or
+the same route under `apiPrefix`. -/
+def create? (stream consumer : String) (apiPrefix : ApiPrefix := .default) :
+    Except String String :=
+  subject? "CREATE" stream consumer apiPrefix
 
-/-- The `$JS.API.CONSUMER.INFO.{stream}.{consumer}` subject. -/
-def info? (stream consumer : String) : Except String String :=
-  subject? "INFO" stream consumer
+/-- The `$JS.API.CONSUMER.INFO.{stream}.{consumer}` subject by default, or the
+same route under `apiPrefix`. -/
+def info? (stream consumer : String) (apiPrefix : ApiPrefix := .default) :
+    Except String String :=
+  subject? "INFO" stream consumer apiPrefix
 
-/-- The `$JS.API.CONSUMER.DELETE.{stream}.{consumer}` subject. -/
-def delete? (stream consumer : String) : Except String String :=
-  subject? "DELETE" stream consumer
+/-- The `$JS.API.CONSUMER.DELETE.{stream}.{consumer}` subject by default, or
+the same route under `apiPrefix`. -/
+def delete? (stream consumer : String) (apiPrefix : ApiPrefix := .default) :
+    Except String String :=
+  subject? "DELETE" stream consumer apiPrefix
 
-/-- The `$JS.API.CONSUMER.PAUSE.{stream}.{consumer}` subject. -/
-def pause? (stream consumer : String) : Except String String :=
-  subject? "PAUSE" stream consumer
+/-- The `$JS.API.CONSUMER.PAUSE.{stream}.{consumer}` subject by default, or
+the same route under `apiPrefix`. -/
+def pause? (stream consumer : String) (apiPrefix : ApiPrefix := .default) :
+    Except String String :=
+  subject? "PAUSE" stream consumer apiPrefix
 
-/-- Build a consumer-listing subject whose final token is the stream, not a
-consumer name.
+/-- Build a consumer-listing subject under `apiPrefix` whose final token is the
+stream, not a consumer name.
 
 The stream is checked exactly as it is for the consumer-addressed subjects; a
 stream name that is not a single subject token would build a subject the
 server would route elsewhere. -/
-private def streamSubject? (operation stream : String) : Except String String := do
+private def streamSubject? (operation stream : String)
+    (apiPrefix : ApiPrefix := .default) : Except String String := do
   if !isToken stream then
     throw s!"{stream} is not a stream name: a stream name is a single nonempty subject token"
-  pure s!"{subjectPrefix}.{operation}.{stream}"
+  pure (apiPrefix.subject s!"CONSUMER.{operation}.{stream}")
 
-/-- The `$JS.API.CONSUMER.LIST.{stream}` subject. -/
-def list? (stream : String) : Except String String :=
-  streamSubject? "LIST" stream
+/-- The `$JS.API.CONSUMER.LIST.{stream}` subject by default, or the same route
+under `apiPrefix`. -/
+def list? (stream : String) (apiPrefix : ApiPrefix := .default) :
+    Except String String :=
+  streamSubject? "LIST" stream apiPrefix
 
-/-- The `$JS.API.CONSUMER.NAMES.{stream}` subject. -/
-def names? (stream : String) : Except String String :=
-  streamSubject? "NAMES" stream
+/-- The `$JS.API.CONSUMER.NAMES.{stream}` subject by default, or the same route
+under `apiPrefix`. -/
+def names? (stream : String) (apiPrefix : ApiPrefix := .default) :
+    Except String String :=
+  streamSubject? "NAMES" stream apiPrefix
 
 end ConsumerSubject
 
@@ -136,7 +148,8 @@ stream.  A configuration that names its consumer must name the subject's
 consumer; a configuration whose two name members disagree is already refused
 by the configuration decoder, so it is not checked a second time here. -/
 structure CreateRequest where
-  /-- `$JS.API.CONSUMER.CREATE.{stream}.{consumer}`. -/
+  /-- `$JS.API.CONSUMER.CREATE.{stream}.{consumer}` by default, or under the
+  configured API prefix. -/
   subject : String
   /-- The stream the body names; it equals the subject's stream. -/
   stream_name : String
@@ -167,9 +180,10 @@ naming another stream than the subject's, and a configuration whose `name` or
 `durable_name` names another consumer than the subject's.  Callers normally
 pass the subject's stream as `streamName`; the parameter exists because the
 body carries the name itself and the server checks it. -/
-def make? (stream consumer streamName : String) (config : ConsumerConfig) :
+def make? (stream consumer streamName : String) (config : ConsumerConfig)
+    (apiPrefix : ApiPrefix := .default) :
     Except String CreateRequest := do
-  let subject ← ConsumerSubject.create? stream consumer
+  let subject ← ConsumerSubject.create? stream consumer apiPrefix
   if streamName != stream then
     throw s!"a create request for stream {stream} carries stream_name \
       {reprStr streamName}"
@@ -189,16 +203,18 @@ end CreateRequest
 
 /-- A `CONSUMER.INFO` exchange: the request subject and an empty body. -/
 structure InfoRequest where
-  /-- `$JS.API.CONSUMER.INFO.{stream}.{consumer}`. -/
+  /-- `$JS.API.CONSUMER.INFO.{stream}.{consumer}` by default, or under the
+  configured API prefix. -/
   subject : String
   deriving Repr, DecidableEq, BEq
 
 namespace InfoRequest
 
-/-- Build an info request for `consumer` on `stream`, refusing a name that is
-not a single subject token. -/
-def make? (stream consumer : String) : Except String InfoRequest := do
-  let subject ← ConsumerSubject.info? stream consumer
+/-- Build an info request for `consumer` on `stream` under `apiPrefix`,
+refusing a name that is not a single subject token. -/
+def make? (stream consumer : String) (apiPrefix : ApiPrefix := .default) :
+    Except String InfoRequest := do
+  let subject ← ConsumerSubject.info? stream consumer apiPrefix
   pure { subject }
 
 /-- The request body: an empty object. -/
@@ -217,7 +233,8 @@ private def pageBody (offset : Option Int) : Json :=
 /-- A `CONSUMER.LIST` exchange: the stream-addressed request subject and the
 offset this page starts at.  Consumer listing has no subject filter. -/
 structure ListRequest where
-  /-- `$JS.API.CONSUMER.LIST.{stream}`. -/
+  /-- `$JS.API.CONSUMER.LIST.{stream}` by default, or under the configured API
+  prefix. -/
   subject : String
   /-- How many matching consumers to skip before this page. -/
   offset : Option Int := none
@@ -225,10 +242,11 @@ structure ListRequest where
 
 namespace ListRequest
 
-/-- Build a consumer-list request for `stream`, refusing a stream name that is
-not a single subject token. -/
-def make? (stream : String) (offset : Option Int) : Except String ListRequest := do
-  let subject ← ConsumerSubject.list? stream
+/-- Build a consumer-list request for `stream` under `apiPrefix`, refusing a
+stream name that is not a single subject token. -/
+def make? (stream : String) (offset : Option Int)
+    (apiPrefix : ApiPrefix := .default) : Except String ListRequest := do
+  let subject ← ConsumerSubject.list? stream apiPrefix
   pure { subject, offset }
 
 /-- The request body: the present paging offset. -/
@@ -240,7 +258,8 @@ end ListRequest
 /-- A `CONSUMER.NAMES` exchange: the stream-addressed request subject and the
 offset this page starts at.  Consumer names have no subject filter. -/
 structure NamesRequest where
-  /-- `$JS.API.CONSUMER.NAMES.{stream}`. -/
+  /-- `$JS.API.CONSUMER.NAMES.{stream}` by default, or under the configured API
+  prefix. -/
   subject : String
   /-- How many matching consumer names to skip before this page. -/
   offset : Option Int := none
@@ -248,10 +267,11 @@ structure NamesRequest where
 
 namespace NamesRequest
 
-/-- Build a consumer-names request for `stream`, refusing a stream name that is
-not a single subject token. -/
-def make? (stream : String) (offset : Option Int) : Except String NamesRequest := do
-  let subject ← ConsumerSubject.names? stream
+/-- Build a consumer-names request for `stream` under `apiPrefix`, refusing a
+stream name that is not a single subject token. -/
+def make? (stream : String) (offset : Option Int)
+    (apiPrefix : ApiPrefix := .default) : Except String NamesRequest := do
+  let subject ← ConsumerSubject.names? stream apiPrefix
   pure { subject, offset }
 
 /-- The request body: the present paging offset. -/
@@ -262,16 +282,18 @@ end NamesRequest
 
 /-- A `CONSUMER.DELETE` exchange: the request subject and an empty body. -/
 structure DeleteRequest where
-  /-- `$JS.API.CONSUMER.DELETE.{stream}.{consumer}`. -/
+  /-- `$JS.API.CONSUMER.DELETE.{stream}.{consumer}` by default, or under the
+  configured API prefix. -/
   subject : String
   deriving Repr, DecidableEq, BEq
 
 namespace DeleteRequest
 
-/-- Build a delete request for `consumer` on `stream`, refusing a name that is
-not a single subject token. -/
-def make? (stream consumer : String) : Except String DeleteRequest := do
-  let subject ← ConsumerSubject.delete? stream consumer
+/-- Build a delete request for `consumer` on `stream` under `apiPrefix`,
+refusing a name that is not a single subject token. -/
+def make? (stream consumer : String) (apiPrefix : ApiPrefix := .default) :
+    Except String DeleteRequest := do
+  let subject ← ConsumerSubject.delete? stream consumer apiPrefix
   pure { subject }
 
 /-- The request body: an empty object. -/
@@ -286,7 +308,8 @@ An absent `pause_until` is the resume request the server accepts as the empty
 object; a present value is the RFC 3339 timestamp through which the consumer
 should stay paused. -/
 structure PauseRequest where
-  /-- `$JS.API.CONSUMER.PAUSE.{stream}.{consumer}`. -/
+  /-- `$JS.API.CONSUMER.PAUSE.{stream}.{consumer}` by default, or under the
+  configured API prefix. -/
   subject : String
   /-- The RFC 3339 timestamp to pause until; absent means resume. -/
   pause_until : Option String := none
@@ -294,11 +317,13 @@ structure PauseRequest where
 
 namespace PauseRequest
 
-/-- Build a pause request for `consumer` on `stream`, refusing a name that is
-not a single subject token.  An absent `pauseUntil` builds the resume request. -/
-def make? (stream consumer : String) (pauseUntil : Option String := none) :
+/-- Build a pause request for `consumer` on `stream` under `apiPrefix`,
+refusing a name that is not a single subject token.  An absent `pauseUntil`
+builds the resume request. -/
+def make? (stream consumer : String) (pauseUntil : Option String := none)
+    (apiPrefix : ApiPrefix := .default) :
     Except String PauseRequest := do
-  let subject ← ConsumerSubject.pause? stream consumer
+  let subject ← ConsumerSubject.pause? stream consumer apiPrefix
   pure { subject, pause_until := pauseUntil }
 
 /-- The request body: `pause_until` as its JSON string when present, and the

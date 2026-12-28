@@ -16,11 +16,16 @@
 #   KV11               per-entry TTL readable then expiring to no-message; no-TTL control survives: JetStreamKvKV11Contract.lean
 #   KV12               pattern watches a.* and a.> deliver matching keys in stream order, exclude deeper/sibling keys: JetStreamKvKV12Contract.lean
 #   KV13               bucket purge returns stored count, erases markers, keeps stream/config/consumers: JetStreamKvKV13Contract.lean
+#   KV14               domain-configured bridge/KV client API and fetch prefix plus default fetch control: JetStreamKvKV14Contract.lean
 #
 # The broker is `nats-server -js` with a store directory under this run's
 # temporary directory, listening on a kernel-chosen loopback port.  The store
 # directory and the broker are both removed by the exit trap, so a run leaves
 # no process and no state behind.
+#
+# KV14 additionally runs its broker with `jetstream { domain: KV14DOM }` and
+# `-DV`, passing the broker log path in `NATS_JETSTREAM_KV_BROKER_LOG`; its
+# driver parses the protocol trace.  No other selector sets that variable.
 #
 # The example package is built first, including the selected native driver
 # target; the built binary runs from this directory and receives the broker's
@@ -30,7 +35,7 @@
 #
 # Run from the flake's shell:
 #
-#   nix develop -c bash examples/jetstream-kv/scripts/test.sh [KV2|KV3|KV4|KV5|KV6|KV7|KV8|KV9|KV10|KV11|KV12|KV13]
+#   nix develop -c bash examples/jetstream-kv/scripts/test.sh [KV2|KV3|KV4|KV5|KV6|KV7|KV8|KV9|KV10|KV11|KV12|KV13|KV14]
 set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -51,8 +56,9 @@ case "$selector" in
   KV11) driver="JetStreamKvKV11Contract.lean"; target="jetstream-kv-kv11-contract" ;;
   KV12) driver="JetStreamKvKV12Contract.lean"; target="jetstream-kv-kv12-contract" ;;
   KV13) driver="JetStreamKvKV13Contract.lean"; target="jetstream-kv-kv13-contract" ;;
+  KV14) driver="JetStreamKvKV14Contract.lean"; target="jetstream-kv-kv14-contract" ;;
   *)
-    echo "unknown scenario selector '$selector': expected KV1, KV2, KV3, KV4, KV5, KV6, KV7, KV8, KV9, KV10, KV11, KV12 or KV13" >&2
+    echo "unknown scenario selector '$selector': expected KV1, KV2, KV3, KV4, KV5, KV6, KV7, KV8, KV9, KV10, KV11, KV12, KV13 or KV14" >&2
     exit 2
     ;;
 esac
@@ -61,6 +67,15 @@ tmp="$(mktemp -d)"
 mkdir -p "$tmp/store"
 broker_pid=""
 port=""
+domain_broker=0
+if [[ "$selector" == "KV14" ]]; then
+  domain_broker=1
+  cat > "$tmp/domain.conf" <<'EOF'
+jetstream {
+  domain: KV14DOM
+}
+EOF
+fi
 
 cleanup() {
   if [[ -n "$broker_pid" ]] && kill -0 "$broker_pid" 2>/dev/null; then
@@ -81,8 +96,13 @@ echo "== $(nats-server --version)"
 lake build "$target"
 
 # `-p -1` lets the kernel choose a free port; the server reports it on its
-# readiness line, which is what this loop reads.
-nats-server -a 127.0.0.1 -p -1 -js -sd "$tmp/store" > "$tmp/broker.log" 2>&1 &
+# readiness line, which is what this loop reads.  KV14 configures a JetStream
+# domain and `-DV` adds the protocol trace its driver parses.
+if (( domain_broker )); then
+  nats-server -a 127.0.0.1 -p -1 -js -DV -sd "$tmp/store" -c "$tmp/domain.conf" > "$tmp/broker.log" 2>&1 &
+else
+  nats-server -a 127.0.0.1 -p -1 -js -sd "$tmp/store" > "$tmp/broker.log" 2>&1 &
+fi
 broker_pid=$!
 
 for _ in {1..200}; do
@@ -119,4 +139,9 @@ if [[ ! -f "$driver" ]]; then
   exit 1
 fi
 
-NATS_JETSTREAM_KV_PORT="$port" timeout 120 ".lake/build/bin/$target" "$port"
+if (( domain_broker )); then
+  NATS_JETSTREAM_KV_PORT="$port" NATS_JETSTREAM_KV_BROKER_LOG="$tmp/broker.log" \
+    timeout 120 ".lake/build/bin/$target" "$port"
+else
+  NATS_JETSTREAM_KV_PORT="$port" timeout 120 ".lake/build/bin/$target" "$port"
+fi

@@ -20,19 +20,21 @@ HTTP library, a TLS stream — and the core never imports them;
 six contract drivers and their default selectors, `packages/auth/scripts/test.sh`
 (pure and live), the auth-nkey pure checks, the auth-nkey flow contract, the
 auth-nkey live script, the echo and JetStream echo builds, the JetStream echo's
-three live scenarios (JE1–JE3), the JetStream KV example's thirteen contracts
-(KV1–KV13), the object example's thirteen (JO1, JO3–JO11 and JO13 against an
-isolated broker; JO2 over a caller-supplied fake; JO12's three broker cases —
+three live scenarios (JE1–JE3), the JetStream KV example's fourteen contracts
+(KV1–KV14; KV14 with a domain-configured broker), the object example's fourteen
+(JO1, JO3–JO11, JO13 and JO14 against an isolated broker, with JO14
+domain-configured; JO2 over a caller-supplied fake; JO12's three broker cases —
 missing-prefix refusal, stored-prefix-at-index-0 refusal with its index-1
 control, and the untouched-prefix control — and its two fake-`Broker` cases —
 unsupported-response refusal and listed-prefix control), the administration
-example's build and twelve contracts (AD1–AD12), the service example's build and
-eight live scenarios
-(JS1 push completion and acknowledgement, JS2 pull bounded window, JS3
-failed-handler redelivery, JS4 pull failure exit, JSB3 grouped non-explicit
-refusals, JSB4 ungrouped push `.none` dispatch and pull `.none` refusal, JSB5
-ungrouped push `.all` cumulative order and refusals, JSB6 `.working` exposure and
-refusal), the queue, push-window,
+example's build and fourteen contracts (AD1–AD14, including the
+domain-configured AD13 and the static explicit-accounts mapped/imported prefix
+AD14), the service example's build and nine live scenarios (JS1 push completion
+and acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4
+pull failure exit, JS5 domain-configured service setup and push/pull fetch
+route, JSB3 grouped non-explicit refusals, JSB4 ungrouped push `.none` dispatch
+and pull `.none` refusal, JSB5 ungrouped push `.all` cumulative order and
+refusals, JSB6 `.working` exposure and refusal), the queue, push-window,
 service-micro and dead-letter examples' builds, and their fourteen live steps —
 JQ1; PW1 and PW1-CAP; SM1–SM7; and JDP1–JDP4, whose selectors are `duplicate`,
 `dead-letter`, `eviction` and `policy-boundary`; JSB1 and JSB2 remain focused
@@ -244,7 +246,7 @@ into. When a package adds a dependency, that dependency belongs in the flake's
 check inputs and in that package's manifest, never in the core.
 
 `packages/transport-leanin` runs in that gate: `scripts/check.sh` builds its six contract drivers and runs a partial selector
-list (full list: `scripts/check.sh:85-136,324-351`); its TLS and `wss://`
+list (full list: `scripts/check.sh:86-137,335-367`); its TLS and `wss://`
 selectors (including `tls-mtls`, `tls-server-name`, `tls-insecure-refused`,
 `tls-facts`, `tls-reload`, `wss-server-name`, `wss-mtls`, `tls-required`,
 `connection-tls-facts`, `client-tls-config` and `client-wss-config`), the client
@@ -360,7 +362,7 @@ says which instrument produced it.
   and a transport would carry out.
 - `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure checks,
   flow contract and live script, the echo and JetStream example builds and their
-  contract steps — including the service example's JS1–JS4 and JSB3–JSB6 and the
+  contract steps — including the service example's JS1–JS5 and JSB3–JSB6 and the
   queue, push-window, service-micro and dead-letter examples' JQ1, PW1/PW1-CAP,
   SM1–SM7 and JDP1–JDP4 — are run by `scripts/check.sh`, as is the
   `leanin-nats-transport`
@@ -428,7 +430,7 @@ says which instrument produced it.
   `nats-test`. `scripts/check.sh` runs the core suite, the auth package checks,
   the auth-nkey pure checks, flow contract and live script, the echo and
   JetStream echo builds and the JetStream examples' contract steps (the service
-  example's build and JS1–JS4 and JSB3–JSB6, and the queue, push-window,
+  example's build and JS1–JS5 and JSB3–JSB6, and the queue, push-window,
   service-micro and dead-letter examples' builds and JQ1, PW1/PW1-CAP, SM1–SM7
   and JDP1–JDP4), and
   the LeanIn package's explicit contract drivers and default selectors; LeanIn's
@@ -442,7 +444,20 @@ says which instrument produced it.
   packages, example builds and the pure checks in a sandbox and prints `skipped`
   for each live step, while the live example scenarios run in the workspace gate
   (the check workflow runs it too).
-- The core suite has 622 checks, including the 19 header checks
+- **JetStream API addressing.** `Nats.JetStream.ApiPrefix` is the checked API
+  root (`default` `$JS.API`, `ofDomain?` `$JS.<domain>.API` for one subject
+  token, `ofPrefix?` for any dotted-token root); `Admin.Client`, `Kv.Client`,
+  `Object.Client` (and `Object.Client.create`) and the LeanIn `Client.Config`
+  carry `apiPrefix : ApiPrefix := .default`, and every API subject builder takes
+  an optional trailing `apiPrefix`. The LeanIn `Client.Config.apiPrefix` addresses
+  `CONSUMER.MSG.NEXT` fetch requests while the application `subjectPrefix` stays
+  application-only; KV `$KV...`/object `$O...` data subjects, payloads, headers
+  and acknowledgement parsing stay unchanged. Live domain/prefix evidence is
+  scoped to `nats-server` v2.15.3; the mapped-prefix scenario uses static
+  explicit accounts only (no operator-plane/JWT/resolver management), and
+  observed domain ACK replies parsed as the 9-token v1 form so no domain-token
+  ACK shape is claimed.
+- The core suite has 644 checks, including the 19 header checks
   (`NatsTest/Client/Headers.lean`) covering `HeaderBlock.fromPairs`, the
   exact-byte merge helpers and canonical encoding. The transport package's
   `connection-handle`, `client-handle` and `service-handle` selectors run in

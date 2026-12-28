@@ -7,6 +7,7 @@
 #   JS2                JetStreamServiceJS2Contract.lean
 #   JS3                JetStreamServiceJS3Contract.lean
 #   JS4                JetStreamServiceJS4Contract.lean
+#   JS5                JetStreamServiceJS5Contract.lean (built executable)
 #   JSB1               JetStreamServiceBindingContract.lean (built executable)
 #   JSB2               JetStreamServicePushWindowContract.lean (built executable)
 #   JSB3               JetStreamServiceGroupedPolicyContract.lean (built executable)
@@ -38,15 +39,20 @@
 # broker's process id in `NATS_JETSTREAM_SERVICE_BROKER_PID`; no other selector
 # receives it.
 #
-# JSB1's, JSB2's, JSB3's, JSB4's, JSB5's and JSB6's drivers are non-default `lean_exe` targets,
-# because they import the service binding module that none of the default
-# targets build.  Each selector builds its target and runs it with the broker's
-# port as its first argument and the same environment variables; the driver
-# parses the trace, so the broker runs with `-DV`.
+# JS5 additionally configures the broker with `jetstream { domain: JS5DOM }`
+# and parses its `-DV` trace to bind the domain-prefixed API and fetch requests
+# and the same-run default-prefix fetch control.  Its driver is a non-default
+# `lean_exe` target built and run by name.
+#
+# JSB1's, JSB2's, JSB3's, JSB4's, JSB5's and JSB6's drivers are non-default
+# `lean_exe` targets, because they import the service binding module that none
+# of the default targets build.  Each selector builds its target and runs it
+# with the broker's port as its first argument and the same environment
+# variables; the driver parses the trace, so the broker runs with `-DV`.
 #
 # Run from the flake's shell:
 #
-#   nix develop -c bash examples/jetstream-service/scripts/test.sh [JS2|JS3|JS4|JSB1|JSB2|JSB3|JSB4|JSB5|JSB6]
+#   nix develop -c bash examples/jetstream-service/scripts/test.sh [JS2|JS3|JS4|JS5|JSB1|JSB2|JSB3|JSB4|JSB5|JSB6]
 set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -57,6 +63,7 @@ extra_target=""
 exe_target=""
 exe_name=""
 broker_pid_env=0
+domain_broker=0
 case "$selector" in
   JS1)
     driver="JetStreamServiceJS1Contract.lean"
@@ -81,6 +88,13 @@ case "$selector" in
     driver="JetStreamServiceJS4Contract.lean"
     trace=0
     broker_pid_env=1
+    ;;
+  JS5)
+    driver="JetStreamServiceJS5Contract.lean"
+    trace=1
+    domain_broker=1
+    exe_target="jetstream-service-js5-contract"
+    exe_name="jetstream-service-js5-contract"
     ;;
   JSB1)
     driver="JetStreamServiceBindingContract.lean"
@@ -119,7 +133,7 @@ case "$selector" in
     exe_name="jetstream-service-working-contract"
     ;;
   *)
-    echo "unknown scenario selector '$selector': expected JS2, JS3, JS4, JSB1, JSB2, JSB3, JSB4, JSB5, JSB6, or no argument for JS1" >&2
+    echo "unknown scenario selector '$selector': expected JS2, JS3, JS4, JS5, JSB1, JSB2, JSB3, JSB4, JSB5, JSB6, or no argument for JS1" >&2
     exit 2
     ;;
 esac
@@ -128,6 +142,13 @@ tmp="$(mktemp -d)"
 mkdir -p "$tmp/store"
 broker_pid=""
 port=""
+if (( domain_broker )); then
+  cat > "$tmp/domain.conf" <<'EOF'
+jetstream {
+  domain: JS5DOM
+}
+EOF
+fi
 
 cleanup() {
   if [[ -n "$broker_pid" ]] && kill -0 "$broker_pid" 2>/dev/null; then
@@ -161,9 +182,16 @@ fi
 
 # `-p -1` lets the kernel choose a free port; the server reports it on its
 # readiness line, which is what this loop reads.  `-DV` adds the protocol trace
-# a scenario driver parses; it changes no broker behaviour.
+# a scenario driver parses; it changes no broker behaviour.  JS5 also supplies
+# its domain configuration file.
 if (( trace )); then
-  nats-server -a 127.0.0.1 -p -1 -js -DV -sd "$tmp/store" > "$tmp/broker.log" 2>&1 &
+  if (( domain_broker )); then
+    nats-server -a 127.0.0.1 -p -1 -js -DV -sd "$tmp/store" -c "$tmp/domain.conf" > "$tmp/broker.log" 2>&1 &
+  else
+    nats-server -a 127.0.0.1 -p -1 -js -DV -sd "$tmp/store" > "$tmp/broker.log" 2>&1 &
+  fi
+elif (( domain_broker )); then
+  nats-server -a 127.0.0.1 -p -1 -js -sd "$tmp/store" -c "$tmp/domain.conf" > "$tmp/broker.log" 2>&1 &
 else
   nats-server -a 127.0.0.1 -p -1 -js -sd "$tmp/store" > "$tmp/broker.log" 2>&1 &
 fi

@@ -6,7 +6,9 @@ protocol, the client model, the service model — a contract, a handler whose
 the bytes) together with the proof that it keeps the contract, and the pure
 responder session that holds the accepted work and emits the publish effect for
 that response, which the runtime carries to the network — the JetStream layer
-with its exchange values, pure delivery engine and submit model, stream,
+with the checked API root `Nats.JetStream.ApiPrefix` (default `$JS.API`,
+domain `$JS.<domain>.API` or any dotted-token imported/remapped prefix), its
+exchange values, pure delivery engine and submit model, stream,
 consumer, message and account administration models, message-get, key-value,
 object-store and transport-neutral clients,
 its pull request model and batch receive machine, its transport-neutral `Runtime/Push`,
@@ -86,7 +88,7 @@ All three exist. A package is added when its work starts, not before.
 contracts from its directory
 (`nix develop -c bash -c 'cd packages/transport-leanin && lake build'`);
 `scripts/check.sh` builds its six contract drivers and runs a partial selector
-list (full list: `scripts/check.sh:85-136,324-351`), leaving its TLS and
+list (full list: `scripts/check.sh:86-137,335-367`), leaving its TLS and
 `wss://` selectors (including `tls-mtls`, `tls-server-name`,
 `tls-insecure-refused`, `tls-facts`, `tls-reload`, `wss-server-name`,
 `wss-mtls`, `tls-required`, `connection-tls-facts`, `client-tls-config` and
@@ -239,13 +241,16 @@ the terminal-malformed-work and failed-publication contracts by selector, each
 against an isolated `nats-server` v2.15.3 with JetStream enabled, and whose
 non-default `jetstream-echo-fault-server` refuses the first echo so the
 redelivery is observable; `examples/jetstream-kv/` supplies the LeanIn host for
-the core KV client and thirteen live contracts (KV1–KV13) over a bucket's writes,
-reads, deletes, purges, history, watches, key enumeration and bucket lifecycle, each
+the core KV client and fourteen live contracts (KV1–KV14) over a bucket's writes,
+reads, deletes, purges, history, watches, key enumeration and bucket lifecycle,
+including KV14's domain-configured API/fetch prefix round trip with a
+default-prefix control, each
 against an isolated `nats-server` v2.15.3 with JetStream enabled and a temporary
 store directory (`examples/jetstream-kv/README.md`); `examples/jetstream-object/`
-supplies the LeanIn adapter for the core object client and thirteen contracts:
-the multi-chunk lifecycle (JO1), JO3–JO11 and JO13 against an isolated
-`nats-server` v2.15.3 with JetStream enabled and a temporary store, a purge
+supplies the LeanIn adapter for the core object client and fourteen contracts:
+the multi-chunk lifecycle (JO1), JO3–JO11, JO13 and JO14 against an isolated
+`nats-server` v2.15.3 with JetStream enabled and a temporary store, with JO14
+domain-configured, a purge
 failure (JO2) over a caller-supplied fake broker with no broker process and no
 port, and a resume refusal (JO12) whose three broker cases — missing-prefix
 refusal, stored-prefix-at-index-0 refusal with its index-1 control, and the
@@ -254,20 +259,24 @@ cases — unsupported-response refusal and listed-prefix control — run over a
 caller-supplied fake broker
 (`examples/jetstream-object/README.md`);
 `examples/jetstream-admin/` supplies the LeanIn host for the core administration
-client and twelve contracts (AD1–AD12) over a stream lifecycle, a consumer
+client and fourteen contracts (AD1–AD14) over a stream lifecycle, a consumer
 lifecycle, the list/names pages, stream and consumer configuration breadth,
 direct get, message get and delete, stream purge by bounds and by subject filter,
-account info and limits over `$JS.API.INFO`, and consumer pause/resume with
-structured info, each against an isolated `nats-server` v2.15.3 with JetStream
-enabled (AD11 with an explicit account-limits configuration;
+account info and limits over the default `$JS.API.INFO` route, consumer pause/resume
+with structured info, the domain-configured admin/direct-get/publish round trip
+AD13 and the static explicit-accounts mapped/imported prefix AD14 (no
+operator-plane/JWT/resolver management), each against an isolated `nats-server`
+v2.15.3 with JetStream enabled (AD11 with an explicit account-limits
+configuration, AD13 domain-configured, AD14 static explicit accounts;
 `examples/jetstream-admin/README.md`);
 `examples/jetstream-service/` supplies the caller and the two workers that run
-the service binding's push and pull modes over the LeanIn transport, with four
+the service binding's push and pull modes over the LeanIn transport, with five
 command-line real-broker scenarios (JS1 push completion and acknowledgement, JS2
-pull bounded window, JS3 failed-handler redelivery, JS4 pull failure exit) and
-four binding scenarios (JSB3 grouped non-explicit refusals, JSB4 ungrouped push
-`.none` dispatch and pull `.none` refusal, JSB5 ungrouped push `.all` cumulative
-order and refusals, JSB6 `.working` exposure and refusal), each against an
+pull bounded window, JS3 failed-handler redelivery, JS4 pull failure exit, JS5
+domain-configured service setup and push/pull fetch route with a default-prefix
+control) and four binding scenarios (JSB3 grouped non-explicit refusals, JSB4
+ungrouped push `.none` dispatch and pull `.none` refusal, JSB5 ungrouped push
+`.all` cumulative order and refusals, JSB6 `.working` exposure and refusal), each against an
 isolated `nats-server` v2.15.3 with JetStream enabled, and JS4 kills its broker
 with `SIGKILL`;
 `examples/jetstream-queue/` supplies a worker over a grouped explicit-ack push
@@ -294,13 +303,18 @@ streamed `putFromSource` and `getToSink` over caller-supplied `Source` and `Sink
 callbacks, `info` with its stored-chunk listing, and `resumeUpload` by stored
 chunk index or per-chunk digest — over `Broker.request`, `Broker.publish`, the
 acknowledged `Broker.publishAck` and the bounded `Broker.pullBatch`
-(`Nats/JetStream/Object/Client.lean:104`), with
+(`Nats/JetStream/Object/Client.lean:115`), with
 `publishAck` the path a metadata write uses because a sealed stream drops a
 no-reply publish; and `Nats.JetStream.Admin.Client` sequences the closed eighteen-operation
 administration set — stream, consumer, message and account operations over
 `Api.Stream`, `Api.Consumer`, `Api.Msg`, `Api.Account` and the `Nats.JetStream.Get`
 leaf — through a `Host` of one bounded request/reply exchange per request,
-aggregating a listing's pages from the server-reported `offset + limit`. None
+aggregating a listing's pages from the server-reported `offset + limit`. Each
+client carries `apiPrefix : ApiPrefix := .default` (the object client's
+`create` takes that trailing parameter), and the LeanIn `Client.Config` carries
+the same field for `Client.fetch`; configured prefixes move only JetStream
+API/fetch request subjects while KV `$KV...`/object `$O...` data subjects,
+payloads, headers and acknowledgement parsing stay unchanged. None
 imports a transport or a package, so the
 core carries no socket; the examples map those seams onto the LeanIn transport
 (through their local `TransportBridge`) and own the connection's lifetime. The
@@ -387,22 +401,29 @@ core, runs `nats-test`, and then runs `packages/auth/scripts/test.sh` (pure and
 live), the auth-nkey pure checks, flow contract and live script, the echo and
 JetStream echo builds, the JetStream echo's three live scenarios (the round
 trip, terminal malformed work, and a failed echo publication recovered by
-redelivery), the JetStream KV example's thirteen contracts (KV1–KV13), the object
-example's thirteen (JO1, JO3–JO11 and JO13 against an isolated broker; JO2 over
+redelivery), the JetStream KV example's fourteen contracts (KV1–KV14), the object
+example's fourteen (JO1, JO3–JO11, JO13 and JO14 against an isolated broker,
+with JO14 domain-configured; JO2 over
 a caller-supplied fake; JO12's three broker cases — missing-prefix refusal,
 stored-prefix-at-index-0 refusal with its index-1 control, and the
 untouched-prefix control — and its two fake-`Broker` cases —
 unsupported-response refusal and listed-prefix control), the administration
-example's build and twelve contracts (AD1–AD12), the service example's build and
-eight live scenarios (JS1 push
+example's build and fourteen contracts (AD1–AD14, including domain-configured
+AD13 and static explicit-accounts mapped/imported prefix AD14), the service
+example's build and nine live scenarios (JS1 push
 completion and acknowledgement, JS2 pull bounded window, JS3 failed-handler
-redelivery, JS4 pull failure exit, JSB3 grouped non-explicit refusals, JSB4
-ungrouped push `.none` dispatch and pull `.none` refusal, JSB5 ungrouped push
-`.all` cumulative order and refusals, JSB6 `.working` exposure and refusal), the
-queue, push-window, service-micro and dead-letter examples' builds and their
-fourteen live steps (JQ1; PW1 and PW1-CAP; SM1–SM7; and JDP1–JDP4, selectors
-`duplicate`, `dead-letter`, `eviction` and `policy-boundary`) as separate steps,
-and the `leanin-nats-transport` contract drivers.
+redelivery, JS4 pull failure exit, JS5 domain-configured service setup and
+push/pull fetch route, JSB3 grouped non-explicit refusals, JSB4 ungrouped push
+`.none` dispatch and pull `.none` refusal, JSB5 ungrouped push `.all` cumulative
+order and refusals, JSB6 `.working` exposure and refusal), the queue,
+push-window, service-micro and dead-letter examples' builds and their fourteen
+live steps (JQ1; PW1 and PW1-CAP; SM1–SM7; and JDP1–JDP4, selectors
+`duplicate`, `dead-letter`, `eviction` and `policy-boundary`) as separate
+steps, and the `leanin-nats-transport` contract drivers.
+The domain/prefix scenarios run against `nats-server` v2.15.3, pair configured
+subjects with same-run default-prefix controls, use static explicit accounts
+only for the mapped-prefix case, and claim no operator-plane account
+management or domain-token acknowledgement shape.
 LeanIn is explicit in the script, which builds the package's six drivers
 (channel, client, service, dispatch, JetStream and standalone cluster) and names
 their selectors, so its plain TCP and WebSocket channel selectors, the client `tcp`, `ws`,

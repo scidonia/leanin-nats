@@ -1331,6 +1331,254 @@ def keyRevisionsClient : IO Result := do
       read {malformedReadOk} (exchanges {malformedExchanges.length}, pulls \
       {malformedPulls.length})"
 
+/-! ## Configured API prefix -/
+
+/-- The stream configuration an `OBJ`-like bucket stream reports in the
+prefix route checks. -/
+private def prefixKvStreamConfig : StreamConfig :=
+  { name := "KV_orders"
+    subjects := #["$KV.orders.>"]
+    retention := .limits
+    storage := .file
+    max_consumers := -1
+    max_msgs := -1
+    max_msgs_per_subject := 2
+    max_bytes := -1
+    max_age := 0
+    max_msg_size := -1
+    discard := .new
+    num_replicas := 1
+    no_ack := false
+    duplicate_window := 0 }
+
+/-- The bucket configuration the prefix route checks create and update. -/
+private def prefixKvBucketConfig : BucketConfig :=
+  { name := "orders", history := 2, maxAge := 0, storage := .file,
+    allowMsgTtl := false }
+
+/-- A stream-info response for the prefix host carrying `subjects` in
+`state.subjects` and the given paging totals. -/
+private def prefixKvInfoJson (subjects : String) (offset limit total : Nat) : String :=
+  "{\"type\":\"io.nats.jetstream.api.v1.stream_info_response\"," ++
+    "\"config\":" ++ (StreamConfig.toJson prefixKvStreamConfig).compress ++ "," ++
+    "\"created\":\"2026-12-25T00:00:00Z\"," ++
+    "\"state\":{\"messages\":1,\"bytes\":5,\"first_seq\":1,\"last_seq\":1," ++
+    "\"consumer_count\":0,\"first_ts\":\"2026-12-25T00:00:00Z\"," ++
+    "\"last_ts\":\"2026-12-25T00:00:00Z\",\"subjects\":" ++ subjects ++ "}," ++
+    "\"ts\":\"2026-12-25T00:00:00Z\"," ++
+    "\"total\":" ++ toString total ++ ",\"offset\":" ++ toString offset ++
+    ",\"limit\":" ++ toString limit ++ "}"
+
+/-- The consumer configuration the prefix host reports in create and info
+responses for `consumer`. -/
+private def prefixKvConsumerConfig (consumer : String) : ConsumerConfig :=
+  { name := some consumer
+    durable_name := none
+    ack_policy := .none
+    deliver_policy := .all
+    opt_start_seq := none
+    opt_start_time := none
+    ack_wait := none
+    max_deliver := none
+    replay_policy := .instant
+    filter_subject := some "$KV.orders.>"
+    deliver_subject := none
+    deliver_group := none
+    max_ack_pending := none
+    max_waiting := none }
+
+/-- A consumer create or info response for `consumer` with no pending
+messages. -/
+private def prefixKvConsumerInfoJson (responseType consumer : String) : String :=
+  "{\"type\":\"io.nats.jetstream.api.v1." ++ responseType ++ "_response\"," ++
+    "\"stream_name\":\"KV_orders\",\"name\":\"" ++ consumer ++ "\"," ++
+    "\"created\":\"2026-12-25T00:00:00Z\"," ++
+    "\"config\":" ++ Json.compress (Lean.toJson (prefixKvConsumerConfig consumer)) ++ "," ++
+    "\"delivered\":{\"consumer_seq\":0,\"stream_seq\":0}," ++
+    "\"ack_floor\":{\"consumer_seq\":0,\"stream_seq\":0}," ++
+    "\"num_ack_pending\":0,\"num_redelivered\":0,\"num_waiting\":0," ++
+    "\"num_pending\":0,\"ts\":\"2026-12-25T00:00:00Z\"}"
+
+/-- The generic API error reply the prefix host answers where an operation
+only needs its exchange recorded. -/
+private def prefixKvSystemErrorJson : String :=
+  "{\"type\":\"io.nats.jetstream.api.v1.system_response\"," ++
+    "\"error\":{\"code\":400,\"err_code\":10003,\"description\":\"bad request\"}}"
+
+/-- The server's no-message get answer. -/
+private def prefixKvGetMissingJson : String :=
+  "{\"type\":\"io.nats.jetstream.api.v1.stream_msg_get_response\"," ++
+    "\"error\":{\"code\":404,\"err_code\":10037,\"description\":\"no message found\"}}"
+
+/-- A fake host recording each API exchange and pull.  It serves two pages of
+each filtered stream-info read, succeeds on consumer create/info/delete and
+key publishes, and returns the generic API error elsewhere. -/
+private def prefixKvHost (root : String)
+    (exchanges : IO.Ref (List Client.Exchange))
+    (pulls : IO.Ref (List (String × String × Fetch.FetchRequest × Nat))) :
+    Client.Host String :=
+  { request := fun exchange => do
+      exchanges.modify (fun recorded => recorded ++ [exchange])
+      let text := (String.fromUTF8? exchange.payload).getD ""
+      let answer :=
+        if exchange.subject == root ++ ".STREAM.INFO.KV_orders" then
+          if text == "{}" then
+            prefixKvInfoJson "{}" 0 0 0
+          else if text.contains "\"offset\":1" then
+            prefixKvInfoJson "{\"$KV.orders.b\":1}" 1 1 2
+          else
+            prefixKvInfoJson "{\"$KV.orders.a\":1}" 0 1 2
+        else if exchange.subject == root ++ ".STREAM.MSG.GET.KV_orders" then
+          prefixKvGetMissingJson
+        else if exchange.subject == root ++ ".STREAM.UPDATE.KV_orders" then
+          prefixKvSystemErrorJson
+        else if exchange.subject == root ++ ".STREAM.DELETE.KV_orders" then
+          prefixKvSystemErrorJson
+        else if exchange.subject == root ++ ".STREAM.PURGE.KV_orders" then
+          prefixKvSystemErrorJson
+        else if exchange.subject == root ++ ".STREAM.CREATE.KV_orders" then
+          prefixKvSystemErrorJson
+        else if exchange.subject.startsWith (root ++ ".CONSUMER.CREATE.KV_orders.") then
+          prefixKvConsumerInfoJson "consumer_create"
+            ((exchange.subject.drop (root ++ ".CONSUMER.CREATE.KV_orders.").length).toString)
+        else if exchange.subject.startsWith (root ++ ".CONSUMER.INFO.KV_orders.") then
+          prefixKvConsumerInfoJson "consumer_info"
+            ((exchange.subject.drop (root ++ ".CONSUMER.INFO.KV_orders.").length).toString)
+        else if exchange.subject.startsWith (root ++ ".CONSUMER.DELETE.KV_orders.") then
+          "{\"type\":\"io.nats.jetstream.api.v1.consumer_delete_response\"," ++
+            "\"success\":true}"
+        else if exchange.subject.startsWith "$KV." then
+          "{\"stream\":\"KV_orders\",\"seq\":1}"
+        else
+          prefixKvSystemErrorJson
+      let reply : Nats.Msg :=
+        { subject := viewOfString "reply", payload := viewOfString answer }
+      return .ok (.ok reply)
+    pullBatch := fun stream consumer request timeout => do
+      pulls.modify (fun recorded => recorded ++ [(stream, consumer, request, timeout)])
+      let batch : Fetch.Batch :=
+        { messages := [], status := some (.noMessages (viewOfString "no messages")) }
+      return .ok batch }
+
+/-- The exact subjects every KV client request sends under `root`, in the
+order the suite issues them; the five `$KV.orders.key` entries are the data
+publishes, which stay unprefixed. -/
+private def prefixKvSubjects (root : String) : List String :=
+  [ root ++ ".STREAM.CREATE.KV_orders"
+  , "$KV.orders.key"
+  , "$KV.orders.key"
+  , "$KV.orders.key"
+  , "$KV.orders.key"
+  , "$KV.orders.key"
+  , root ++ ".STREAM.MSG.GET.KV_orders"
+  , root ++ ".STREAM.MSG.GET.KV_orders"
+  , root ++ ".STREAM.INFO.KV_orders"
+  , root ++ ".STREAM.INFO.KV_orders"
+  , root ++ ".STREAM.INFO.KV_orders"
+  , root ++ ".STREAM.INFO.KV_orders"
+  , root ++ ".STREAM.INFO.KV_orders"
+  , root ++ ".STREAM.UPDATE.KV_orders"
+  , root ++ ".STREAM.DELETE.KV_orders"
+  , root ++ ".STREAM.PURGE.KV_orders"
+  , root ++ ".CONSUMER.CREATE.KV_orders.hconsumer"
+  , root ++ ".CONSUMER.INFO.KV_orders.hconsumer"
+  , root ++ ".CONSUMER.DELETE.KV_orders.hconsumer"
+  , root ++ ".CONSUMER.CREATE.KV_orders.kconsumer"
+  , root ++ ".CONSUMER.INFO.KV_orders.kconsumer"
+  , root ++ ".CONSUMER.DELETE.KV_orders.kconsumer"
+  , root ++ ".CONSUMER.CREATE.KV_orders.rconsumer"
+  , root ++ ".CONSUMER.INFO.KV_orders.rconsumer"
+  , root ++ ".CONSUMER.DELETE.KV_orders.rconsumer"
+  , root ++ ".CONSUMER.CREATE.KV_orders.wconsumer"
+  , root ++ ".CONSUMER.DELETE.KV_orders.wconsumer" ]
+
+/-- Run every KV client operation once over the recording host under
+`apiPrefix` and return its exchanges and pulls. -/
+private def runPrefixKvSuite (apiPrefix : ApiPrefix) :
+    IO (List Client.Exchange ×
+      List (String × String × Fetch.FetchRequest × Nat)) := do
+  let exchanges ← IO.mkRef ([] : List Client.Exchange)
+  let pulls ← IO.mkRef ([] : List (String × String × Fetch.FetchRequest × Nat))
+  let client : Client String :=
+    { host := prefixKvHost apiPrefix.prefix exchanges pulls
+      timeoutMs := 4321
+      apiPrefix := apiPrefix }
+  let _ ← Client.createBucket client prefixKvBucketConfig
+  let _ ← Client.put client "orders" "key" "v1".toUTF8
+  let _ ← Client.createIfAbsent client "orders" "key" "v2".toUTF8
+  let _ ← Client.compareAndUpdate client "orders" "key" 3 "v3".toUTF8
+  let _ ← Client.delete client "orders" "key"
+  let _ ← Client.purge client "orders" "key"
+  let _ ← Client.get client "orders" "key"
+  let _ ← Client.keyExists client "orders" "key"
+  let _ ← Client.bucketInfo client "orders"
+  let _ ← Client.bucketStatus client "orders"
+  let _ ← Client.updateBucket client prefixKvBucketConfig
+  let _ ← Client.deleteBucket client "orders"
+  let _ ← Client.purgeBucket client "orders"
+  let _ ← Client.history client "orders" "key" "hconsumer"
+  let _ ← Client.keys client "orders" "kconsumer"
+  let _ ← Client.keyRevisions client "orders" "rconsumer"
+  match ← Client.watch client "orders" "wconsumer" (.key "key") 1 with
+  | .ok handle =>
+    let _ ← Client.watchNext client handle
+    let _ ← Client.stopWatch client handle
+    pure ()
+  | .error _ => pure ()
+  let recordedExchanges ← exchanges.get
+  let recordedPulls ← pulls.get
+  pure (recordedExchanges, recordedPulls)
+
+/-- Every KV client API route uses the configured domain prefix with exact
+subjects and both paging subjects, the default stays `$JS.API`, and request
+payloads, headers, deadlines, pull arguments and `$KV` data subjects are
+byte-identical between the two runs. -/
+def configuredPrefixRoutes : IO Result := do
+  let name :=
+    "every KV client route uses the configured apiPrefix while data subjects, payloads and headers stay unchanged"
+  let domain : ApiPrefix :=
+    match ApiPrefix.ofDomain? "X" with
+    | .ok value => value
+    | .error _ => .default
+  let (defaultExchanges, defaultPulls) ← runPrefixKvSuite .default
+  let (configuredExchanges, configuredPulls) ← runPrefixKvSuite domain
+  let defaultSubjects := defaultExchanges.map (fun exchange => exchange.subject)
+  let configuredSubjects := configuredExchanges.map (fun exchange => exchange.subject)
+  let defaultOk := defaultSubjects == prefixKvSubjects "$JS.API"
+  let configuredOk := configuredSubjects == prefixKvSubjects "$JS.X.API"
+  let exchangesOk :=
+    defaultExchanges.length == configuredExchanges.length &&
+      (defaultExchanges.zip configuredExchanges).all fun (defaultOne, configuredOne) =>
+        defaultOne.payload == configuredOne.payload &&
+          defaultOne.headers == configuredOne.headers &&
+          defaultOne.timeoutMs == configuredOne.timeoutMs
+  let pullsOk := defaultPulls == configuredPulls && defaultPulls.length == 1
+  let dataOk :=
+    (List.all ((defaultExchanges.take 6).drop 1) fun exchange =>
+        exchange.subject == "$KV.orders.key") &&
+      (List.all ((configuredExchanges.take 6).drop 1) fun exchange =>
+        exchange.subject == "$KV.orders.key")
+  let omittedExchanges ← IO.mkRef ([] : List Client.Exchange)
+  let omittedPulls ←
+    IO.mkRef ([] : List (String × String × Fetch.FetchRequest × Nat))
+  let omittedClient : Client String :=
+    { host := prefixKvHost "$JS.API" omittedExchanges omittedPulls
+      timeoutMs := 4321 }
+  let _ ← Client.createBucket omittedClient prefixKvBucketConfig
+  let omittedRecorded ← omittedExchanges.get
+  let omittedOk :=
+    match omittedRecorded with
+    | [exchange] => exchange.subject == "$JS.API.STREAM.CREATE.KV_orders"
+    | _ => false
+  check name
+    (defaultOk && configuredOk && exchangesOk && pullsOk && dataOk &&
+      omittedOk)
+    s!"default subjects {defaultOk} ({defaultSubjects.length} exchanges), \
+      configured subjects {configuredOk} ({configuredSubjects.length} exchanges), \
+      payloads/headers/deadlines {exchangesOk}, pulls {pullsOk} \
+      ({defaultPulls.length}/{configuredPulls.length}), data subjects {dataOk}, \
+      omitted field {omittedOk}"
+
 /-- Every KV check. -/
 def run : IO (List Result) := do
   let keyGrammarCheck ← keyGrammar
@@ -1353,11 +1601,13 @@ def run : IO (List Result) := do
   let keyStateFoldCheck ← keyStateFold
   let keyExistsMappingCheck ← keyExistsMapping
   let keyRevisionsClientCheck ← keyRevisionsClient
+  let prefixRoutesCheck ← configuredPrefixRoutes
   return [keyGrammarCheck, bucketMappingCheck, createCheck, updateCheck,
     deleteCheck, purgeCheck, mutationSubjectCheck, ttlWireCheck,
     putHeadersCheck, mutationHeadersWithTtlCheck, wildcardFilterCheck,
     watchTargetPatternCheck, bucketPurgeRequestCheck, bucketPurgeResultCheck,
     purgeBucketClientCheck, bucketStatusProjectionCheck, entryKeyReductionCheck,
-    keyStateFoldCheck, keyExistsMappingCheck, keyRevisionsClientCheck]
+    keyStateFoldCheck, keyExistsMappingCheck, keyRevisionsClientCheck,
+    prefixRoutesCheck]
 
 end NatsTest.JetStream.Kv

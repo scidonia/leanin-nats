@@ -3,9 +3,10 @@
 # the optional packages' checks, the leanin-nats-transport package's drivers and
 # selectors, the auth-nkey pure, flow and live checks, and every example
 # package's build and live scenarios: echo; jetstream-echo (JE1–JE3); the
-# thirteen JetStream KV scenarios (KV1–KV13); the thirteen JetStream object
-# scenarios (JO1–JO13); the JetStream administration scenarios (AD1–AD12); the JetStream
-# service scenarios (JS1–JS4 and JSB3–JSB6; JSB1 and JSB2 are focused non-gate selectors); the queue scenario (JQ1); the push-window
+# fourteen JetStream KV scenarios (KV1–KV14); the fourteen JetStream object
+# scenarios (JO1–JO14); the fourteen JetStream administration scenarios
+# (AD1–AD14); the JetStream service scenarios (JS1–JS5 and JSB3–JSB6; JSB1 and
+# JSB2 are focused non-gate selectors); the queue scenario (JQ1); the push-window
 # scenarios (PW1 and PW1-CAP); the service-micro scenarios (SM1–SM7); and the
 # dead-letter scenarios (JDP1–JDP4). In the slow set it runs the
 # transport-leanin channel and client TLS and `wss://` selectors — including the
@@ -209,6 +210,8 @@ live "examples/jetstream-kv: wildcard watches a.* and a.> deliver matching keys 
 
 live "examples/jetstream-kv: bucket purge returns the stored count, erases markers and keeps the stream (KV13)" bash examples/jetstream-kv/scripts/test.sh KV13
 
+live "examples/jetstream-kv: domain-configured bridge and KV client address API and fetch under the domain prefix with a default-prefix control (KV14)" bash examples/jetstream-kv/scripts/test.sh KV14
+
 live "examples/jetstream-object: multi-chunk object round trip, list and delete (JO1)" bash examples/jetstream-object/scripts/test.sh JO1
 
 live "examples/jetstream-object: failed chunk purge after the tombstone is reported (JO2)" bash examples/jetstream-object/scripts/test.sh JO2
@@ -234,6 +237,8 @@ live "examples/jetstream-object: resumable upload resumes by index and per-chunk
 live "examples/jetstream-object: resume refuses missing, unexposed or index-0-conflicting stored prefixes with available-prefix controls (JO12)" bash examples/jetstream-object/scripts/test.sh JO12
 
 live "examples/jetstream-object: corrupted stored chunk refused as a typed digest mismatch with a control (JO13)" bash examples/jetstream-object/scripts/test.sh JO13
+
+live "examples/jetstream-object: domain-configured bridge and object client address API and fetch under the domain prefix with a default-prefix control (JO14)" bash examples/jetstream-object/scripts/test.sh JO14
 
 step "examples/jetstream-admin: build"
 (cd examples/jetstream-admin && lake build)
@@ -262,6 +267,10 @@ live "examples/jetstream-admin: account info and limits match the configured acc
 
 live "examples/jetstream-admin: consumer pause and resume with structured info (AD12)" bash examples/jetstream-admin/scripts/test.sh AD12
 
+live "examples/jetstream-admin: domain-configured admin round-trip addresses API, direct-get and publish under the domain prefix with a default-prefix control (AD13)" bash examples/jetstream-admin/scripts/test.sh AD13
+
+live "examples/jetstream-admin: account-local mapped and imported prefix reaches account B's API with an unmapped refusal and a default-prefix control (AD14)" bash examples/jetstream-admin/scripts/test.sh AD14
+
 step "examples/jetstream-service: build"
 (cd examples/jetstream-service && lake build)
 
@@ -272,6 +281,8 @@ live "examples/jetstream-service: pull bounded window (JS2)" bash examples/jetst
 live "examples/jetstream-service: failed-handler redelivery (JS3)" bash examples/jetstream-service/scripts/test.sh JS3
 
 live "examples/jetstream-service: pull failure exit (JS4)" bash examples/jetstream-service/scripts/test.sh JS4
+
+live "examples/jetstream-service: domain-configured bridge and service setup address API and fetch under the domain prefix with push/pull settlement and a default-prefix control (JS5)" bash examples/jetstream-service/scripts/test.sh JS5
 
 live "examples/jetstream-service: grouped non-explicit acknowledgement policy is refused before transport (JSB3)" bash examples/jetstream-service/scripts/test.sh JSB3
 

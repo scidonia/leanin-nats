@@ -1,6 +1,7 @@
 /-
-  The account-info exchange: the `$JS.API.INFO` subject, its empty request
-  body and the typed account statistics response.
+  The account-info exchange: the account-info request subject (by default
+  `$JS.API.INFO`, or the same route under a configured `ApiPrefix`), its empty
+  request body and the typed account statistics response.
 
   `nats-server` v2.15.3 serves the account's JetStream statistics on
   `$JS.API.INFO` (`JSApiAccountInfo = "$JS.API.INFO"` and the account-info
@@ -40,6 +41,7 @@
   transport.
 -/
 import Lean.Data.Json
+import Nats.JetStream.ApiPrefix
 import Nats.JetStream.Api.Error
 
 namespace Nats
@@ -59,13 +61,13 @@ def accountSubject : String := "$JS.API.INFO"
 
 namespace AccountSubject
 
-/-- The `$JS.API.INFO` subject.
+/-- The `$JS.API.INFO` subject by default, or the same route under `apiPrefix`.
 
 It addresses the account-wide statistics and takes no name, but returns the
 same `Except` shape as the stream and consumer subject constructors so a caller
 builds every subject the same way. -/
-def info? : Except String String :=
-  pure accountSubject
+def info? (apiPrefix : ApiPrefix := .default) : Except String String :=
+  pure (apiPrefix.subject "INFO")
 
 end AccountSubject
 
@@ -328,14 +330,21 @@ end AccountInfo
 
 /-- An account-info exchange: the request subject and its empty body.
 
-The server's `$JS.API.INFO` handler does not read the request body, so the body
-is the empty JSON object. -/
+The subject defaults to `$JS.API.INFO`; `make?` builds one for a configured
+API prefix.  The server's account-info handler does not read the request body,
+so the body is the empty JSON object. -/
 structure InfoRequest where
-  /-- `$JS.API.INFO`. -/
+  /-- `$JS.API.INFO` by default, or under the configured API prefix. -/
   subject : String := accountSubject
   deriving Repr, DecidableEq, BEq
 
 namespace InfoRequest
+
+/-- Build an info request under `apiPrefix`; the default prefix addresses
+`$JS.API.INFO`. -/
+def make? (apiPrefix : ApiPrefix := .default) : Except String InfoRequest := do
+  let subject ← AccountSubject.info? apiPrefix
+  pure { subject }
 
 /-- The request body: the empty JSON object. -/
 def body (_request : InfoRequest) : Json := Json.mkObj []

@@ -31,7 +31,9 @@ the caller exits `0` only when both the storage acknowledgement and the result
 arrived, and `1` otherwise. A server reports a connection, administration or
 runtime failure on stderr and exits `1`. A pull server whose broker connection
 ends abruptly reports that cause on stderr and exits nonzero, which the
-failure-only JS4 scenario observes.
+failure-only JS4 scenario observes. These command-line executables use the
+default `$JS.API` API root and default fetch route; the library-caller JS5
+scenario configures `apiPrefix` on its bridge and setup/fetch helpers.
 
 ## One stream, two durable consumers
 
@@ -259,11 +261,17 @@ named is no longer subscribed.
 `scripts/test.sh` runs one scenario without a broker of your own: it builds the
 package, starts `nats-server` on a kernel-chosen loopback port with JetStream
 enabled and a temporary store directory, runs the selected driver, and removes
-the broker, its log and the store on exit. JS1, JS2, JS3 and JSB1–JSB6 run
+the broker, its log and the store on exit. JS1, JS2, JS3, JS5 and JSB1–JSB6 run
 the broker with its verbose protocol trace enabled and their drivers read
 publications, deliveries and settlements from it, so an acknowledgement is
-checked as a complete body. JS4 parses no trace: the harness passes its
-broker's process id to the driver, which waits for the pull server's ready
+checked as a complete body. JS5 additionally runs its broker with
+`jetstream { domain: JS5DOM }` and passes `NATS_JETSTREAM_SERVICE_BROKER_LOG`
+to the driver, which parses the trace to bind the configured API and fetch
+subjects and a default-prefix control. The example's `TransportBridge.Config`
+carries `apiPrefix : Nats.JetStream.ApiPrefix := .default` and passes it to the
+LeanIn `Client.Config`; JS5 sets it to `$JS.JS5DOM.API` while the default
+selectors leave it unset. JS4 parses no trace: the harness passes
+its broker's process id to the driver, which waits for the pull server's ready
 line, sends the broker `SIGKILL`, and then checks only the child's exit status
 and stderr.
 
@@ -274,9 +282,10 @@ nix develop -c bash examples/jetstream-service/scripts/test.sh JS1
 nix develop -c bash examples/jetstream-service/scripts/test.sh JS2
 nix develop -c bash examples/jetstream-service/scripts/test.sh JS3
 nix develop -c bash examples/jetstream-service/scripts/test.sh JS4
+nix develop -c bash examples/jetstream-service/scripts/test.sh JS5
 ```
 
-No argument is `JS1`; the selector is one of `JS1`–`JS4` or `JSB1`–`JSB6`, and
+No argument is `JS1`; the selector is one of `JS1`–`JS5` or `JSB1`–`JSB6`, and
 anything else exits `2`. A passing run prints the broker's version line and one
 `PASS` line naming the scenario, and exits `0`; a completed scenario whose
 contract assertion fails prints `FAIL` with the observed values and exits `1`. A
@@ -289,6 +298,7 @@ port, or a missing driver — exits nonzero without that summary.
 | JS2, pull bounded window | every pull request on `$JS.API.CONSUMER.MSG.NEXT.SERVICE.pull-worker` asks for a batch of 1; two concurrent submissions each receive `pull:` followed by their own body on their own inbox; the worker never holds more than one delivery unsettled; and the broker describes `pull-worker` with `max_waiting` 4 and no delivery subject, while the same run's `push-worker` reports `service.deliver.push` |
 | JS3, failed-handler redelivery | the first delivery's acknowledgement reply receives the complete body `-NAK`, the same stream sequence is delivered again, exactly one result publication follows the retry on the payload's inbox, and it precedes the `+ACK` on the retried delivery |
 | JS4, pull failure exit | the pull server prints its ready line for the broker's port; after the driver sends the broker `SIGKILL`, the child exits nonzero and its stderr carries the transport-end diagnostic whose cause is exactly `the peer closed the connection` |
+| JS5, domain API prefix | a bridge and setup helpers configured with `$JS.JS5DOM.API` ensure `SERVICE` and both durable consumers under configured `STREAM.INFO`/`STREAM.CREATE`/`CONSUMER.INFO`/`CONSUMER.CREATE` subjects; the push binding subscribes the unchanged `service.deliver.push`, answers on the payload inbox and settles on the delivery's exact raw reply; the pull binding's `CONSUMER.MSG.NEXT.SERVICE.pull-worker` request is traced under `$JS.JS5DOM.API.` and mapped to `$JS.API...`, and both bindings settle `+ACK` after the result; a same-run default-prefix control fetches `$JS.API.CONSUMER.MSG.NEXT.SERVICE.pull-worker` with an equal request body; data and delivery subjects stay unprefixed and acknowledgement parsing binds only stream, consumer and positive sequence with no domain-token form claim |
 | JSB1, binding order | for each answered delivery, push and pull alike, exactly one result arrives on the inbox its payload named, before exactly one `+ACK` on that delivery's raw reply on the service connection; the `.settle .term` item receives exactly one `+TERM` and no result; and both runs end `.ok .closed` |
 | JSB2, grouped and bounded push | the grouped consumer's traced `SUB` carries its queue group and six deliveries settle once each; the ungrouped consumer's `SUB` carries no group and its slow-handler burst peaks at exactly the configured two concurrent handlers |
 | JSB3, grouped non-explicit refusal | for `.all`, `.none` and `.flowControl`, `Service.run` and direct `Push.run` return the exact typed refusal before any transport call, the refused subject has no traced `SUB`, and the handler is never invoked; a grouped explicit control's `SUB` carries its group and its delivery settles `+ACK` on its exact raw reply |
@@ -328,7 +338,7 @@ finite-`maxAckPending` push refusals and the pull `.none` refusal; JSB5 pins the
 ungrouped push `.all` cumulative order and the unsafe-policy refusals; and JSB6
 pins `.working` exposure, redelivery, order and the push `.none` refusal. JSB1
 and JSB2 are focused selectors outside the workspace gate; JSB3–JSB6 are
-registered gate steps in `scripts/check.sh` alongside JS1–JS4.
+registered gate steps in `scripts/check.sh` alongside JS1–JS5.
 
 ## Scope of the broker evidence
 
@@ -336,16 +346,22 @@ The runtime loops' own evidence is separate: `NatsTest/JetStream/RuntimePush.lea
 `RuntimeFlow.lean` and `RuntimePull.lean` drive scripted fake operations and a
 check-supplied clock. They exercise selected loop paths but do not prove generic
 runtime IO completion or settlement, a broker acknowledgement or a delivery
-guarantee. JS1–JS4 and JSB1–JSB6 remain separate `nats-server` v2.15.3 broker
-observations. `Nats.JetStream.Submit` is model-checked in
+guarantee. JS1–JS5 and JSB1–JSB6 remain separate `nats-server` v2.15.3 broker
+observations. JS5's domain-configured server also accepts `$JS.API` on its
+default account, so the contract binds the configured connections' traced
+`$JS.JS5DOM.API...` setup and fetch subjects and pairs them with a same-run
+default-prefix fetch control on `$JS.API...`; the observed domain push and pull
+acknowledgement replies parsed as the 9-token v1 `$JS.ACK...` form, so no
+domain-token acknowledgement shape is claimed. `Nats.JetStream.Submit` is model-checked in
 `NatsTest/JetStream/Submit.lean`. The LeanIn submit adapter is not an advertised
 route; JS1–JS3 exercise its `submit` path through `JetStreamServiceCaller` under
 this service's local `nats-server` v2.15.3 scenarios — service-composition
 coverage, not a dedicated adapter-package broker contract.
 
-The ten scenarios' broker evidence is limited to a local `nats-server` v2.15.3
+The eleven scenarios' broker evidence is limited to a local `nats-server` v2.15.3
 started with JetStream enabled, one replica, a loopback listener and a temporary
-store directory; JS4 additionally ends that broker with `SIGKILL` while the pull
+store directory; JS5 runs with `jetstream { domain: JS5DOM }` and `-DV`, and JS4
+additionally ends that broker with `SIGKILL` while the pull
 server is connected. They say what that build and that store did in those runs,
 not what another broker version, a cluster, a different retention or
 replication configuration, or a proxy will do, and they are not delivery
@@ -355,7 +371,9 @@ redelivery, breach, or hang rates are measured.
 ## See also
 
 - `JetStreamServiceSupport.lean` for the work payload, the stream and consumer
-  configurations, and the administration exchanges that ensure them.
+  configurations, and the administration exchanges that ensure them (the
+  ensure helpers accept an optional trailing `ApiPrefix`, defaulting to
+  `$JS.API`).
 - `JetStreamServicePush.lean` and `JetStreamServicePull.lean` for the two
   bindings — the consumer spec, the mode and its settings, the handler and the
   result publication — and the order in which the answer and the
@@ -369,7 +387,7 @@ redelivery, breach, or hang rates are measured.
   selects, and the settlement bodies they publish.
 - `JetStreamServiceCaller.lean` for the submit, the two answers it requires and
   the inbox it holds.
-- `examples/jetstream-service/tests/` for the ten scenarios described above.
+- `examples/jetstream-service/tests/` for the eleven scenarios described above.
 - `Nats/JetStream/Runtime/Push.lean` and `Nats/JetStream/Runtime/Pull.lean` for
   the unbounded and bounded push dispatch and the completion-paced pull loop,
   and `Nats/JetStream/Submit.lean` with

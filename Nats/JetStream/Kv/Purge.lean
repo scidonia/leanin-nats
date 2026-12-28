@@ -1,13 +1,15 @@
 /-
-  Bucket purge: the `$JS.API.STREAM.PURGE.KV_<bucket>` request and its typed
-  response.
+  Bucket purge: the bucket-purge request (by default
+  `$JS.API.STREAM.PURGE.KV_<bucket>`, or the same route under a configured
+  `ApiPrefix`) and its typed response.
 
   <https://docs.nats.io/nats-concepts/jetstream/key-value-store>
   <https://docs.nats.io/nats-concepts/jetstream/streams#purge>
 
   A bucket is the stream `KV_<bucket>` over `$KV.<bucket>.>`, so purging the
   whole bucket is one filtered stream purge: the request subject is
-  `$JS.API.STREAM.PURGE.KV_<bucket>` and its body is
+  `$JS.API.STREAM.PURGE.KV_<bucket>` by default (the same route under a
+  configured API prefix) and its body is
   `{"filter":"$KV.<bucket>.>"}`, scoped to the bucket's own subjects.  The
   stream name must be a single subject token, because a period, a space or a
   wildcard would address another subject rather than the stream.
@@ -38,6 +40,7 @@
 -/
 import Lean.Data.Json
 import Nats.Subject
+import Nats.JetStream.ApiPrefix
 import Nats.JetStream.Api.Error
 import Nats.JetStream.Kv.Bucket
 import Nats.JetStream.Kv.Key
@@ -51,11 +54,13 @@ open Lean
 /-- A bucket-purge exchange: the request subject and the subject filter its
 body carries.
 
-`subject` is `$JS.API.STREAM.PURGE.KV_<bucket>` and `filter` is the bucket's
+`subject` is `$JS.API.STREAM.PURGE.KV_<bucket>` by default, or the same route
+under the configured API prefix, and `filter` is the bucket's
 `$KV.<bucket>.>` subject filter, so the purge removes every message stored
 under the bucket and nothing else. -/
 structure BucketPurgeRequest where
-  /-- `$JS.API.STREAM.PURGE.KV_<bucket>`. -/
+  /-- `$JS.API.STREAM.PURGE.KV_<bucket>` by default, or under the configured
+  API prefix. -/
   subject : String
   /-- The bucket's `$KV.<bucket>.>` filter. -/
   filter : String
@@ -63,18 +68,19 @@ structure BucketPurgeRequest where
 
 namespace BucketPurgeRequest
 
-/-- Build a bucket-purge request for `bucket`.
+/-- Build a bucket-purge request for `bucket` under `apiPrefix`.
 
 The stream `BucketConfig.streamName { name := bucket }` must be a single
 subject token: a bucket name carrying a period, a space or a wildcard would
 address another subject rather than the stream.  The subject is
-`$JS.API.STREAM.PURGE.<stream>` and the filter is the bucket's
-`$KV.<bucket>.>` subject filter. -/
-def make? (bucket : String) : Except String BucketPurgeRequest := do
+`$JS.API.STREAM.PURGE.<stream>` by default, or the same route under
+`apiPrefix`, and the filter is the bucket's `$KV.<bucket>.>` subject filter. -/
+def make? (bucket : String) (apiPrefix : ApiPrefix := .default) :
+    Except String BucketPurgeRequest := do
   let stream := BucketConfig.streamName { name := bucket }
   if !isToken stream then
     throw s!"{stream} is not a stream name: a stream name is a single nonempty subject token"
-  pure { subject := "$JS.API.STREAM.PURGE." ++ stream
+  pure { subject := apiPrefix.subject s!"STREAM.PURGE.{stream}"
          filter := Key.subjectFilter bucket }
 
 /-- The request body: the bucket's subject filter as the only member. -/
