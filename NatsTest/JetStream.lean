@@ -6,6 +6,7 @@
 -/
 import NatsTest.JetStream.StreamConfig
 import NatsTest.JetStream.ConsumerConfig
+import NatsTest.JetStream.ApiPrefix
 import NatsTest.JetStream.Ack
 import NatsTest.JetStream.StreamApi
 import NatsTest.JetStream.ConsumerApi
@@ -33,6 +34,7 @@ namespace NatsTest.JetStream
 def run : IO (List Result) := do
   let streamConfig ← StreamConfig.run
   let consumerConfig ← ConsumerConfig.run
+  let apiPrefix ← ApiPrefix.run
   let ack ← Ack.run
   let streamApi ← StreamApi.run
   let consumerApi ← ConsumerApi.run
@@ -52,7 +54,7 @@ def run : IO (List Result) := do
   let runtimeFlow ← RuntimeFlow.run
   let runtimePull ← RuntimePull.run
   let service ← Service.run
-  return streamConfig ++ consumerConfig ++ ack ++ streamApi ++ consumerApi ++
+  return streamConfig ++ consumerConfig ++ apiPrefix ++ ack ++ streamApi ++ consumerApi ++
     consumer ++ fetch ++ fetchReceive ++ get ++ msg ++ account ++ admin ++ direct ++ kv ++
     objects ++ delivery ++ submit ++ runtimePush ++ runtimeFlow ++ runtimePull ++ service
 
