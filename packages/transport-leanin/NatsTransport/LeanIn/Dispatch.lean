@@ -5,6 +5,7 @@ import Nats.Connection
 import Nats.Cluster
 import Nats.Headers
 import Nats.Msg
+import Nats.JetStream.ApiPrefix
 import Nats.JetStream.Fetch.Json
 import Nats.JetStream.Fetch.Receive
 import NatsTransport.LeanIn.Tls
@@ -6094,13 +6095,15 @@ private def combineFetchEffects (coalesce : Bool)
 /-- Allocate the next fetch inbox counter, subscribe its reply inbox and publish
 the fetch request in one owner transition. -/
 private def fetchOpenTransition (client : Client) (stream consumer : String)
+    (apiPrefix : Nats.JetStream.ApiPrefix)
     (mailbox : Mailbox Nats.Msg) (payload : ByteArray) (coalesce : Bool)
     (engine : Engine) :
     Except Nats.Client.Session.CommandError
       (FetchOpenOutcome × Engine × List Nats.Client.Session.Effect) :=
   let inbox := s!"FETCH.{client.inboxId}.{engine.fetchCounter}"
   let advanced := { engine with fetchCounter := engine.fetchCounter + 1 }
-  let requestSubject := s!"$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}"
+  let requestSubject :=
+    apiPrefix.subject s!"CONSUMER.MSG.NEXT.{stream}.{consumer}"
   if !advanced.closed && advanced.reconnecting then
     match Nats.Client.Session.subscribeWhileReconnecting advanced.session inbox none {} with
     | .error error => .ok (.subscribeFailed (commandError error), advanced, [])
@@ -6145,7 +6148,10 @@ private def fetchOpenTransition (client : Client) (stream consumer : String)
 /-- Fetch one batch of messages from one pull consumer.
 
 The request is published on
-`$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` with a reply inbox from this
+`apiPrefix.subject "CONSUMER.MSG.NEXT.<stream>.<consumer>"` — the default prefix
+gives `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`, a configured domain or
+custom prefix gives `$JS.<domain>.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` —
+with a reply inbox from this
 client's fetch namespace: `FETCH.<inboxId>.<counter>`, where the counter is
 allocated by the client owner per command. It is a namespace of its own, so a
 fetch's inbox never collides with the request tracker's
@@ -6191,7 +6197,8 @@ The inbox is withdrawn on every completion, refusal and deadline path. This is
 a one-shot batch primitive, and a caller that wants another batch calls `fetch`
 again once the current batch has been processed. -/
 def fetch (client : Client) (stream consumer : String)
-    (request : Nats.JetStream.Fetch.FetchRequest) (timeoutMs : Nat := 30000) :
+    (request : Nats.JetStream.Fetch.FetchRequest) (timeoutMs : Nat := 30000)
+    (apiPrefix : Nats.JetStream.ApiPrefix := .default) :
     LeanIn.Task.EAsync ClientError Nats.JetStream.Fetch.Batch := do
   ensureLane client
   if !Nats.isToken stream then
@@ -6210,7 +6217,7 @@ def fetch (client : Client) (stream consumer : String)
   let opened ← submitCommand (callerResultRoute := true) client fun engine => do
     let batching ← C4Seam.batching
     applyTransition client engine
-      (fetchOpenTransition client stream consumer mailbox payload !batching)
+      (fetchOpenTransition client stream consumer apiPrefix mailbox payload !batching)
   match opened with
   | .subscribeFailed error => throw error
   | .subscribed inbox subscription publishError? =>

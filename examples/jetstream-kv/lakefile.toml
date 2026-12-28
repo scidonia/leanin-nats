@@ -78,3 +78,7 @@ moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 name = "jetstream-kv-kv13-contract"
 root = "JetStreamKvKV13Contract"
 moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-kv-kv14-contract"
+root = "JetStreamKvKV14Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]

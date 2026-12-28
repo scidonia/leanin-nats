@@ -1,5 +1,6 @@
 import Nats.Client
 import Nats.Client.Session
+import Nats.JetStream.ApiPrefix
 import Nats.JetStream.Fetch.Json
 import Nats.JetStream.Fetch.Receive
 import NatsTransport.LeanIn.Channel
@@ -705,12 +706,13 @@ def unsubscribe (connection : Connection)
   liftEngine (WorkerEngine.Client.unsubscribe (core connection) subscription)
 
 /-- Fetch one batch of messages from one pull consumer through this connection's
-engine. -/
+engine, addressing the request under `apiPrefix` (`$JS.API` by default). -/
 def fetch (connection : Connection) (stream consumer : String)
-    (request : Nats.JetStream.Fetch.FetchRequest) (timeoutMs : Nat := 30000) :
+    (request : Nats.JetStream.Fetch.FetchRequest) (timeoutMs : Nat := 30000)
+    (apiPrefix : Nats.JetStream.ApiPrefix := .default) :
     LeanIn.Task.EAsync ConnectionError Nats.JetStream.Fetch.Batch :=
   liftEngine (WorkerEngine.Client.fetch (core connection) stream consumer request
-    timeoutMs)
+    timeoutMs apiPrefix)
 
 /-- Register one durable handler through this connection's engine. -/
 def registerHandler (connection : Connection) (subject : String)

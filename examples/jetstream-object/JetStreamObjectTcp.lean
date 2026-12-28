@@ -73,9 +73,12 @@ def brokerFor (transport : Client) : Nats.JetStream.Object.Broker :=
 /-- Build an object client for `bucket` over a started LeanIn client.
 
 The bucket is validated by the core client: it must be one subject token.  A
-refused bucket is the core client's typed `invalidInput` error. -/
-def clientFor (transport : Client) (bucket : String) (timeoutMs : Nat := 5000) :
+refused bucket is the core client's typed `invalidInput` error.  `apiPrefix`
+addresses the client's API requests and defaults to `$JS.API`. -/
+def clientFor (transport : Client) (bucket : String) (timeoutMs : Nat := 5000)
+    (apiPrefix : Nats.JetStream.ApiPrefix := .default) :
     IO (Except Nats.JetStream.Object.Client.Error Nats.JetStream.Object.Client) :=
   Nats.JetStream.Object.Client.create (brokerFor transport) bucket timeoutMs
+    apiPrefix
 
 end JetStreamObjectTcp

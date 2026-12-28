@@ -28,11 +28,13 @@ def host (tcp : TransportBridge.Client) :
 
 /-- An administration client whose requests go through this LeanIn transport.
 
-The client keeps its default 5000 ms deadline; a caller that needs another
-bound builds one with `{ client with timeoutMs := ... }`. -/
-def client (tcp : TransportBridge.Client) :
+The client addresses API requests under `apiPrefix` (`$JS.API` by default) and
+keeps its default 5000 ms deadline; a caller that needs another bound builds one
+with `{ client with timeoutMs := ... }`. -/
+def client (tcp : TransportBridge.Client)
+    (apiPrefix : Nats.JetStream.ApiPrefix := .default) :
     Nats.JetStream.Admin.Client TransportBridge.ClientError :=
-  { host := host tcp }
+  { host := host tcp, apiPrefix := apiPrefix }
 
 /-- Connect to `127.0.0.1:<port>`, run `action`, and always close the client.
 
