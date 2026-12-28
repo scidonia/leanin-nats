@@ -99,3 +99,13 @@ moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 name = "jetstream-service-js3-contract"
 root = "JetStreamServiceJS3Contract"
 moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+
+# A test-only executable: the live domain-configured service contract.  It is
+# an in-process library caller that ensures the stream and consumers under a
+# domain prefix, runs the push and pull service bindings, and observes the
+# broker's protocol trace plus a same-run default-prefix fetch control.  It is
+# not a default target; the gate builds it by name before it runs the scenario.
+[[lean_exe]]
+name = "jetstream-service-js5-contract"
+root = "JetStreamServiceJS5Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]

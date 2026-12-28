@@ -33,8 +33,8 @@ caller's `close`/`drain` stays terminal.
 |---|---|
 | `NatsTransport/LeanIn/Channel.lean` | the one socket value: `Endpoint`, `connect`, `read?`, the cancelable `readCancelable?`, `write`, `close` and the negotiated-TLS-facts accessor `tlsFacts?` over the pinned LeanIn TCP client, this package's verified TLS stream and the WebSocket adapter backed by `WebSocketLeanin` |
 | `NatsTransport/LeanIn/WebSocket.lean` | the thin adapter over `WebSocketLeanin.Client` and its `Socket` view: maps the endpoint/TLS configuration (including the W3 `writeQueue`, `outboundFragmentBytes`, `maxOutboundMessageBytes`, `socketWriteChunkBytes` and `closeTimeout` knobs) and the worker's hooks, clock and stop onto `TransportLeanin.Controls`, builds one connection with one `SendMailbox` for writes and flushes, keeps `Http.WebSocket.RetainedBuffer` for its retained read suffix, refuses text frames on the binary route, and exposes the whole-message (`recv`, `recv?`, `sendBinary`) and Socket-pattern (`read?`, `readWith?`, `write`, `flush`, `close`, `peerCloseInfo?`, `stream`) surfaces; it contains no RFC 6455 codec |
-| `NatsTransport/LeanIn/Connection.lean` | the public worker connection owner: `Connection.Config` (including `seeds`), `ConnectionError`, `ReconnectStatus`/`ReconnectEvent`, `startOn`, lifecycle operations, the lane-free `tlsFacts?`, `serverPool` and `currentEndpoint?` accessors, `Connection.Testing`, the program-owned registry (`closeAll`/`drainAll`), and the transport-internal bridge for the handles |
-| `NatsTransport/LeanIn/Client.lean` | the short-lived worker-bound client handle: `Client.Config` defaults, `Connection.client`, the sealed `Client` and `Subscription` types, forwarded operations with default merge/prefix/timeout/options, and per-handle close isolation |
+| `NatsTransport/LeanIn/Connection.lean` | the public worker connection owner: `Connection.Config` (including `seeds`), `ConnectionError`, `ReconnectStatus`/`ReconnectEvent`, `startOn`, lifecycle operations, the lane-free `tlsFacts?`, `serverPool` and `currentEndpoint?` accessors, `Connection.Testing`, the program-owned registry (`closeAll`/`drainAll`), the internal `fetch` route carrying an optional `ApiPrefix`, and the transport-internal bridge for the handles |
+| `NatsTransport/LeanIn/Client.lean` | the short-lived worker-bound client handle: `Client.Config` defaults (including `apiPrefix`), `Connection.client`, the sealed `Client` and `Subscription` types, forwarded operations with default merge/prefix/timeout/options, `fetch` deriving `CONSUMER.MSG.NEXT` from the handle's `apiPrefix`, and per-handle close isolation |
 | `NatsTransport/LeanIn/Service.lean` | the short-lived worker-bound service handle: `Service.Config`, `Connection.service`, the five routes taking a `Service`, registration and queued-publication defaults, `Service.capability`, `Service.drain`/`Service.close`, and the sealed `Responder` |
 | `NatsTransport/LeanIn/Handler.lean` | the service handler values: `Reply`/`ioHandler`, the opaque `Capability` environment with read-only accessors `push`/`client`/`http`/`clock` and awaitable lane-bound operations `publish`/`request`/`httpSend`/`currentOwnerLane?`, the supplied `HttpPool` seam and typed `HttpExchangeError`, and the compiled-machine adapter `Machine`/`MachineHandler`/`machineHandler` |
 | `NatsTransport/LeanIn/Dispatch.lean` | the worker connection engine: one connection per worker, with `tcp`/`tls` episodes run as the compiled `PinnedConn`-carried `connectionBody`/`connectionReader` machines over `Runtime.connectPinned` and `ws`/`wss` episodes run as compiled non-`PinnedConn` `wsConnectionBody`/`wsConnectionReader` machines spawned on the worker lane with `DispatchRoute` awaits and a pinned `WebSocketLeanin` dial; compiled local-dispatch `async def` machines, session state, the server pool (configured seeds plus latest advertised `connect_urls`, route slot, pool observation and next-server failover selection), reconnect and handler runtime; the retained bounded `Handoff` primitive; and the `Episode`/`PullSubscription` facade with read-only subscription observation |
@@ -613,7 +613,7 @@ canonical writer. The pure core module `Nats/Headers/Builder.lean` (exported by
 
 The builder module is pure and performs no IO. The core suite carries 19 header
 checks in `NatsTest/Client/Headers.lean`, five of them for the builder and merge
-surface, inside the 605 registered `nats-test` checks.
+surface, inside the 627 registered `nats-test` checks.
 
 ## The connection, Client and Service handles
 
@@ -801,8 +801,8 @@ a closed client or service handle whose connection remains open.
 failure first and appends the cleanup failures collected after a setup error.
 `.fetchRequest` reports a pull refused before anything was sent — a stream or
 consumer name that is not a single subject token, or a request the encoder will
-not write. `.unsupportedScheme` is declared at `Connection.lean:79` and matched
-by `ConnectionError.message` (`Connection.lean:126`, whose text says the client
+not write. `.unsupportedScheme` is declared at `Connection.lean:80` and matched
+by `ConnectionError.message` (`Connection.lean:127`, whose text says the client
 connects `tcp`, `tls`, `ws` and `wss` endpoints); the connection accepts all
 four `Endpoint` constructors and parses no URL, and the service routes serve
 all four carriers without constructing it.
@@ -899,6 +899,7 @@ structure Config where
   defaultRequestTimeoutMs : Nat := 5000
   defaultSubscriptionOptions : Nats.Options := {}
   subjectPrefix : Option String := none
+  apiPrefix : Nats.JetStream.ApiPrefix := .default
 ```
 
 Each default layers under a call on that handle: `defaultHeaders` is merged
@@ -910,8 +911,24 @@ when `Client.request` passes no timeout and `defaultSubscriptionOptions` when
 `Client.subscribe` or `Client.registerHandler` passes no options;
 `subjectPrefix`, when nonempty, turns application subject `s` into
 `prefix ++ "." ++ s` for publish, request, subscribe and registerHandler.
-`Client.fetch` and JetStream protocol subjects are not application subjects and
-are not prefixed.
+`apiPrefix` is the JetStream API root that protocol requests such as `fetch`
+address (`$JS.API` by default, or a domain/custom prefix from
+`Nats.JetStream.ApiPrefix`); the application `subjectPrefix` is never applied
+to JetStream protocol subjects, and a configured `apiPrefix` changes only the
+JetStream API/fetch request root, leaving payloads and data/ACK subjects
+unchanged and keeping the default `$JS.API...` request subjects byte-identical.
+`Runtime.Pull` and the service binding's pull mode call `Client.fetch` and
+inherit that handle prefix, while push delivery and raw ACK reply subjects are
+unchanged. `Nats.JetStream.ApiPrefix` builds `$JS.<domain>.API` with
+`ofDomain?` (one subject token; reserved server names are a server refusal) and
+accepts any dotted-token imported/remapped root with `ofPrefix?`. The live
+domain and prefix scenarios are the JetStream examples' runs against
+`nats-server` v2.15.3: the explicit-accounts case is static configuration only
+(no operator/JWT/resolver plane), a domain-configured server also accepts
+`$JS.API` on its default account so the contracts bind the observed configured
+wire subjects with same-run default-prefix controls, and observed domain ACK
+replies parsed as the 9-token v1 `$JS.ACK...` form so no domain-token ACK
+shape is claimed.
 
 Every handle operation verifies the calling lane against the connection and the
 handle's open state: `.wrongWorker` refuses a foreign worker, `.workerUnbound`
@@ -943,8 +960,11 @@ remains open. The handle's public operations are:
   subscription's mailbox after its queued prefix.
 - `Client.fetch client stream consumer
   (request : Nats.JetStream.Fetch.FetchRequest) (timeoutMs : Nat := 30000)` —
-  one-shot JetStream pull: publishes the consumer-next request on one
-  `FETCH.<inboxId>.<counter>` inbox without prefixing, returns the bounded
+  one-shot JetStream pull: publishes the consumer-next request on
+  `apiPrefix.subject "CONSUMER.MSG.NEXT.<stream>.<consumer>"` (the default
+  `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`, or the configured domain or
+  custom prefix), with its reply on one `FETCH.<inboxId>.<counter>` inbox that
+  the application `subjectPrefix` does not prefix, returns the bounded
   `Nats.JetStream.Fetch.Batch` with the status that ended it, and withdraws the
   inbox on every completion, refusal and deadline path. A deadline keeps the
   partial prefix; an inbox this open client refuses to withdraw is returned as
@@ -1534,7 +1554,7 @@ The client driver's selectors:
 | `connection-tls-facts` | C24: `Connection.tlsFacts?` for `tls`/`wss` including `serverName` overrides, `none` for `tcp`/`ws`, while connected and after close |
 | `client-tls-config` | C25: public client direct-TLS configuration: mTLS accepted with absent-certificate refused, server-name override accepted with mismatch refused, insecure-skip-verify refusal with zero accepted connections, custom-root and untrusted-chain controls |
 | `client-wss-config` | C26: public client WSS configuration: mTLS accepted with absent-certificate refused, server-name override accepted with mismatch refused, insecure-skip-verify and pair-only refusals with zero accepted connections, custom-root control |
-| `fetch` | public `Client.fetch` against a controlled loopback peer: the `FETCH` inbox, the bounded batch and terminal status, the local deadline's partial prefix and inbox withdrawal; it reaches no broker |
+| `fetch` | public `Client.fetch` against a controlled loopback peer: the default `$JS.API.CONSUMER.MSG.NEXT` request subject, the `FETCH` inbox, the bounded batch and terminal status, the local deadline's partial prefix and inbox withdrawal; it reaches no broker |
 | `cross-call` | one client opened under a carrier loop, with two requests issued through separate `Runtime.runOn` calls each returning its own answer |
 | `released-loop` | a client whose owning carrier loop was released: a public publish and a public close report the typed closed cause |
 | `worker-local` | WC2 worker identity: one connection per worker, a second live start refused with `.connectionExists`, off-worker and unbound operations refused with `.wrongWorker`/`.workerUnbound`, and the executor-taking start and typed refusal vocabulary; two worker lanes against a controlled loopback peer, reaching no broker |
@@ -1574,8 +1594,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-cluster cluster'
 ```
 
-The driver is built in the package build step (`scripts/check.sh:93`) and its
-`cluster` selector runs in the slow block (`scripts/check.sh:334`,
+The driver is built in the package build step (`scripts/check.sh:94`) and its
+`cluster` selector runs in the slow block (`scripts/check.sh:345`,
 sandbox-skipped); the default selector loops are unchanged.
 
 The service driver's selectors are `service`, `machine`, `drain`, `failure`,

@@ -1,6 +1,7 @@
 import Nats.Client
 import Nats.Client.Session
 import Nats.Headers.Builder
+import Nats.JetStream.ApiPrefix
 import Nats.JetStream.Fetch.Json
 import Nats.JetStream.Fetch.Receive
 import NatsTransport.LeanIn.Connection
@@ -28,10 +29,13 @@ handle refuses with `ConnectionError.handleClosed`.
 bytes (`Nats.Headers.mergeHeaders`), so a call entry wins and surviving defaults
 keep their declared order with duplicates preserved; `defaultRequestTimeoutMs`
 is used when a request passes no timeout; `defaultSubscriptionOptions` is used
-when subscribe or registerHandler passes no options; and `subjectPrefix` is
+when subscribe or registerHandler passes no options; `subjectPrefix` is
 applied to application subjects (`publish`, `request`, `subscribe`,
-`registerHandler`) as `prefix ++ "." ++ subject` when nonempty. Fetch and
-JetStream protocol subjects are not application subjects and are not prefixed.
+`registerHandler`) as `prefix ++ "." ++ subject` when nonempty; and `apiPrefix`
+is the JetStream API root that protocol requests address (`$JS.API` by default,
+or a domain/custom prefix from `Nats.JetStream.ApiPrefix`). Fetch requests
+derive their `CONSUMER.MSG.NEXT` subject from `apiPrefix`; the application
+`subjectPrefix` never applies to JetStream protocol subjects.
 
 **Close isolation.** `Client.close` (owning lane only) marks the handle closed,
 resolves its close latch, withdraws each subscription and durable registration
@@ -71,6 +75,11 @@ structure Config where
   /-- Optional subject prefix for application subjects: a nonempty prefix `p`
   turns `s` into `p ++ "." ++ s`. -/
   subjectPrefix : Option String := none
+  /-- The JetStream API root that protocol requests such as `fetch` address:
+  `$JS.API` by default, or a domain/custom prefix from
+  `Nats.JetStream.ApiPrefix`. Distinct from `subjectPrefix`, which applies only
+  to application subjects. -/
+  apiPrefix : Nats.JetStream.ApiPrefix := .default
 
 end Client
 
@@ -518,13 +527,16 @@ def unsubscribe (client : Client) (subscription : Subscription) :
     pure ())
 
 /-- Fetch one batch of messages from one pull consumer. The stream and consumer
-names and the generated protocol subjects are not prefixed. -/
+names are single subject tokens; the request subject derives from this handle's
+JetStream `apiPrefix` (`$JS.API` by default), and the application `subjectPrefix`
+never applies to it. -/
 def fetch (client : Client) (stream consumer : String)
     (request : Nats.JetStream.Fetch.FetchRequest) (timeoutMs : Nat := 30000) :
     LeanIn.Task.EAsync ConnectionError Nats.JetStream.Fetch.Batch := do
   ensureOpen client
   raceClose client
-    (Connection.Internal.fetch (connectionOf client) stream consumer request timeoutMs)
+    (Connection.Internal.fetch (connectionOf client) stream consumer request timeoutMs
+      (configOf client).apiPrefix)
 
 /-- Register a durable handler on the calling worker's connection: subscribe
 the subject on the connection's session and run `handler` on the connection's

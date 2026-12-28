@@ -73,3 +73,7 @@ moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 name = "jetstream-object-resume-refusal-contract"
 root = "JetStreamObjectResumeRefusalContract"
 moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-object-jo14-contract"
+root = "JetStreamObjectJO14Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]

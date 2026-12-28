@@ -12,7 +12,8 @@
 
   A started facade holds the worker's `Connection` (created by
   `Connection.startOn`) and a short-lived `Client` handle over it (created by
-  `Connection.client` with default settings).  Client operations publish,
+  `Connection.client` from the bridge configuration, including its JetStream
+  API prefix).  Client operations publish,
   request, subscribe, unsubscribe and fetch through the handle; flush, drain,
   close and the terminal wait operate on the connection.  The facade types keep
   their existing names so the examples' own code is unchanged; `ClientError`
@@ -24,6 +25,7 @@ import NatsTransport.LeanIn.Client
 import NatsTransport.LeanIn.Service
 import NatsTransport.LeanIn.JetStream
 import Nats.Service.Session
+import Nats.JetStream.ApiPrefix
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Leaf
 import LeanIn.Runtime.Blocking
@@ -67,6 +69,9 @@ structure Config where
   connectTimeoutMs : Nat := 5000
   /-- Whether an established-session loss is retried. -/
   allowReconnect : Bool := true
+  /-- The JetStream API root that fetch requests address: `$JS.API` by default,
+  or a domain/custom prefix from `Nats.JetStream.ApiPrefix`. -/
+  apiPrefix : Nats.JetStream.ApiPrefix := .default
 
 /-- Translate the example configuration onto the LeanIn connection's own. -/
 def Config.toLeanIn (config : Config) :
@@ -235,9 +240,9 @@ private def watchTerminal (client : Client) : IO Unit := do
   let _ ← spawnAsync client.runtime watch
   pure ()
 
-/-- Connect to the configured endpoint on a new client runtime, create the
-default client handle over the connection, and return the facade, or its
-refusal. -/
+/-- Connect to the configured endpoint on a new client runtime, create a client
+handle over the connection from the bridge configuration, and return the facade,
+or its refusal. -/
 def start (config : Config) : IO (Except ClientError Client) := do
   let handle ← newRuntime
   match ← runClient handle
@@ -245,7 +250,8 @@ def start (config : Config) : IO (Except ClientError Client) := do
   | .error error => pure (.error error)
   | .ok connection => do
     match ← runClient handle
-        (Nats.Transport.LeanIn.Connection.client connection {}) with
+        (Nats.Transport.LeanIn.Connection.client connection
+          { apiPrefix := config.apiPrefix }) with
     | .error error => do
       let _ ← runClient handle
         (Nats.Transport.LeanIn.Connection.close connection)

@@ -7,7 +7,9 @@
   <https://docs.nats.io/using-nats/developer/develop_jetstream/model_deep_dive>
 
   A KV bucket is the stream `KV_<bucket>` over `$KV.<bucket>.>`, so this layer
-  sequences the ordinary JetStream exchanges a bucket is made of:
+  sequences the ordinary JetStream exchanges a bucket is made of.  The API
+  subjects below are the defaults under `$JS.API`; a configured `apiPrefix`
+  replaces only that root, while every data publish stays on `$KV.<bucket>...`:
 
   * a bucket is created with `$JS.API.STREAM.CREATE.KV_<bucket>` and a minimal
     stream configuration, carrying the bucket's `allow_msg_ttl` flag;
@@ -58,6 +60,14 @@
     operation is its stored `KV-Operation` header; a pull delivery carries no
     stored `time`, and this client does not invent one.
 
+  Every API request subject is addressed under the client's `apiPrefix`, which
+  defaults to `$JS.API` and can be configured to a domain-scoped
+  `$JS.<domain>.API` or any imported or remapped prefix.  The prefix changes
+  only the JetStream API request subjects: bucket data publishes stay on
+  `$KV.<bucket>.<key>`, stored message headers and payloads are unchanged, and
+  the application `subjectPrefix` of LeanIn is a separate setting that never
+  applies to JetStream protocol subjects.
+
   The module is transport-neutral.  A `Host` supplies two bounded callbacks.
   One performs a request/reply exchange — subject, payload, timeout and
   optional header block — and returns the transport's own error type or the
@@ -92,6 +102,7 @@ import Nats.Headers
 import Nats.Request
 import Nats.JetStream.Api.Consumer
 import Nats.JetStream.Api.Stream
+import Nats.JetStream.ApiPrefix
 import Nats.JetStream.Fetch
 import Nats.JetStream.Get
 import Nats.JetStream.Ack
@@ -149,17 +160,23 @@ structure Host (transportError : Type) where
 
 end Client
 
-/-- A KV client: the host it runs over and the deadline its requests carry.
+/-- A KV client: the host it runs over, the deadline its requests carry and
+the JetStream API prefix its administration requests are addressed under.
 
 `timeoutMs` is the default every operation passes to the host.  A caller that
 needs a different bound builds a client with another value, so the deadline is
 client configuration rather than a hidden constant; it is never converted into
-a broker outcome. -/
+a broker outcome.
+
+`apiPrefix` addresses only JetStream API requests (`STREAM.*`, `CONSUMER.*`,
+`STREAM.MSG.GET`); bucket data publishes stay on `$KV.<bucket>.<key>`. -/
 structure Client (transportError : Type) where
   /-- The transport that performs the exchanges. -/
   host : Client.Host transportError
   /-- The deadline every request carries, in milliseconds. -/
   timeoutMs : Nat := 5000
+  /-- The root subject API requests are addressed under; `$JS.API` by default. -/
+  apiPrefix : ApiPrefix := .default
 
 namespace Client
 
@@ -540,8 +557,9 @@ private def createBody (config : BucketConfig) : Json :=
 
 /-- Create a bucket and return the broker's stream-create result.
 
-The exchange is one `$JS.API.STREAM.CREATE.KV_<bucket>` request whose body is
-the bucket's minimal stream configuration, including its `allow_msg_ttl`
+The exchange is one `$JS.API.STREAM.CREATE.KV_<bucket>` request by default (or
+the same route under `client.apiPrefix`) whose body is the bucket's minimal
+stream configuration, including its `allow_msg_ttl`
 flag.  `allowMsgTtl` is a create-time setting: an update preserves the
 server's current `allow_msg_ttl`.  A successful reply is the decoded
 `StreamCreateResponse`; a server refusal is `CreateError.apiError`, and a
@@ -554,7 +572,7 @@ def createBucket (client : Client transportError) (config : BucketConfig) :
   if config.history == 0 then
     return .error (.invalidRequest
       "a bucket asks for at least one revision per key: history is 0")
-  match Api.Stream.StreamSubject.create? config.streamName with
+  match Api.Stream.StreamSubject.create? config.streamName client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok subject =>
     match ← request client subject (createBody config).compress.toUTF8 none with
@@ -744,8 +762,9 @@ private def classifyStored (message : Get.StoredMessage) :
 
 /-- Get the last stored message for a key.
 
-The exchange is one `$JS.API.STREAM.MSG.GET.KV_<bucket>` request with
-`last_by_subj` set to `$KV.<bucket>.<key>`.  A stored value is the decoded
+The exchange is one `$JS.API.STREAM.MSG.GET.KV_<bucket>` request by default (or
+the same route under `client.apiPrefix`) with `last_by_subj` set to
+`$KV.<bucket>.<key>`.  A stored value is the decoded
 `StoredMessage`, carrying its subject, sequence and payload bytes.  The
 server's `(404, 10037)` no-message answer is `GetError.missing` with
 `Missing.noMessage`; a stored `KV-Operation: DEL` tombstone and a stored
@@ -762,7 +781,8 @@ def get (client : Client transportError) (bucket key : String) :
   let prepared : Except String (Get.GetRequest × Json) := do
     let keySubject ← Key.subject? bucket key
     let getRequest ←
-      Get.GetRequest.make? (streamName bucket) { last_by_subj := some keySubject }
+      Get.GetRequest.make? (streamName bucket)
+        { last_by_subj := some keySubject } client.apiPrefix
     let body ← getRequest.body?
     pure (getRequest, body)
   match prepared with
@@ -800,19 +820,6 @@ def keyExists (client : Client transportError) (bucket key : String) :
   | .error error => return .error error
 
 /-! ## Bucket administration -/
-
-/-- The `$JS.API.STREAM.UPDATE.{stream}` subject.
-
-The shared stream administration module exposes the create, info and delete
-subjects, not the update one, so this layer builds the single update subject it
-needs.  A name that is not a single subject token is refused for the same
-reason the shared constructors refuse it: a period, a space or a wildcard
-would address another subject rather than the stream. -/
-private def updateSubject? (stream : String) : Except String String :=
-  if isToken stream then
-    pure ("$JS.API.STREAM.UPDATE." ++ stream)
-  else
-    throw s!"{stream} is not a stream name: a stream name is a single nonempty subject token"
 
 /-- The raw `STREAM.INFO` configuration with the bucket's settings replaced.
 
@@ -972,7 +979,7 @@ private def readInfoPage (client : Client transportError) (stream filter : Strin
       (Api.Stream.StreamInfoResponse × Array (String × Nat))) := do
   match Api.Stream.InfoRequest.make? stream
       (some ({ subjects_filter := some filter, offset := some offset } :
-        Api.Stream.StreamInfoRequest)) with
+        Api.Stream.StreamInfoRequest)) client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok infoRequest =>
     match ← request client infoRequest.subject
@@ -1025,8 +1032,9 @@ private partial def collectSubjectPages (client : Client transportError)
 
 /-- Read a bucket's stream description and its per-subject message counts.
 
-The reads are `$JS.API.STREAM.INFO.KV_<bucket>` requests filtered to the
-bucket's `$KV.<bucket>.>` subjects, paged by offset: the server reports the
+The reads are `$JS.API.STREAM.INFO.KV_<bucket>` requests by default (or the
+same routes under `client.apiPrefix`) filtered to the bucket's
+`$KV.<bucket>.>` subjects, paged by offset: the server reports the
 `state.subjects` breakdown only for a filtered request, and reports at most
 100000 subjects per page.  The first page's typed response is the result's
 `stream` — the stream's configuration (the bucket's history as
@@ -1065,7 +1073,8 @@ def bucketInfo (client : Client transportError) (bucket : String) :
 per-key counts.
 
 The reads are exactly `bucketInfo`'s bounded sequence of filtered, offset-paged
-`$JS.API.STREAM.INFO.KV_<bucket>` requests, projected through
+`$JS.API.STREAM.INFO.KV_<bucket>` requests by default (or the same routes
+under `client.apiPrefix`), projected through
 `BucketInfo.status`; this adds no exchange sequence and returns the same
 `BucketInfoError` cases.  `messages`, `bytes` and `lastSeq` come from the
 stream state, `history` is the server's configured `max_msgs_per_subject`
@@ -1086,7 +1095,8 @@ member of the current configuration is preserved as the server reported it.
 `allowMsgTtl` is a create-time setting: an update does not send or compare
 `allow_msg_ttl`, so the server's current value is preserved.
 The sequence is one `$JS.API.STREAM.INFO.KV_<bucket>` read followed by one
-`$JS.API.STREAM.UPDATE.KV_<bucket>` request carrying the whole configuration.
+`$JS.API.STREAM.UPDATE.KV_<bucket>` request by default (or the same routes
+under `client.apiPrefix`) carrying the whole configuration.
 
 The raw configuration object is carried forward rather than the decoded
 `StreamConfig`, because the decoded model does not name every member the
@@ -1106,10 +1116,10 @@ def updateBucket (client : Client transportError) (config : BucketConfig) :
     return .error (.invalidRequest
       "a bucket asks for at least one revision per key: history is 0")
   let stream := BucketConfig.streamName config
-  match updateSubject? stream with
+  match Api.Stream.StreamSubject.update? stream client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok updateSubject =>
-    match Api.Stream.InfoRequest.make? stream none with
+    match Api.Stream.InfoRequest.make? stream none client.apiPrefix with
     | .error message => return .error (.invalidRequest message)
     | .ok infoRequest =>
       match ← request client infoRequest.subject
@@ -1148,14 +1158,15 @@ def updateBucket (client : Client transportError) (config : BucketConfig) :
 
 /-- Delete a bucket's stream and, with it, the stream's consumers.
 
-The exchange is one `$JS.API.STREAM.DELETE.KV_<bucket>` request with an empty
-body.  JetStream removes a stream's consumers together with the stream, so a
+The exchange is one `$JS.API.STREAM.DELETE.KV_<bucket>` request by default (or
+the same route under `client.apiPrefix`) with an empty body.  JetStream
+removes a stream's consumers together with the stream, so a
 successful delete leaves neither the bucket's stream nor any consumer it held.
 A reply with `success: false` is `.notDeleted` rather than a deletion, and a
 server refusal keeps the whole `ApiError`. -/
 def deleteBucket (client : Client transportError) (bucket : String) :
     IO (Except (DeleteBucketError transportError) Unit) := do
-  match Api.Stream.DeleteRequest.make? (streamName bucket) with
+  match Api.Stream.DeleteRequest.make? (streamName bucket) client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok deleteRequest =>
     match ← request client deleteRequest.subject
@@ -1177,7 +1188,8 @@ def deleteBucket (client : Client transportError) (bucket : String) :
 
 /-- Purge every stored message in a bucket and return the purged count.
 
-The exchange is one `$JS.API.STREAM.PURGE.KV_<bucket>` request whose body is
+The exchange is one `$JS.API.STREAM.PURGE.KV_<bucket>` request by default (or
+the same route under `client.apiPrefix`) whose body is
 `{"filter":"$KV.<bucket>.>"}`, so only the bucket's own subjects are purged.
 The server removes every stored message under the bucket, including `DEL`
 tombstones and `PURGE` markers, while the stream, its configuration and its
@@ -1199,7 +1211,7 @@ failure each keep their own case.  A bucket whose stream name is not a single
 subject token is `.invalidRequest` before any exchange. -/
 def purgeBucket (client : Client transportError) (bucket : String) :
     IO (Except (PurgeBucketError transportError) Nat) := do
-  match BucketPurgeRequest.make? bucket with
+  match BucketPurgeRequest.make? bucket client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok purgeRequest =>
     match ← request client purgeRequest.subject
@@ -1224,14 +1236,15 @@ over.
 
 `config` decides the start policy, filter and acknowledgement policy; this
 helper performs one checked `$JS.API.CONSUMER.CREATE.{stream}.{consumer}`
-exchange and decodes its typed result.  The subject constructor refuses a
+exchange by default (or the same route under `client.apiPrefix`) and decodes
+its typed result.  The subject constructor refuses a
 stream or consumer name that is not a single subject token and a configuration
 naming another consumer, and the response's consumer description is returned
 so a caller reads the settings the server applied. -/
 private def createConsumer (client : Client transportError) (stream consumer : String)
     (config : ConsumerConfig) :
     IO (Except (ConsumerError transportError) Api.Consumer.ConsumerInfo) := do
-  match Api.Consumer.CreateRequest.make? stream consumer stream config with
+  match Api.Consumer.CreateRequest.make? stream consumer stream config client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok createRequest =>
     match ← request client createRequest.subject
@@ -1248,13 +1261,14 @@ private def createConsumer (client : Client transportError) (stream consumer : S
 
 /-- Read a consumer's typed description.
 
-The exchange is one `$JS.API.CONSUMER.INFO.{stream}.{consumer}` request with an
-empty body.  History reads `num_pending` from the answer as its finite bound;
+The exchange is one `$JS.API.CONSUMER.INFO.{stream}.{consumer}` request by
+default (or the same route under `client.apiPrefix`) with an empty body.
+History reads `num_pending` from the answer as its finite bound;
 a refusal, a malformed answer and a transport or request failure each keep
 their own `ConsumerError` case. -/
 private def consumerInfo (client : Client transportError) (stream consumer : String) :
     IO (Except (ConsumerError transportError) Api.Consumer.ConsumerInfo) := do
-  match Api.Consumer.InfoRequest.make? stream consumer with
+  match Api.Consumer.InfoRequest.make? stream consumer client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok infoRequest =>
     match ← request client infoRequest.subject
@@ -1271,13 +1285,14 @@ private def consumerInfo (client : Client transportError) (stream consumer : Str
 
 /-- Delete a consumer and require the server to report it deleted.
 
-The exchange is one `$JS.API.CONSUMER.DELETE.{stream}.{consumer}` request with
-an empty body.  A success `type` carrying `success: true` is the deletion; a
+The exchange is one `$JS.API.CONSUMER.DELETE.{stream}.{consumer}` request by
+default (or the same route under `client.apiPrefix`) with an empty body.  A
+success `type` carrying `success: true` is the deletion; a
 `success: false` answer is `ConsumerError.notDeleted` and an `error` member is
 the typed API error, so an undeleted consumer is never reported as stopped. -/
 private def deleteConsumer (client : Client transportError) (stream consumer : String) :
     IO (Except (ConsumerError transportError) Unit) := do
-  match Api.Consumer.DeleteRequest.make? stream consumer with
+  match Api.Consumer.DeleteRequest.make? stream consumer client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok deleteRequest =>
     match ← request client deleteRequest.subject

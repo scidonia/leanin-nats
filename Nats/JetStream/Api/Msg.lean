@@ -1,7 +1,8 @@
 /-
-  The stream-message delete exchange: the `$JS.API.STREAM.MSG.DELETE.{stream}`
-  request subject, the request that carries the sequence and erase flag, and
-  the typed response.
+  The stream-message delete exchange: the stream-message delete request
+  subject (by default `$JS.API.STREAM.MSG.DELETE.{stream}`, or the same route
+  under a configured `ApiPrefix`), the request that carries the sequence and
+  erase flag, and the typed response.
 
   A `STREAM.MSG.DELETE` request removes one stored message from a stream by its
   stream sequence.  The stream name is the subject's final token, and a name
@@ -37,6 +38,7 @@
 -/
 import Lean.Data.Json
 import Nats.Subject
+import Nats.JetStream.ApiPrefix
 import Nats.JetStream.Api.Error
 
 namespace Nats
@@ -50,14 +52,16 @@ open Lean
 
 namespace MsgDeleteSubject
 
-/-- The `$JS.API.STREAM.MSG.DELETE.{stream}` subject.
+/-- The `$JS.API.STREAM.MSG.DELETE.{stream}` subject by default, or the same
+route under `apiPrefix`.
 
 A stream name is the subject's final token; a name that is not a single
 subject token is refused rather than concatenated, because it would change the
 subject's token count or inject a wildcard. -/
-def delete? (stream : String) : Except String String :=
+def delete? (stream : String) (apiPrefix : ApiPrefix := .default) :
+    Except String String :=
   if isToken stream then
-    pure s!"$JS.API.STREAM.MSG.DELETE.{stream}"
+    pure (apiPrefix.subject s!"STREAM.MSG.DELETE.{stream}")
   else
     throw s!"{stream} is not a stream name: a stream name is a single nonempty subject token"
 
@@ -71,7 +75,8 @@ and the optional no-erase flag.
 `no_erase` defaults to `false`, the server's erase path; a request that sets it
 asks the server to remove the message without erasing its content. -/
 structure MsgDeleteRequest where
-  /-- `$JS.API.STREAM.MSG.DELETE.{stream}`. -/
+  /-- `$JS.API.STREAM.MSG.DELETE.{stream}` by default, or under the configured
+  API prefix. -/
   subject : String
   /-- The stream sequence of the message to delete. -/
   seq : UInt64
@@ -83,11 +88,12 @@ structure MsgDeleteRequest where
 
 namespace MsgDeleteRequest
 
-/-- Build a delete request for `stream` at `seq`, refusing a name that is not a
-single subject token. -/
-def make? (stream : String) (seq : UInt64) (no_erase : Bool := false) :
+/-- Build a delete request for `stream` at `seq` under `apiPrefix`, refusing a
+name that is not a single subject token. -/
+def make? (stream : String) (seq : UInt64) (no_erase : Bool := false)
+    (apiPrefix : ApiPrefix := .default) :
     Except String MsgDeleteRequest := do
-  let subject ← MsgDeleteSubject.delete? stream
+  let subject ← MsgDeleteSubject.delete? stream apiPrefix
   pure { subject, seq, no_erase }
 
 /-- The request body: `seq` as its unsigned decimal number, and `no_erase`

@@ -1,6 +1,8 @@
 /-
-  The stream-message get exchange: the `$JS.API.STREAM.MSG.GET.{stream}`
-  request subject, the selector a request carries, and the typed response.
+  The stream-message get exchange: the stream-message get request subject (by
+  default `$JS.API.STREAM.MSG.GET.{stream}`, or the same route under a
+  configured `ApiPrefix`), the selector a request carries, and the typed
+  response.
 
   A `STREAM.MSG.GET` request reads one stored message from a stream.  Its
   selector names the message in one of four ways: `seq` alone reads that stream
@@ -37,6 +39,7 @@
 -/
 import Lean.Data.Json
 import Nats.Subject
+import Nats.JetStream.ApiPrefix
 import Nats.JetStream.Api.Error
 
 namespace Nats
@@ -49,14 +52,16 @@ open Lean
 
 namespace GetSubject
 
-/-- The `$JS.API.STREAM.MSG.GET.{stream}` subject.
+/-- The `$JS.API.STREAM.MSG.GET.{stream}` subject by default, or the same route
+under `apiPrefix`.
 
 A stream name is the subject's final token; a name that is not a single
 subject token is refused rather than concatenated, because it would change the
 subject's token count or inject a wildcard. -/
-def get? (stream : String) : Except String String :=
+def get? (stream : String) (apiPrefix : ApiPrefix := .default) :
+    Except String String :=
   if isToken stream then
-    pure s!"$JS.API.STREAM.MSG.GET.{stream}"
+    pure (apiPrefix.subject s!"STREAM.MSG.GET.{stream}")
   else
     throw s!"{stream} is not a stream name: a stream name is a single nonempty subject token"
 
@@ -106,7 +111,8 @@ end GetSelector
 /-- A stream-message get exchange: the request subject and the selector it
 carries. -/
 structure GetRequest where
-  /-- `$JS.API.STREAM.MSG.GET.{stream}`. -/
+  /-- `$JS.API.STREAM.MSG.GET.{stream}` by default, or under the configured
+  API prefix. -/
   subject : String
   /-- How the stored message is selected. -/
   selector : GetSelector
@@ -114,10 +120,11 @@ structure GetRequest where
 
 namespace GetRequest
 
-/-- Build a get request for `stream`, refusing a name that is not a single
-subject token and a selector whose members the server refuses. -/
-def make? (stream : String) (selector : GetSelector) : Except String GetRequest := do
-  let subject ← GetSubject.get? stream
+/-- Build a get request for `stream` under `apiPrefix`, refusing a name that is
+not a single subject token and a selector whose members the server refuses. -/
+def make? (stream : String) (selector : GetSelector)
+    (apiPrefix : ApiPrefix := .default) : Except String GetRequest := do
+  let subject ← GetSubject.get? stream apiPrefix
   let selector ← GetSelector.validate? selector
   pure { subject, selector }
 
