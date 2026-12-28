@@ -59,6 +59,19 @@
   acknowledges on delivery and keeps no bookkeeping, so the loop dispatches
   without taking a delivery or publishing a settlement.
 
+  Under `.explicit`, `.all` and `.flowControl` a `.working` outcome publishes
+  the runtime's working acknowledgement (`+WPI`) on the delivery's exact raw
+  reply subject.  It is nonterminal: the delivery stays pending, the server
+  restarts its acknowledgement wait, and a redelivery reaches the handler
+  again.  Under `.all` and `.flowControl` the sequence stays nonterminal in the
+  completion frontier and withholds later cumulative acknowledgements until a
+  redelivery decides terminally.  Under `.none` raw `Push.run` is dispatch-only
+  and ignores every handler outcome, `.working` included; the service binding
+  refuses `.working` under push `.none` before any result or settlement
+  publication, and a raw `Msg.reply` publication or `AckKind.inProgress`
+  remains the documented escape hatch for a caller that needs a working
+  acknowledgement where the binding refuses it.
+
   Configuration is validated before any transport call.  A zero
   `maxInFlight`, a grouped consumer whose acknowledgement policy is not
   `.explicit`, a `.none` consumer that also declares a finite `maxAckPending`,
@@ -1594,9 +1607,13 @@ private partial def drive {Client Subscription Error : Type}
 /-- Subscribe to the consumer's delivery subject and dispatch every delivery the
 subscription receives to the caller's handler, until the subscription ends.
 
-Under `.explicit` or `.all` each delivery is taken into the delivery engine's
-model and its handler outcome is published as a settlement on the delivery's own
-reply subject; under `.none` the loop dispatches without taking or settling.
+Under `.explicit`, `.all` or `.flowControl` each delivery is taken into the
+delivery engine's model and its handler outcome is published as a settlement on
+the delivery's own reply subject, with `.working` publishing `+WPI` on the
+delivery's exact raw reply subject and leaving the delivery pending so its
+acknowledgement wait restarts and a redelivery reaches the handler again; under
+`.none` the loop dispatches without taking or settling and ignores every handler
+outcome, `.working` included.
 Handlers run concurrently, one per accepted stream sequence, while the delivery
 engine, the completion frontier, and the published settlements are serialized
 under one coordinator mutex.

@@ -145,6 +145,10 @@ partial def servePull (client : Client) (publishResult : ResultPublish) : IO UIn
   | .error (.invalidConfiguration message) =>
     IO.eprintln s!"jetstream service (pull): {message}"
     return 1
+  | .error (.unsupportedOutcome outcome) =>
+    IO.eprintln
+      s!"jetstream service (pull): the handler chose an outcome this binding cannot settle: {repr outcome}"
+    return 1
   | .error (.pull failure) =>
     IO.eprintln s!"jetstream service (pull): {describeFailure failure}"
     return 1

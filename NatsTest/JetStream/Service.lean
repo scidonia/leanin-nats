@@ -49,6 +49,16 @@
   settles its delivery `+ACK`.  A pull binding whose acknowledgement policy is
   `.all`, `.none` or `.flowControl` is refused before any fetch, while an
   explicit pull control reaches the fetch operation.
+
+  The working checks cover the exposed and refused cases: an ungrouped `.all`
+  push binding over two works whose first handler decides `.working` and whose
+  second decides `.ack` publishes exactly one working settlement on the first
+  work's reply and withholds the later cumulative acknowledgement, while an
+  ungrouped `.none` push binding whose handler returns `.working` through
+  either `.settle` or `.answer` returns `.error (.unsupportedOutcome .working)`
+  with one handler invocation, no result publication and no settlement.  The
+  grouped explicit working check remains the control publishing `+WPI` on its
+  own reply.
 -/
 import Nats.JetStream.Service
 import NatsTest.Harness
@@ -742,6 +752,133 @@ def pullNonExplicitRefusedBeforeFetch : IO Result := do
           s!"none: {none.detail}; all: {all.detail}; flow-control: \
              {flowControl.detail}; explicit: {explicit.detail}" }
 
+/-- Run one ungrouped `.all` push binding over two deliveries: the handler
+decides `.working` for the first work and `.ack` for the second.
+
+The working settlement must publish on the first work's own reply, and the
+later cumulative acknowledgement must stay withheld because the first sequence
+remains nonterminal in the completion frontier.  The run must subscribe with no
+group, flush once, read both deliveries and end `.closed`. -/
+private def runPushAllWorkingCase : IO Observation := do
+  let first := scriptedAddress 7 1
+  let second := scriptedAddress 8 2
+  let firstReply := acknowledgementSubject first
+  let secondReply := acknowledgementSubject second
+  let deliveries := [deliveredWork first, deliveredWork second]
+  let script ← newScript deliveries
+  let binding : Nats.JetStream.Service.Binding Unit Unit String :=
+    { spec :=
+        { delivery := deliveryWithPolicy .all
+          deliverSubject := some deliverySubject }
+      mode := .push (scriptOps script) none
+      handler := fun _ address => do
+        match address with
+        | some parsed =>
+          if parsed.streamSeq == first.streamSeq then
+            pure (.settle .working)
+          else
+            pure (.settle .ack)
+        | none => pure (.settle .ack)
+      publish := fun _ _ _ => pure (.ok ()) }
+  let outcome ← Nats.JetStream.Service.run binding ()
+  let subscriptions ← script.subscriptions.get
+  let flushes ← script.flushes.get
+  let reads ← script.reads.get
+  let settlements ← script.settlements.get
+  let expectedSettlements : List (String × Delivery.Settlement) :=
+    [(firstReply, .working 0)]
+  let withheld := countOf (secondReply, Delivery.Settlement.ack) settlements == 0
+  let completed :=
+    match outcome with
+    | .ok .closed => true
+    | _ => false
+  pure
+    { ok :=
+        subscriptions == [(deliverySubject, none)] &&
+          flushes == [5000] &&
+          reads == deliveries &&
+          settlements == expectedSettlements && withheld && completed
+      detail :=
+        s!"subscriptions {repr subscriptions}, flushes {repr flushes}, \
+           reads {repr reads}, settlements {repr settlements}, \
+           outcome {repr outcome}" }
+
+/-- Run one ungrouped `.none` push binding over one delivered work whose
+handler returns `reply`.
+
+The handler runs once, no result is published and no settlement accepted, and
+the run returns `.error (.unsupportedOutcome .working)`. -/
+private def runPushNoneWorkingRefusalCase (reply : Nats.JetStream.Service.Reply) :
+    IO Observation := do
+  let address := scriptedAddress 7 1
+  let delivery := deliveredWork address
+  let script ← newScript [delivery]
+  let handled ← IO.mkRef ([] : List Nats.Msg)
+  let published ← IO.mkRef ([] : List String)
+  let binding : Nats.JetStream.Service.Binding Unit Unit String :=
+    { spec :=
+        { delivery := deliveryWithPolicy .none
+          deliverSubject := some deliverySubject }
+      mode := .push (scriptOps script) none
+      handler := fun message _ => do
+        handled.modify (fun messages => messages ++ [message])
+        pure reply
+      publish := fun _ inbox _body => do
+        published.modify (fun entries => entries ++ [inbox])
+        pure (.ok ()) }
+  let outcome ← Nats.JetStream.Service.run binding ()
+  let subscriptions ← script.subscriptions.get
+  let flushes ← script.flushes.get
+  let reads ← script.reads.get
+  let settlements ← script.settlements.get
+  let handledMessages ← handled.get
+  let publishedInboxes ← published.get
+  let expected : Nats.JetStream.Service.Failure String :=
+    .unsupportedOutcome .working
+  let refused :=
+    match outcome with
+    | .error failure => failure == expected
+    | .ok _ => false
+  pure
+    { ok :=
+        subscriptions == [(deliverySubject, none)] &&
+          flushes == [5000] &&
+          reads == [delivery] &&
+          handledMessages == [delivery] &&
+          publishedInboxes.isEmpty &&
+          settlements.isEmpty && refused
+      detail :=
+        s!"subscriptions {repr subscriptions}, flushes {repr flushes}, \
+           reads {repr reads}, handled {repr handledMessages}, published \
+           {repr publishedInboxes}, settlements {repr settlements}, \
+           outcome {repr outcome}" }
+
+/-- An ungrouped `.all` push service publishes a working outcome as one
+working settlement on its own reply and withholds a later cumulative
+acknowledgement behind the nonterminal sequence. -/
+def allExposesWorkingAndWithholdsLaterAck : IO Result := do
+  let name :=
+    "an ungrouped all push service publishes a working outcome on its own \
+     reply and withholds a later cumulative acknowledgement until the working \
+     sequence is terminal"
+  attempt name runPushAllWorkingCase
+
+/-- An ungrouped `.none` push service refuses a handler's `.working` outcome
+through both `.settle` and `.answer` before publishing any result or
+settlement, with the handler invoked once. -/
+def noneRefusesWorking : IO Result := do
+  let name :=
+    "an ungrouped none push service refuses a working outcome through settle \
+     and answer before any result or settlement publication"
+  attempt name do
+    let settled ← runPushNoneWorkingRefusalCase (.settle .working)
+    let answered ←
+      runPushNoneWorkingRefusalCase
+        (.answer "results.inbox" "ok".toUTF8 .working)
+    pure
+      { ok := settled.ok && answered.ok
+        detail := s!"settle: {settled.detail}; answer: {answered.detail}" }
+
 /-- Every JetStream service check. -/
 def run : IO (List Result) := do
   let grouped ← settlesEachWorkOnce
@@ -757,8 +894,10 @@ def run : IO (List Result) := do
   let pushAllPending ← refusesPushAllWithMaxAckPending
   let pushAll ← pushAllSettlesCumulatively
   let pullNonExplicit ← pullNonExplicitRefusedBeforeFetch
+  let allWorking ← allExposesWorkingAndWithholdsLaterAck
+  let noneWorking ← noneRefusesWorking
   return [grouped, control, working, all, none, flowControl, dispatchOnly,
     unaddressed, nonePending, pushFlowControl, pushAllPending, pushAll,
-    pullNonExplicit]
+    pullNonExplicit, allWorking, noneWorking]
 
 end NatsTest.JetStream.Service

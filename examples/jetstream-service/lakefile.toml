@@ -117,6 +117,17 @@ name = "jetstream-service-ack-policy-all-contract"
 root = "JetStreamServiceAckPolicyAllContract"
 moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 
+# A test-only executable: the live working-settlement contract.  It is an
+# in-process library caller that runs push and pull services through
+# `Nats.JetStream.Service`, checks the working outcome's exposure, typed
+# refusal and settlement ordering, and observes the broker's protocol trace.
+# It is not a default target; the gate builds it by name before it runs the
+# working scenario.
+[[lean_exe]]
+name = "jetstream-service-working-contract"
+root = "JetStreamServiceWorkingContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+
 # Native scenario drivers for JS1-JS3; scripts/test.sh builds the selected
 # one by name. JS4 drives only the pull server's process boundary and keeps
 # the interpreter runner.

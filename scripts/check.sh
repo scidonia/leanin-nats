@@ -279,6 +279,8 @@ live "examples/jetstream-service: ungrouped none push dispatches without settlem
 
 live "examples/jetstream-service: ungrouped all push settles cumulatively and refuses unsafe policy configurations (JSB5)" bash examples/jetstream-service/scripts/test.sh JSB5
 
+live "examples/jetstream-service: working outcome is exposed under explicit and all with ordered nonterminal settlement and refused under none (JSB6)" bash examples/jetstream-service/scripts/test.sh JSB6
+
 step "examples/jetstream-queue: build"
 (cd examples/jetstream-queue && lake build)
 

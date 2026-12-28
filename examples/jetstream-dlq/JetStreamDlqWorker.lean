@@ -130,6 +130,10 @@ def serve (client : Client) (publishResult : ResultPublish) : IO UInt32 := do
   | .error (.invalidConfiguration message) =>
     IO.eprintln s!"jetstream dlq (push): {message}"
     return 1
+  | .error (.unsupportedOutcome outcome) =>
+    IO.eprintln
+      s!"jetstream dlq (push): the handler chose an outcome this binding cannot settle: {repr outcome}"
+    return 1
   | .error (.push failure) =>
     IO.eprintln s!"jetstream dlq (push): {describeFailure failure}"
     return 1

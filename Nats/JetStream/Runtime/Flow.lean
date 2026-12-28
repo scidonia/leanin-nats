@@ -49,6 +49,17 @@
   `invalid Push config:`.  This module adds no validation of its own and keeps
   the flow-control reply-header limitation described above.
 
+  A `.working` outcome is forwarded to Push as its existing settlement path:
+  under `.explicit`, `.all` and `.flowControl` it publishes `+WPI` on the
+  delivery's exact raw reply subject and leaves the delivery pending so the
+  acknowledgement wait restarts; under `.none` raw `Push.run` ignores it like
+  any other handler outcome.  The service binding refuses `.flowControl`
+  bindings before transport and refuses `.working` under push `.none` as
+  `unsupportedOutcome` before any result or settlement publication; a raw
+  `Msg.reply` publication or `AckKind.inProgress` remains the documented escape
+  hatch for a caller that needs a working acknowledgement where the binding
+  refuses it.
+
   A control reply is published only after every piece of work the loop accepted
   has finished, under every acknowledgement policy, `.none` included:
 

@@ -118,7 +118,15 @@
   an `AckNone` consumer has no acknowledgement subscription or reply and so is
   not dispatch-only under pull, and a cumulative or flow-control consumer has no
   completion frontier here.  The runtime itself changes nothing for those
-  policies.
+  policies.  Under the supported explicit policy a handler's `.working` outcome
+  settles as `+WPI` on the delivery's exact raw acknowledgement reply after the
+  handler returns and after any answered result publication succeeded; it
+  leaves the server delivery pending with the acknowledgement wait restarted,
+  and its redelivery reaches the handler again.  The service binding refuses
+  `.working` under push `.none` before any result or settlement publication, and
+  a raw `Msg.reply` publication or `AckKind.inProgress` remains the documented
+  escape hatch for a caller that needs a working acknowledgement where the
+  binding refuses it.
 
   <https://docs.nats.io/nats-concepts/jetstream/consumers#pullconsumers>
 -/

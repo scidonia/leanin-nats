@@ -12,6 +12,7 @@
 #   JSB3               JetStreamServiceGroupedPolicyContract.lean (built executable)
 #   JSB4               JetStreamServiceAckPolicyNoneContract.lean (built executable)
 #   JSB5               JetStreamServiceAckPolicyAllContract.lean (built executable)
+#   JSB6               JetStreamServiceWorkingContract.lean (built executable)
 #
 # The broker is `nats-server -js` with a store directory under this run's
 # temporary directory, listening on a kernel-chosen loopback port.  The store
@@ -37,7 +38,7 @@
 # broker's process id in `NATS_JETSTREAM_SERVICE_BROKER_PID`; no other selector
 # receives it.
 #
-# JSB1's, JSB2's, JSB3's, JSB4's and JSB5's drivers are non-default `lean_exe` targets,
+# JSB1's, JSB2's, JSB3's, JSB4's, JSB5's and JSB6's drivers are non-default `lean_exe` targets,
 # because they import the service binding module that none of the default
 # targets build.  Each selector builds its target and runs it with the broker's
 # port as its first argument and the same environment variables; the driver
@@ -45,7 +46,7 @@
 #
 # Run from the flake's shell:
 #
-#   nix develop -c bash examples/jetstream-service/scripts/test.sh [JS2|JS3|JS4|JSB1|JSB2|JSB3|JSB4|JSB5]
+#   nix develop -c bash examples/jetstream-service/scripts/test.sh [JS2|JS3|JS4|JSB1|JSB2|JSB3|JSB4|JSB5|JSB6]
 set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -111,8 +112,14 @@ case "$selector" in
     exe_target="jetstream-service-ack-policy-all-contract"
     exe_name="jetstream-service-ack-policy-all-contract"
     ;;
+  JSB6)
+    driver="JetStreamServiceWorkingContract.lean"
+    trace=1
+    exe_target="jetstream-service-working-contract"
+    exe_name="jetstream-service-working-contract"
+    ;;
   *)
-    echo "unknown scenario selector '$selector': expected JS2, JS3, JS4, JSB1, JSB2, JSB3, JSB4, JSB5, or no argument for JS1" >&2
+    echo "unknown scenario selector '$selector': expected JS2, JS3, JS4, JSB1, JSB2, JSB3, JSB4, JSB5, JSB6, or no argument for JS1" >&2
     exit 2
     ;;
 esac
