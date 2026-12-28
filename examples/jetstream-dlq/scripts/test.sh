@@ -7,6 +7,7 @@
 #   duplicate                         JetStreamDlqDuplicateContract.lean
 #   dead-letter    JDP2               JetStreamDlqDeadLetterContract.lean
 #   eviction       JDP3               JetStreamDlqEvictionContract.lean
+#   policy-boundary JDP4              JetStreamDlqPolicyBoundaryContract.lean
 #
 # The broker is `nats-server -js` with a store directory under this run's
 # temporary directory, listening on a kernel-chosen loopback port.  The store
@@ -27,7 +28,7 @@
 #
 # Run from the flake's shell:
 #
-#   nix develop -c bash examples/jetstream-dlq/scripts/test.sh [duplicate|dead-letter|eviction]
+#   nix develop -c bash examples/jetstream-dlq/scripts/test.sh [duplicate|dead-letter|eviction|policy-boundary]
 set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -49,8 +50,12 @@ case "$selector" in
     exe_target="jetstream-dlq-eviction-contract"
     exe_name="jetstream-dlq-eviction-contract"
     ;;
+  policy-boundary)
+    exe_target="jetstream-dlq-policy-boundary-contract"
+    exe_name="jetstream-dlq-policy-boundary-contract"
+    ;;
   *)
-    echo "unknown scenario selector '$selector': expected duplicate, dead-letter, eviction, or no argument for duplicate" >&2
+    echo "unknown scenario selector '$selector': expected duplicate, dead-letter, eviction, policy-boundary, or no argument for duplicate" >&2
     exit 2
     ;;
 esac

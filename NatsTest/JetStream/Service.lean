@@ -59,8 +59,15 @@
   with one handler invocation, no result publication and no settlement.  The
   grouped explicit working check remains the control publishing `+WPI` on its
   own reply.
+
+  The delivery-policy validation check runs `Policy.run` over scripted
+  bindings: an explicit control reaches the transport and settles its delivery
+  `+ACK`, each non-explicit binding is refused before any transport call with
+  the exact `invalidConfiguration` message for the acknowledgement policy, and
+  the capacity and attempt-bound checks precede that refusal.
 -/
 import Nats.JetStream.Service
+import Nats.JetStream.Service.Policy
 import NatsTest.Harness
 
 namespace NatsTest.JetStream.Service
@@ -879,6 +886,127 @@ def noneRefusesWorking : IO Result := do
       { ok := settled.ok && answered.ok
         detail := s!"settle: {settled.detail}; answer: {answered.detail}" }
 
+/-- Run the scripted delivery-policy explicit control: one addressed delivery
+over the scripted transport whose handler settles `.ack`.
+
+The policy must pass validation, subscribe with no group, flush once, read the
+delivery, invoke the handler once, settle `+ACK` on its own reply and end
+`.closed`. -/
+private def runPolicyExplicitCase : IO Observation := do
+  let address := scriptedAddress 7 1
+  let reply := acknowledgementSubject address
+  let delivery := deliveredWork address
+  let script ← newScript [delivery]
+  let handled ← IO.mkRef ([] : List Nats.Msg)
+  let binding : Nats.JetStream.Service.Binding Unit Unit String :=
+    { spec :=
+        { delivery := explicitDelivery
+          deliverSubject := some deliverySubject }
+      mode := .push (scriptOps script) none
+      handler := fun message _ => do
+        handled.modify (fun messages => messages ++ [message])
+        pure (.settle .ack)
+      publish := fun _ _ _ => pure (.ok ()) }
+  let policy ← Nats.JetStream.Service.Policy.new
+    { capacity := 4
+      maxAttempts := 3
+      delayMs := 0
+      key := fun _ => none
+      deadLetter := "policy.dlq" }
+  let outcome ← Nats.JetStream.Service.Policy.run policy binding ()
+  let subscriptions ← script.subscriptions.get
+  let flushes ← script.flushes.get
+  let reads ← script.reads.get
+  let settlements ← script.settlements.get
+  let handledMessages ← handled.get
+  let completed :=
+    match outcome with
+    | .ok .closed => true
+    | _ => false
+  pure
+    { ok :=
+        subscriptions == [(deliverySubject, none)] &&
+          flushes == [5000] &&
+          reads == [delivery] &&
+          handledMessages == [delivery] &&
+          settlements == [(reply, .ack)] && completed
+      detail :=
+        s!"subscriptions {repr subscriptions}, flushes {repr flushes}, \
+           reads {repr reads}, handled {repr handledMessages}, settlements \
+           {repr settlements}, outcome {repr outcome}" }
+
+/-- Run one scripted delivery-policy refusal case and require no transport
+call, no handler invocation and no settlement beside the exact failure. -/
+private def runPolicyRefusalCase (ackPolicy : AckPolicy) (capacity maxAttempts : Nat)
+    (expectedMessage : String) : IO Observation := do
+  let address := scriptedAddress 7 1
+  let delivery := deliveredWork address
+  let script ← newScript [delivery]
+  let handled ← IO.mkRef ([] : List Nats.Msg)
+  let binding : Nats.JetStream.Service.Binding Unit Unit String :=
+    { spec :=
+        { delivery := deliveryWithPolicy ackPolicy
+          deliverSubject := some deliverySubject }
+      mode := .push (scriptOps script) none
+      handler := fun message _ => do
+        handled.modify (fun messages => messages ++ [message])
+        pure (.settle .ack)
+      publish := fun _ _ _ => pure (.ok ()) }
+  let policy ← Nats.JetStream.Service.Policy.new
+    { capacity := capacity
+      maxAttempts := maxAttempts
+      delayMs := 0
+      key := fun _ => none
+      deadLetter := "policy.dlq" }
+  let outcome ← Nats.JetStream.Service.Policy.run policy binding ()
+  let subscriptions ← script.subscriptions.get
+  let flushes ← script.flushes.get
+  let reads ← script.reads.get
+  let settlements ← script.settlements.get
+  let handledMessages ← handled.get
+  let expected : Nats.JetStream.Service.Failure String :=
+    .invalidConfiguration expectedMessage
+  let refused :=
+    match outcome with
+    | .error failure => failure == expected
+    | .ok _ => false
+  pure
+    { ok :=
+        subscriptions.isEmpty && flushes.isEmpty && reads.isEmpty &&
+          handledMessages.isEmpty && settlements.isEmpty && refused
+      detail :=
+        s!"subscriptions {repr subscriptions}, flushes {repr flushes}, \
+           reads {repr reads}, handled {repr handledMessages}, settlements \
+           {repr settlements}, outcome {repr outcome}" }
+
+/-- The delivery policy refuses each non-explicit acknowledgement binding before
+any transport call, while an explicit binding passes validation and settles its
+delivery `+ACK`; the capacity and attempt-bound checks precede that refusal. -/
+def policyValidatesExplicitBindingFirst : IO Result := do
+  let name :=
+    "the delivery policy refuses non-explicit acknowledgement bindings before \
+     transport, after the capacity and attempt-bound checks, while an explicit \
+     binding reaches the transport"
+  attempt name do
+    let explicit ← runPolicyExplicitCase
+    let all ← runPolicyRefusalCase .all 4 3
+      "the delivery policy requires explicit acknowledgement"
+    let none ← runPolicyRefusalCase .none 4 3
+      "the delivery policy requires explicit acknowledgement"
+    let flowControl ← runPolicyRefusalCase .flowControl 4 3
+      "the delivery policy requires explicit acknowledgement"
+    let capacity ← runPolicyRefusalCase .none 0 3
+      "the dedupe capacity must be positive"
+    let attempts ← runPolicyRefusalCase .none 4 0
+      "maxAttempts must be positive"
+    pure
+      { ok := explicit.ok && all.ok && none.ok && flowControl.ok &&
+          capacity.ok && attempts.ok
+        detail :=
+          s!"explicit: {explicit.detail}; all: {all.detail}; none: \
+             {none.detail}; flow-control: {flowControl.detail}; capacity: \
+             {capacity.detail}; attempts: {attempts.detail}" }
+
 /-- Every JetStream service check. -/
 def run : IO (List Result) := do
   let grouped ← settlesEachWorkOnce
@@ -896,8 +1024,9 @@ def run : IO (List Result) := do
   let pullNonExplicit ← pullNonExplicitRefusedBeforeFetch
   let allWorking ← allExposesWorkingAndWithholdsLaterAck
   let noneWorking ← noneRefusesWorking
+  let policyValidation ← policyValidatesExplicitBindingFirst
   return [grouped, control, working, all, none, flowControl, dispatchOnly,
     unaddressed, nonePending, pushFlowControl, pushAllPending, pushAll,
-    pullNonExplicit, allWorking, noneWorking]
+    pullNonExplicit, allWorking, noneWorking, policyValidation]
 
 end NatsTest.JetStream.Service

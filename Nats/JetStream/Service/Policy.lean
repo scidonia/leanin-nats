@@ -8,6 +8,19 @@
   a field of it, so a caller builds the policy over the binding and runs it
   where the client exists.
 
+  ## Explicit acknowledgement
+
+  The policy requires an explicit-acknowledgement binding: `run` refuses a
+  binding whose `spec.delivery.ackPolicy` is `.all`, `.none` or `.flowControl`
+  as `.error (.invalidConfiguration "the delivery policy requires explicit
+  acknowledgement")` before any transport call.  The per-key dedupe record and
+  the retry and dead-letter decisions assume one settlement per delivery on the
+  delivery's own acknowledgement reply; cumulative and dispatch-only policies
+  do not offer that per-delivery settlement for the policy to account for.  A
+  raw `Msg.reply` publication or `AckKind.inProgress` remains
+  the documented escape hatch for a caller that needs another policy or a
+  working acknowledgement the binding refuses; it is not library-managed here.
+
   ## Dedupe
 
   `Config.key` names a delivery's dedupe key; `none` means the delivery is not
@@ -15,8 +28,15 @@
   `.term`) before that settlement is handed to the runtime, so a later delivery
   carrying the same key is settled from the store without reaching the handler
   again.  `.nak` and `.working` are not terminal and are not recorded: the
-  delivery is expected again.  A delivery with no parsed acknowledgement
-  address is never recorded, because `Service.run` cannot settle it.
+  delivery is expected again.  Under explicit acknowledgement a handler's
+  `.working` outcome passes through to the runtime as `+WPI`, a nonterminal
+  settlement: the delivery stays pending, the server restarts its
+  acknowledgement wait, and the redelivery carrying the same key reaches the
+  handler again rather than settling from the store.  Only a later terminal
+  `.ack` or `.term` — including an answer publication's `.ack` or a dead
+  letter's `.term` — records the key.  A delivery with no parsed
+  acknowledgement address is never recorded, because `Service.run` cannot
+  settle it.
 
   The promise is exact: a delivery whose key was already recorded is settled
   without a second handler invocation.  Two deliveries carrying the same key
@@ -38,7 +58,10 @@
   `toString`, exactly as the push runtime renders a raised handler.  The
   delivery's attempt count is its acknowledgement address's `delivery` field,
   which the server starts at 1 and increments on each redelivery, so no second
-  counter can disagree with it and the bound survives a restart.
+  counter can disagree with it and the bound survives a restart.  A `.working`
+  pass-through records nothing and does not touch that count: the redelivery
+  carries the server's incremented delivery count, and a later raised handler
+  is bounded and dead-lettered from that same count.
 
   While the attempt count is below `Config.maxAttempts` the policy sleeps
   `Config.delayMs` and settles `.nak`, so the redelivery — and its settlement —
@@ -63,10 +86,14 @@
 
   ## Configuration and state
 
-  `Config.capacity` and `Config.maxAttempts` must be positive: a zero is
-  refused as `.error (.invalidConfiguration …)` before any transport call, and
-  `run` then calls `Service.run`, whose own mode validation also precedes
-  transport.  `Store.log` and `Policy.store` are public: the mutable state is
+  `Config.capacity` and `Config.maxAttempts` must be positive, and the binding
+  must carry explicit acknowledgement: a zero capacity, a zero attempt bound, or
+  a binding whose `Spec.delivery.ackPolicy` is not `.explicit` is refused as
+  `.error (.invalidConfiguration …)` before any transport call.  The checks run
+  in that order — capacity, then attempt bound, then the binding's
+  acknowledgement policy — and `run` then calls `Service.run`, whose own mode
+  validation also precedes transport.  `Store.log` and `Policy.store` are
+  public: the mutable state is
   carried in the open rather than behind a private field, and `Store.size` reads
   the log's length under the same mutex without changing any decision.  Reusing
   one `Policy` across two runs preserves its dedupe memory; constructing a new
@@ -262,18 +289,26 @@ private def deliver {Client Subscription Error : Type}
 /-- Run the binding's consumer under the policy until the transport ends or the
 pull deadline is reached.
 
-The policy configuration is validated first — a zero capacity or a zero attempt
-bound is an `invalidConfiguration` failure and makes no transport call — and
-then `Service.run` applies the binding's own validation and runs the mode.  The
-binding's handler is replaced by a wrapper that consults the dedupe store,
-performs an answered result's publication itself, and turns a raised handler
-into a delayed `.nak` or a dead letter followed by `.term`; the spec, the mode,
-the publication surface and the refusal reporting are the binding's own.
+The policy configuration is validated first, in order — a zero capacity, a zero
+attempt bound, or a binding whose delivery acknowledgement policy is not
+`.explicit` is an `invalidConfiguration` failure and makes no transport call —
+and then `Service.run` applies the binding's own validation and runs the mode.
+The non-explicit refusal carries the message `the delivery policy requires
+explicit acknowledgement`.  The binding's handler is replaced by a wrapper that
+consults the dedupe store, performs an answered result's publication itself,
+and turns a raised handler into a delayed `.nak` or a dead letter followed by
+`.term`; the spec, the mode, the publication surface and the refusal reporting
+are the binding's own.
 
 A duplicate whose key is already recorded settles with the recorded outcome and
 reaches neither the handler nor the dead-letter path; the retry and dead-letter
-decisions apply to every delivery, keyed or not.  A raised handler with no
-parsed acknowledgement address is re-raised unchanged. -/
+decisions apply to every delivery, keyed or not.  A handler's `.working` outcome
+under the binding's explicit acknowledgement passes through to the runtime as
+`+WPI` and is not recorded in the store, so a redelivery carrying the same key
+reaches the handler again; a later terminal `.ack` or `.term` records the
+decision.  Retry and dead-letter attempt accounting remains the acknowledgement
+address's delivery count, and a raised handler with no parsed acknowledgement
+address is re-raised unchanged. -/
 def run {Client Subscription Error : Type} (policy : Policy)
     (binding : Binding Client Subscription Error) (client : Client) :
     IO (Except (Failure Error) End) := do
@@ -281,6 +316,9 @@ def run {Client Subscription Error : Type} (policy : Policy)
     return .error (.invalidConfiguration "the dedupe capacity must be positive")
   if policy.config.maxAttempts = 0 then
     return .error (.invalidConfiguration "maxAttempts must be positive")
+  if binding.spec.delivery.ackPolicy != .explicit then
+    return .error (.invalidConfiguration
+      "the delivery policy requires explicit acknowledgement")
   let handler : Handler := fun message address => do
     match policy.config.key message with
     | some key =>

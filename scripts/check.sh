@@ -7,7 +7,7 @@
 # scenarios (JO1–JO13); the JetStream administration scenarios (AD1–AD12); the JetStream
 # service scenarios (JS1–JS4); the queue scenario (JQ1); the push-window
 # scenarios (PW1 and PW1-CAP); the service-micro scenarios (SM1–SM7); and the
-# dead-letter scenarios (JDP1–JDP3). In the slow set it runs the
+# dead-letter scenarios (JDP1–JDP4). In the slow set it runs the
 # transport-leanin channel and client TLS and `wss://` selectors — including the
 # client certificate/key and server-name configuration, insecure-skip-verify
 # refusal, negotiated TLS facts, certificate reload and the `tls_required`
@@ -318,6 +318,8 @@ live "examples/jetstream-dlq: a duplicate idempotency key settles without a seco
 live "examples/jetstream-dlq: an exhausted delivery is retried, dead-lettered once and terminated (JDP2)" bash examples/jetstream-dlq/scripts/test.sh dead-letter
 
 live "examples/jetstream-dlq: the dedupe store evicts at its bound without disturbing a settlement (JDP3)" bash examples/jetstream-dlq/scripts/test.sh eviction
+
+live "examples/jetstream-dlq: the delivery policy requires explicit acknowledgement and passes working without a dedupe record (JDP4)" bash examples/jetstream-dlq/scripts/test.sh policy-boundary
 
 if [[ "${NATS_LEAN_SLOW:-0}" == "1" ]]; then
   step "packages/transport-leanin: channel TLS and WebSocket checks"
