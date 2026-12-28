@@ -10,6 +10,13 @@
   client owns the request construction, the sequencing and the classification;
   a transport adapter owns the socket and the connection lifecycle.
 
+  Every request is addressed under the client's `apiPrefix`, which defaults to
+  `$JS.API` and can be configured to a domain-scoped `$JS.<domain>.API` or any
+  imported or remapped prefix.  The prefix changes only the API request
+  subjects; request bodies, reply decoding and typed outcomes stay the same.
+  It is distinct from LeanIn's application `subjectPrefix`, which never applies
+  to JetStream protocol subjects.
+
   Each request is exactly one exchange against a checked subject: there is no
   retry, no implicit read before an update or delete, and no fallback route.  A
   listing is a bounded sequence of page requests, one exchange each, and no
@@ -28,6 +35,7 @@
 -/
 import Lean.Data.Json
 import Nats.Request
+import Nats.JetStream.ApiPrefix
 import Nats.JetStream.Api.Stream
 import Nats.JetStream.Api.Consumer
 import Nats.JetStream.Api.Msg
@@ -70,18 +78,24 @@ structure Host (transportError : Type) where
 
 end Client
 
-/-- An administration client: the host it runs over and the deadline its
-requests carry.
+/-- An administration client: the host it runs over, the deadline its requests
+carry and the JetStream API prefix its request subjects are addressed under.
 
 `timeoutMs` is the default every operation passes to the host.  A caller that
 needs a different bound builds a client with another value, so the deadline is
 client configuration rather than a hidden constant; it is never converted into
-a broker outcome. -/
+a broker outcome.
+
+`apiPrefix` is the root every API request subject is built from: `$JS.API` by
+default, or a configured domain/imported prefix.  It addresses API requests
+only; payloads and reply decoding do not depend on it. -/
 structure Client (transportError : Type) where
   /-- The transport that performs the exchanges. -/
   host : Client.Host transportError
   /-- The deadline every request carries, in milliseconds. -/
   timeoutMs : Nat := 5000
+  /-- The root subject API requests are addressed under; `$JS.API` by default. -/
+  apiPrefix : ApiPrefix := .default
 
 namespace Client
 
@@ -170,14 +184,15 @@ private def requestJson (client : Client transportError) (label subject : String
 
 /-- Create a stream and return the broker's stream-create response.
 
-The exchange is one `$JS.API.STREAM.CREATE.{stream}` request whose body is the
-complete configuration, including the modeled mirror and sources, republish,
+The exchange is one `$JS.API.STREAM.CREATE.{stream}` request by default (or the
+same route under `client.apiPrefix`) whose body is the complete configuration,
+including the modeled mirror and sources, republish,
 direct-access flags, metadata, placement and compression members.  The
 configuration's `name` is the stream the request addresses, and a mismatch is
 refused before anything is sent. -/
 def createStream (client : Client transportError) (config : StreamConfig) :
     IO (Except (Error transportError) Api.Stream.StreamCreateResponse) := do
-  match Api.Stream.CreateRequest.make? config.name config with
+  match Api.Stream.CreateRequest.make? config.name config client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok request =>
     match ← requestJson client "the stream create response" request.subject
@@ -194,7 +209,7 @@ members. -/
 def infoStream (client : Client transportError) (stream : String)
     (options : Option Api.Stream.StreamInfoRequest := none) :
     IO (Except (Error transportError) Api.Stream.StreamInfoResponse) := do
-  match Api.Stream.InfoRequest.make? stream options with
+  match Api.Stream.InfoRequest.make? stream options client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok request =>
     match ← requestJson client "the stream info response" request.subject
@@ -208,8 +223,9 @@ def infoStream (client : Client transportError) (stream : String)
 
 /-- Update a stream and return the description the server applied.
 
-The exchange is one `$JS.API.STREAM.UPDATE.{stream}` request carrying the
-complete configuration, including the modeled mirror and sources, republish,
+The exchange is one `$JS.API.STREAM.UPDATE.{stream}` request by default (or the
+same route under `client.apiPrefix`) carrying the complete configuration,
+including the modeled mirror and sources, republish,
 direct-access flags, metadata, placement and compression members.  An update is
 a full configuration submission rather than a patch, so a server member outside
 this layer's `StreamConfig` — such as a description or alternates — is neither
@@ -217,7 +233,7 @@ sent nor preserved: the configuration the caller passes becomes the stream's
 configuration. -/
 def updateStream (client : Client transportError) (config : StreamConfig) :
     IO (Except (Error transportError) Api.Stream.StreamUpdateResponse) := do
-  match Api.Stream.UpdateRequest.make? config.name config with
+  match Api.Stream.UpdateRequest.make? config.name config client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok request =>
     match ← requestJson client "the stream update response" request.subject
@@ -235,7 +251,7 @@ A response carrying `success: false` without an `error` member is
 `notDeleted`, never a successful deletion. -/
 def deleteStream (client : Client transportError) (stream : String) :
     IO (Except (Error transportError) Api.Stream.StreamDeleteResponse) := do
-  match Api.Stream.DeleteRequest.make? stream with
+  match Api.Stream.DeleteRequest.make? stream client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok request =>
     match ← requestJson client "the stream delete response" request.subject
@@ -254,8 +270,9 @@ def deleteStream (client : Client transportError) (stream : String) :
 
 /-- Purge a stream and return the broker's purge response.
 
-The exchange is one `$JS.API.STREAM.PURGE.{stream}` request whose body carries
-only the `seq`, `filter` and `keep` members the caller set, so a request with
+The exchange is one `$JS.API.STREAM.PURGE.{stream}` request by default (or the
+same route under `client.apiPrefix`) whose body carries only the `seq`,
+`filter` and `keep` members the caller set, so a request with
 no options is the empty object the server treats as a full purge.  A `seq`
 combined with a `keep` is refused as `invalidRequest` before anything is sent,
 because the server refuses a request carrying both bounds.  A response carrying
@@ -266,7 +283,7 @@ def purgeStream (client : Client transportError) (stream : String)
     (seq : Option UInt64 := none) (filter : Option String := none)
     (keep : Option UInt64 := none) :
     IO (Except (Error transportError) Api.Stream.StreamPurgeResponse) := do
-  match Api.Stream.StreamPurgeRequest.make? stream seq filter keep with
+  match Api.Stream.StreamPurgeRequest.make? stream seq filter keep client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok request =>
     match ← requestJson client "the stream purge response" request.subject
@@ -287,7 +304,7 @@ def purgeStream (client : Client transportError) (stream : String)
 private def streamListPage (client : Client transportError)
     (subjectFilter : Option String) (offset : Int) :
     IO (Except (Error transportError) Api.Stream.StreamListResponse) := do
-  match Api.Stream.ListRequest.make? (some offset) subjectFilter with
+  match Api.Stream.ListRequest.make? (some offset) subjectFilter client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok request =>
     match ← requestJson client "the stream list response" request.subject
@@ -336,7 +353,7 @@ def listStreams (client : Client transportError) (subjectFilter : Option String 
 private def streamNamesPage (client : Client transportError)
     (subjectFilter : Option String) (offset : Int) :
     IO (Except (Error transportError) Api.Stream.StreamNamesResponse) := do
-  match Api.Stream.NamesRequest.make? (some offset) subjectFilter with
+  match Api.Stream.NamesRequest.make? (some offset) subjectFilter client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok request =>
     match ← requestJson client "the stream names response" request.subject
@@ -378,14 +395,15 @@ def streamNames (client : Client transportError) (subjectFilter : Option String 
 /-- Create a consumer on `stream` and return the consumer description the
 server reports.
 
-The exchange is one `$JS.API.CONSUMER.CREATE.{stream}.{consumer}` request.  The
-body names the stream and the server requires that name to equal the subject's;
+The exchange is one `$JS.API.CONSUMER.CREATE.{stream}.{consumer}` request by
+default (or the same route under `client.apiPrefix`).  The body names the
+stream and the server requires that name to equal the subject's;
 the request constructor refuses a mismatch, and a configuration naming a
 different consumer than the subject is refused too. -/
 def createConsumer (client : Client transportError) (stream consumer : String)
     (config : ConsumerConfig) :
     IO (Except (Error transportError) Api.Consumer.ConsumerInfo) := do
-  match Api.Consumer.CreateRequest.make? stream consumer stream config with
+  match Api.Consumer.CreateRequest.make? stream consumer stream config client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok request =>
     match ← requestJson client "the consumer create response" request.subject
@@ -400,7 +418,7 @@ def createConsumer (client : Client transportError) (stream consumer : String)
 /-- Read a consumer's description. -/
 def infoConsumer (client : Client transportError) (stream consumer : String) :
     IO (Except (Error transportError) Api.Consumer.ConsumerInfo) := do
-  match Api.Consumer.InfoRequest.make? stream consumer with
+  match Api.Consumer.InfoRequest.make? stream consumer client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok request =>
     match ← requestJson client "the consumer info response" request.subject
@@ -414,8 +432,9 @@ def infoConsumer (client : Client transportError) (stream consumer : String) :
 
 /-- Run one `CONSUMER.PAUSE` exchange and return the broker's pause response.
 
-The exchange is one `$JS.API.CONSUMER.PAUSE.{stream}.{consumer}` request built
-from the given request, whose body carries `pause_until` only when it is
+The exchange is one `$JS.API.CONSUMER.PAUSE.{stream}.{consumer}` request by
+default (or the same route under `client.apiPrefix`) built from the given
+request, whose body carries `pause_until` only when it is
 present and the empty object for a resume.  A server refusal is `apiError`
 with the whole `ApiError`; a non-UTF-8, non-JSON or wrongly typed reply is
 `malformed`. -/
@@ -433,27 +452,29 @@ private def pauseExchange (client : Client transportError)
 
 /-- Pause a consumer until `pauseUntil`, an RFC 3339 timestamp.
 
-The exchange is one `$JS.API.CONSUMER.PAUSE.{stream}.{consumer}` request whose
-body carries `{"pause_until": pauseUntil}`.  A stream or consumer name that is
+The exchange is one `$JS.API.CONSUMER.PAUSE.{stream}.{consumer}` request by
+default (or the same route under `client.apiPrefix`) whose body carries
+`{"pause_until": pauseUntil}`.  A stream or consumer name that is
 not a single subject token is refused as `invalidRequest` before anything is
 sent.  A server refusal is `apiError` with the whole `ApiError`. -/
 def pauseConsumer (client : Client transportError) (stream consumer : String)
     (pauseUntil : String) :
     IO (Except (Error transportError) Api.Consumer.PauseResponse) := do
-  match Api.Consumer.PauseRequest.make? stream consumer (some pauseUntil) with
+  match Api.Consumer.PauseRequest.make? stream consumer (some pauseUntil) client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok request => pauseExchange client request
 
 /-- Resume a paused consumer.
 
-The exchange is one `$JS.API.CONSUMER.PAUSE.{stream}.{consumer}` request with
-the empty object body, which tells the server to clear the consumer's pause
+The exchange is one `$JS.API.CONSUMER.PAUSE.{stream}.{consumer}` request by
+default (or the same route under `client.apiPrefix`) with the empty object
+body, which tells the server to clear the consumer's pause
 deadline.  A stream or consumer name that is not a single subject token is
 refused as `invalidRequest` before anything is sent.  A server refusal is
 `apiError` with the whole `ApiError`. -/
 def resumeConsumer (client : Client transportError) (stream consumer : String) :
     IO (Except (Error transportError) Api.Consumer.PauseResponse) := do
-  match Api.Consumer.PauseRequest.make? stream consumer none with
+  match Api.Consumer.PauseRequest.make? stream consumer none client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok request => pauseExchange client request
 
@@ -463,7 +484,7 @@ A response carrying `success: false` without an `error` member is
 `notDeleted`, never a successful deletion. -/
 def deleteConsumer (client : Client transportError) (stream consumer : String) :
     IO (Except (Error transportError) Api.Consumer.ConsumerDeleteResponse) := do
-  match Api.Consumer.DeleteRequest.make? stream consumer with
+  match Api.Consumer.DeleteRequest.make? stream consumer client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok request =>
     match ← requestJson client "the consumer delete response" request.subject
@@ -485,7 +506,7 @@ def deleteConsumer (client : Client transportError) (stream consumer : String) :
 private def consumerListPage (client : Client transportError) (stream : String)
     (offset : Int) :
     IO (Except (Error transportError) Api.Consumer.ConsumerListResponse) := do
-  match Api.Consumer.ListRequest.make? stream (some offset) with
+  match Api.Consumer.ListRequest.make? stream (some offset) client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok request =>
     match ← requestJson client "the consumer list response" request.subject
@@ -526,7 +547,7 @@ def listConsumers (client : Client transportError) (stream : String) :
 private def consumerNamesPage (client : Client transportError) (stream : String)
     (offset : Int) :
     IO (Except (Error transportError) Api.Consumer.ConsumerNamesResponse) := do
-  match Api.Consumer.NamesRequest.make? stream (some offset) with
+  match Api.Consumer.NamesRequest.make? stream (some offset) client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok request =>
     match ← requestJson client "the consumer names response" request.subject
@@ -567,27 +588,31 @@ def consumerNames (client : Client transportError) (stream : String) :
 
 /-- Read the account's JetStream statistics and limits.
 
-The exchange is one `$JS.API.INFO` request with the empty object body, the
-subject `nats-server` v2.15.3 serves account statistics on; the server has no
-`$JS.API.ACCOUNT.INFO` subject.  The response's `limits` object is part of the
-returned `AccountInfo`, and a server refusal is `apiError` with the whole
-`ApiError`.  A non-UTF-8, non-JSON or wrongly typed reply is `malformed`. -/
+The exchange is one `$JS.API.INFO` request by default (or the same route under
+`client.apiPrefix`) with the empty object body, the subject `nats-server`
+v2.15.3 serves account statistics on; the server has no `$JS.API.ACCOUNT.INFO`
+subject.  The response's `limits` object is part of the returned
+`AccountInfo`, and a server refusal is `apiError` with the whole `ApiError`.  A
+non-UTF-8, non-JSON or wrongly typed reply is `malformed`. -/
 def accountInfo (client : Client transportError) :
     IO (Except (Error transportError) Api.Account.AccountInfo) := do
-  let request : Api.Account.InfoRequest := {}
-  match ← requestJson client "the account info response" request.subject
-      (Api.Account.InfoRequest.body request) with
-  | .error error => return .error error
-  | .ok json =>
-    match Api.Account.InfoResult.ofJson? json with
-    | .error message => return .error (.malformed message)
-    | .ok (.error apiError) => return .error (.apiError apiError)
-    | .ok (.ok info) => return .ok info
+  match Api.Account.InfoRequest.make? client.apiPrefix with
+  | .error message => return .error (.invalidRequest message)
+  | .ok request =>
+    match ← requestJson client "the account info response" request.subject
+        (Api.Account.InfoRequest.body request) with
+    | .error error => return .error error
+    | .ok json =>
+      match Api.Account.InfoResult.ofJson? json with
+      | .error message => return .error (.malformed message)
+      | .ok (.error apiError) => return .error (.apiError apiError)
+      | .ok (.ok info) => return .ok info
 
 /-- Read the account's JetStream limits.
 
-The exchange is one `$JS.API.INFO` request returning the response's `limits`
-projection; `nats-server` v2.15.3 has no dedicated account-limits subject, so
+The exchange is one `$JS.API.INFO` request by default (or the same route under
+`client.apiPrefix`) returning the response's `limits` projection; `nats-server`
+v2.15.3 has no dedicated account-limits subject, so
 this is one exchange with no cached state and no fallback route.  A server
 refusal is the same `apiError` with the whole `ApiError` that `accountInfo`
 reports. -/
@@ -601,8 +626,9 @@ def accountLimits (client : Client transportError) :
 
 /-- Read one stored message from `stream` by its selector.
 
-The exchange is one `$JS.API.STREAM.MSG.GET.{stream}` request built through the
-`Nats.JetStream.Get` leaf's checked request and selector encoding.  A refused
+The exchange is one `$JS.API.STREAM.MSG.GET.{stream}` request by default (or the
+same route under `client.apiPrefix`) built through the `Nats.JetStream.Get`
+leaf's checked request and selector encoding.  A refused
 stream name or selector is `invalidRequest` before anything is sent.  On
 success the stored message is returned with its raw `hdrs` header bytes; every
 `GetResponse` failure — a missing message, a missing stream, a malformed
@@ -612,7 +638,7 @@ with the whole `ApiError`.  A non-UTF-8, non-JSON or wrongly typed reply is
 def getMessage (client : Client transportError) (stream : String)
     (selector : Get.GetSelector) :
     IO (Except (Error transportError) Get.StoredMessage) := do
-  match Get.GetRequest.make? stream selector with
+  match Get.GetRequest.make? stream selector client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok request =>
     match Get.GetRequest.body? request with
@@ -633,15 +659,16 @@ def getMessage (client : Client transportError) (stream : String)
 /-- Delete a stored message from `stream` at `seq` and return the broker's
 message-delete response.
 
-The exchange is one `$JS.API.STREAM.MSG.DELETE.{stream}` request carrying `seq`
-and `no_erase` only when it is true.  A response carrying `success: false`
+The exchange is one `$JS.API.STREAM.MSG.DELETE.{stream}` request by default (or
+the same route under `client.apiPrefix`) carrying `seq` and `no_erase` only
+when it is true.  A response carrying `success: false`
 without an `error` member is `notDeleted`, naming the stream and sequence,
 never a successful deletion; a server refusal is `apiError` with the whole
 `ApiError`. -/
 def deleteMessage (client : Client transportError) (stream : String)
     (seq : UInt64) (noErase : Bool := false) :
     IO (Except (Error transportError) Api.Msg.MsgDeleteResponse) := do
-  match Api.Msg.MsgDeleteRequest.make? stream seq noErase with
+  match Api.Msg.MsgDeleteRequest.make? stream seq noErase client.apiPrefix with
   | .error message => return .error (.invalidRequest message)
   | .ok request =>
     match ← requestJson client "the stream message delete response"

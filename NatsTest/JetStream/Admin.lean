@@ -1428,6 +1428,192 @@ def infoConsumerExtended : IO Result := do
       paused exchanges {pausedExchanges.length}, \
       unpaused exchanges {unpausedExchanges.length}"
 
+/-! ## Configured API prefix -/
+
+/-- A stream configuration fixture for the prefix route checks. -/
+private def prefixStreamConfig (name : String) : StreamConfig :=
+  { name := name
+    subjects := #["orders.>"]
+    retention := .limits
+    storage := .file
+    max_consumers := -1
+    max_msgs := -1
+    max_msgs_per_subject := -1
+    max_bytes := -1
+    max_age := 0
+    max_msg_size := -1
+    discard := .new
+    num_replicas := 1
+    no_ack := false
+    duplicate_window := 120000000000 }
+
+/-- A consumer configuration fixture for the prefix route checks. -/
+private def prefixConsumerConfig : ConsumerConfig :=
+  { name := some "worker"
+    durable_name := some "worker"
+    ack_policy := .explicit
+    deliver_policy := .all
+    opt_start_seq := none
+    opt_start_time := none
+    ack_wait := none
+    max_deliver := none
+    replay_policy := .instant
+    filter_subject := some "orders.>"
+    deliver_subject := none
+    deliver_group := none
+    max_ack_pending := none
+    max_waiting := none }
+
+/-- The generic API error reply the route host answers with where an operation
+only needs its one exchange recorded. -/
+private def prefixSystemErrorJson : String :=
+  "{\"type\":\"io.nats.jetstream.api.v1.system_response\"," ++
+    "\"error\":{\"code\":400,\"err_code\":10003,\"description\":\"bad request\"}}"
+
+/-- A successful stream-list or stream-names page for the route host. -/
+private def prefixStreamPageJson (kind : String) (offset limit total : Nat) : String :=
+  "{\"type\":\"io.nats.jetstream.api.v1." ++ kind ++ "_response\"," ++
+    "\"streams\":[],\"total\":" ++ toString total ++
+    ",\"offset\":" ++ toString offset ++ ",\"limit\":" ++ toString limit ++ "}"
+
+/-- A successful consumer-list or consumer-names page for the route host. -/
+private def prefixConsumerPageJson (kind : String) (offset limit total : Nat) : String :=
+  "{\"type\":\"io.nats.jetstream.api.v1." ++ kind ++ "_response\"," ++
+    "\"consumers\":[],\"total\":" ++ toString total ++
+    ",\"offset\":" ++ toString offset ++ ",\"limit\":" ++ toString limit ++ "}"
+
+/-- A fake host recording each exchange and answering the two pages of each
+list/names route so both page subjects are observed, and an API error
+otherwise. -/
+private def prefixAdminHost (root : String)
+    (exchanges : IO.Ref (List Client.Exchange)) : Client.Host String :=
+  { request := fun exchange => do
+      exchanges.modify (fun recorded => recorded ++ [exchange])
+      let text := (String.fromUTF8? exchange.payload).getD ""
+      let second := text.contains "\"offset\":1"
+      let answer :=
+        if exchange.subject == root ++ ".STREAM.LIST" then
+          if second then prefixStreamPageJson "stream_list" 1 1 2
+          else prefixStreamPageJson "stream_list" 0 1 2
+        else if exchange.subject == root ++ ".STREAM.NAMES" then
+          if second then prefixStreamPageJson "stream_names" 1 1 2
+          else prefixStreamPageJson "stream_names" 0 1 2
+        else if exchange.subject == root ++ ".CONSUMER.LIST.ORDERS" then
+          if second then prefixConsumerPageJson "consumer_list" 1 1 2
+          else prefixConsumerPageJson "consumer_list" 0 1 2
+        else if exchange.subject == root ++ ".CONSUMER.NAMES.ORDERS" then
+          if second then prefixConsumerPageJson "consumer_names" 1 1 2
+          else prefixConsumerPageJson "consumer_names" 0 1 2
+        else
+          prefixSystemErrorJson
+      return .ok (.ok (replyText answer)) }
+
+/-- The exact subjects every administration route sends under `root`, in the
+order the suite issues them. -/
+private def prefixAdminSubjects (root : String) : List String :=
+  [ root ++ ".STREAM.CREATE.ORDERS"
+  , root ++ ".STREAM.INFO.ORDERS"
+  , root ++ ".STREAM.UPDATE.ORDERS"
+  , root ++ ".STREAM.DELETE.ORDERS"
+  , root ++ ".STREAM.PURGE.ORDERS"
+  , root ++ ".STREAM.LIST"
+  , root ++ ".STREAM.LIST"
+  , root ++ ".STREAM.NAMES"
+  , root ++ ".STREAM.NAMES"
+  , root ++ ".CONSUMER.CREATE.ORDERS.worker"
+  , root ++ ".CONSUMER.INFO.ORDERS.worker"
+  , root ++ ".CONSUMER.PAUSE.ORDERS.worker"
+  , root ++ ".CONSUMER.PAUSE.ORDERS.worker"
+  , root ++ ".CONSUMER.DELETE.ORDERS.worker"
+  , root ++ ".CONSUMER.LIST.ORDERS"
+  , root ++ ".CONSUMER.LIST.ORDERS"
+  , root ++ ".CONSUMER.NAMES.ORDERS"
+  , root ++ ".CONSUMER.NAMES.ORDERS"
+  , root ++ ".INFO"
+  , root ++ ".INFO"
+  , root ++ ".STREAM.MSG.GET.ORDERS"
+  , root ++ ".STREAM.MSG.DELETE.ORDERS" ]
+
+/-- Run every administration operation once over the recording host under
+`apiPrefix` and return the recorded exchanges. -/
+private def runPrefixAdminSuite (apiPrefix : ApiPrefix) :
+    IO (List Client.Exchange) := do
+  let exchanges ← IO.mkRef ([] : List Client.Exchange)
+  let client : Client String :=
+    { host := prefixAdminHost apiPrefix.prefix exchanges
+      timeoutMs := 4321
+      apiPrefix := apiPrefix }
+  let streamConfig := prefixStreamConfig "ORDERS"
+  let _ ← Client.createStream client streamConfig
+  let _ ← Client.infoStream client "ORDERS"
+  let _ ← Client.updateStream client streamConfig
+  let _ ← Client.deleteStream client "ORDERS"
+  let _ ← Client.purgeStream client "ORDERS" (some 5) (some "orders.>") none
+  let _ ← Client.listStreams client (some "orders.>")
+  let _ ← Client.streamNames client (some "orders.>")
+  let _ ← Client.createConsumer client "ORDERS" "worker" prefixConsumerConfig
+  let _ ← Client.infoConsumer client "ORDERS" "worker"
+  let _ ← Client.pauseConsumer client "ORDERS" "worker"
+    "2099-01-01T00:00:00Z"
+  let _ ← Client.resumeConsumer client "ORDERS" "worker"
+  let _ ← Client.deleteConsumer client "ORDERS" "worker"
+  let _ ← Client.listConsumers client "ORDERS"
+  let _ ← Client.consumerNames client "ORDERS"
+  let _ ← Client.accountInfo client
+  let _ ← Client.accountLimits client
+  let _ ← Client.getMessage client "ORDERS" { seq := some 7 }
+  let _ ← Client.deleteMessage client "ORDERS" 42 true
+  exchanges.get
+
+/-- Every administration route addresses the configured domain prefix with
+exact subjects, and the default prefix stays `$JS.API` with byte-identical
+bodies and deadlines; a client built without an `apiPrefix` defaults to
+`$JS.API`. -/
+def configuredPrefixRoutes : IO Result := do
+  let name :=
+    "every admin route uses the configured apiPrefix and the default stays $JS.API"
+  let domain : ApiPrefix :=
+    match ApiPrefix.ofDomain? "X" with
+    | .ok value => value
+    | .error _ => .default
+  let defaultExchanges ← runPrefixAdminSuite .default
+  let configuredExchanges ← runPrefixAdminSuite domain
+  let defaultSubjects := defaultExchanges.map (fun exchange => exchange.subject)
+  let configuredSubjects := configuredExchanges.map (fun exchange => exchange.subject)
+  let defaultOk := defaultSubjects == prefixAdminSubjects "$JS.API"
+  let configuredOk := configuredSubjects == prefixAdminSubjects "$JS.X.API"
+  let payloadsOk :=
+    defaultExchanges.length == configuredExchanges.length &&
+      (defaultExchanges.zip configuredExchanges).all fun (defaultOne, configuredOne) =>
+        defaultOne.payload == configuredOne.payload &&
+          defaultOne.timeoutMs == configuredOne.timeoutMs
+  let hasLiteral (exchanges : List Client.Exchange) (subject body : String) : Bool :=
+    exchanges.any fun exchange =>
+      exchange.subject == subject &&
+        String.fromUTF8? exchange.payload == some body
+  let literalPayloadsOk :=
+    hasLiteral defaultExchanges "$JS.API.STREAM.INFO.ORDERS" "{}" &&
+      hasLiteral configuredExchanges "$JS.X.API.STREAM.INFO.ORDERS" "{}" &&
+      hasLiteral defaultExchanges "$JS.API.STREAM.MSG.GET.ORDERS" "{\"seq\":7}" &&
+      hasLiteral configuredExchanges "$JS.X.API.STREAM.MSG.GET.ORDERS" "{\"seq\":7}" &&
+      hasLiteral defaultExchanges "$JS.API.INFO" "{}" &&
+      hasLiteral configuredExchanges "$JS.X.API.INFO" "{}"
+  let omittedExchanges ← IO.mkRef ([] : List Client.Exchange)
+  let omittedClient : Client String :=
+    { host := prefixAdminHost "$JS.API" omittedExchanges, timeoutMs := 4321 }
+  let _ ← Client.accountInfo omittedClient
+  let omittedRecorded ← omittedExchanges.get
+  let omittedOk :=
+    match omittedRecorded with
+    | [exchange] => exchange.subject == "$JS.API.INFO"
+    | _ => false
+  check name
+    (defaultOk && configuredOk && payloadsOk && literalPayloadsOk && omittedOk)
+    s!"default subjects {defaultOk} ({defaultSubjects.length} exchanges), \
+      configured subjects {configuredOk} ({configuredSubjects.length} exchanges), \
+      payloads {payloadsOk}, literal payloads {literalPayloadsOk}, \
+      omitted field {omittedOk}"
+
 /-- Every administration client message-access, stream-purge, account and
 consumer-pause check. -/
 def run : IO (List Result) := do
@@ -1458,11 +1644,13 @@ def run : IO (List Result) := do
   let pauseErrors ← pauseAndResumeApiErrors
   let pauseMalformed ← pauseMalformedAndSeparation
   let infoExtended ← infoConsumerExtended
+  let prefixRoutes ← configuredPrefixRoutes
   return [getSuccess, getBodies, getInvalid, getErrors, getMalformed,
     getSeparation, deleteSuccess, deleteInvalid, deleteNotDeleted, deleteErrors,
     deleteMalformed, deleteSeparation, purgeSuccess, purgeNotDeleted, purgeErrors,
     purgeInvalid, purgeMalformed, accountInfoOk, accountInfoErrors,
     accountInfoMalformed, accountLimitsOk, accountLimitsErrors,
-    pauseSuccess, pauseInvalid, pauseErrors, pauseMalformed, infoExtended]
+    pauseSuccess, pauseInvalid, pauseErrors, pauseMalformed, infoExtended,
+    prefixRoutes]
 
 end NatsTest.JetStream.Admin

@@ -38,6 +38,7 @@
 import Nats.JetStream.Object.Meta
 import Nats.JetStream.Object.Chunk
 import Nats.JetStream.Object.Transfer
+import Nats.JetStream.Object.Client
 import NatsTest.Harness
 
 namespace NatsTest.JetStream.Object
@@ -794,6 +795,353 @@ def chunkInfoValidation : IO Result :=
     s!"accepted {accepted}, empty accepted {emptyAccepted}, unexpected \
       acceptances {repr unexpected}"
 
+/-! ## Configured API prefix -/
+
+/-- The stream configuration the object bucket's stream reports in the prefix
+route checks. -/
+private def prefixObjectStreamConfig : StreamConfig :=
+  { name := "OBJ_objects"
+    subjects := #["$O.objects.C.>", "$O.objects.M.>"]
+    retention := .limits
+    storage := .file
+    max_consumers := -1
+    max_msgs := -1
+    max_msgs_per_subject := -1
+    max_bytes := -1
+    max_age := 0
+    max_msg_size := -1
+    discard := .new
+    num_replicas := 1
+    no_ack := false
+    duplicate_window := 0 }
+
+/-- The consumer configuration the prefix host reports for `consumer`. -/
+private def prefixObjectConsumerConfig (consumer : String) : ConsumerConfig :=
+  { name := some consumer
+    durable_name := none
+    ack_policy := .none
+    deliver_policy := .new
+    opt_start_seq := none
+    opt_start_time := none
+    ack_wait := none
+    max_deliver := none
+    replay_policy := .instant
+    filter_subject := some "$O.objects.M.>"
+    deliver_subject := none
+    deliver_group := none
+    max_ack_pending := none
+    max_waiting := none }
+
+/-- The consumer create response the prefix host answers for the watch. -/
+private def prefixObjectConsumerJson : String :=
+  "{\"type\":\"io.nats.jetstream.api.v1.consumer_create_response\"," ++
+    "\"stream_name\":\"OBJ_objects\",\"name\":\"wconsumer\"," ++
+    "\"created\":\"2026-12-25T00:00:00Z\"," ++
+    "\"config\":" ++
+      Json.compress (Lean.toJson (prefixObjectConsumerConfig "wconsumer")) ++ "," ++
+    "\"delivered\":{\"consumer_seq\":0,\"stream_seq\":0}," ++
+    "\"ack_floor\":{\"consumer_seq\":0,\"stream_seq\":0}," ++
+    "\"num_ack_pending\":0,\"num_redelivered\":0,\"num_waiting\":0," ++
+    "\"num_pending\":0,\"ts\":\"2026-12-25T00:00:00Z\"}"
+
+/-- A stream-info response for the prefix host carrying `subjects` in
+`state.subjects` and the given paging totals. -/
+private def prefixObjectInfoJson (subjects : String) (offset limit total : Nat) : String :=
+  "{\"type\":\"io.nats.jetstream.api.v1.stream_info_response\"," ++
+    "\"config\":" ++ (StreamConfig.toJson prefixObjectStreamConfig).compress ++ "," ++
+    "\"created\":\"2026-12-25T00:00:00Z\"," ++
+    "\"state\":{\"messages\":1,\"bytes\":5,\"first_seq\":1,\"last_seq\":1," ++
+    "\"consumer_count\":0,\"first_ts\":\"2026-12-25T00:00:00Z\"," ++
+    "\"last_ts\":\"2026-12-25T00:00:00Z\",\"subjects\":" ++ subjects ++ "}," ++
+    "\"ts\":\"2026-12-25T00:00:00Z\"," ++
+    "\"total\":" ++ toString total ++ ",\"offset\":" ++ toString offset ++
+    ",\"limit\":" ++ toString limit ++ "}"
+
+/-- Standard base64 of `bytes`, from the object store's padded base64url
+alphabet by substituting `+/` for the two URL-safe digits. -/
+private def prefixStandardBase64 (bytes : ByteArray) : String :=
+  String.ofList <| ((base64UrlEncode bytes).toList.map fun char =>
+    if char == '-' then '+' else if char == '_' then '/' else char)
+
+/-- The minimal metadata document the prefix host returns for `present`. -/
+private def prefixObjectMetaDoc : String :=
+  "{\"name\":\"present\",\"bucket\":\"objects\",\"nuid\":\"n1\"," ++
+    "\"size\":5,\"mtime\":\"0001-01-01T00:00:00Z\",\"chunks\":1," ++
+    "\"digest\":\"SHA-256=x\"}"
+
+/-- The metadata subject of `present` in the `objects` bucket. -/
+private def prefixPresentSubject : String := "$O.objects.M.cHJlc2VudA=="
+
+/-- The metadata subject of `putobject` in the `objects` bucket. -/
+private def prefixPutObjectSubject : String := "$O.objects.M.cHV0b2JqZWN0"
+
+/-- The metadata subject of `lnk` in the `objects` bucket. -/
+private def prefixLinkSubject : String := "$O.objects.M.bG5r"
+
+/-- The metadata subject of `obj` in the `objects` bucket. -/
+private def prefixResumeSubject : String := "$O.objects.M.b2Jq"
+
+/-- A `STREAM.MSG.GET` success carrying a stored message on `subject`. -/
+private def prefixObjectStoredMessageJson (subject data seq : String) : String :=
+  "{\"type\":\"io.nats.jetstream.api.v1.stream_msg_get_response\"," ++
+    "\"message\":{\"subject\":\"" ++ subject ++ "\",\"seq\":" ++ seq ++
+    ",\"data\":\"" ++ data ++
+    "\",\"time\":\"2026-12-25T00:00:00Z\"}}"
+
+/-- The server's no-message get answer. -/
+private def prefixObjectGetMissingJson : String :=
+  "{\"type\":\"io.nats.jetstream.api.v1.stream_msg_get_response\"," ++
+    "\"error\":{\"code\":404,\"err_code\":10037,\"description\":\"no message found\"}}"
+
+/-- The generic API error reply the prefix host answers where an operation
+only needs its exchange recorded. -/
+private def prefixObjectSystemErrorJson : String :=
+  "{\"type\":\"io.nats.jetstream.api.v1.system_response\"," ++
+    "\"error\":{\"code\":400,\"err_code\":10003,\"description\":\"bad request\"}}"
+
+/-- The header block every metadata publication carries: `Nats-Rollup: sub`. -/
+private def prefixRollupHeaders : Option Nats.Headers.HeaderBlock :=
+  some
+    { status := none
+      fields := [(Nats.Wire.viewOfString "Nats-Rollup",
+        Nats.Wire.viewOfString "sub")] }
+
+/-- The first two publications are the uploaded chunk and its metadata; the
+chunk subject must name the same chunk group as the metadata's `nuid`. -/
+private def prefixChunkSubjectMatches
+    (publishes : List
+      (String × ByteArray × Option Nats.Headers.HeaderBlock × Nat)) : Bool :=
+  match publishes with
+  | (chunkSubject, _, _, _) :: (_, metaPayload, _, _) :: _ =>
+    match String.fromUTF8? metaPayload with
+    | some text =>
+      match Meta.ofJsonString? text with
+      | .ok objectMeta => chunkSubject == "$O.objects.C." ++ objectMeta.nuid
+      | .error _ => false
+    | none => false
+  | _ => false
+
+/-- What the prefix broker recorded: its API requests, its publications and
+its pulls. -/
+private structure PrefixObjectLog where
+  requests : IO.Ref (List (String × ByteArray × Nat))
+  publishes : IO.Ref (List (String × ByteArray × Option Nats.Headers.HeaderBlock × Nat))
+  pulls : IO.Ref (List (String × String × Fetch.FetchRequest × Nat))
+
+/-- A fresh log for one object prefix run. -/
+private def newPrefixObjectLog : IO PrefixObjectLog := do
+  let requests ← IO.mkRef ([] : List (String × ByteArray × Nat))
+  let publishes ← IO.mkRef
+    ([] : List (String × ByteArray × Option Nats.Headers.HeaderBlock × Nat))
+  let pulls ← IO.mkRef ([] : List (String × String × Fetch.FetchRequest × Nat))
+  pure { requests, publishes, pulls }
+
+/-- A fake broker recording every request, publication and pull.  It serves
+the filtered info pages, the stored metadata and chunk messages for the
+scripted suite, succeeds on the watch consumer and publications, and returns
+the generic API error elsewhere. -/
+private def prefixObjectBroker (root : String) (log : PrefixObjectLog) : Broker :=
+  { request := fun subject body timeout => do
+      log.requests.modify (fun recorded => recorded ++ [(subject, body, timeout)])
+      let text := (String.fromUTF8? body).getD ""
+      let answer :=
+        if subject == root ++ ".STREAM.INFO.OBJ_objects" then
+          if text == "{}" then
+            prefixObjectInfoJson "{}" 0 0 0
+          else if text.contains "\"subjects_filter\":\"$O.objects.C.n1\"" then
+            prefixObjectInfoJson "{\"$O.objects.C.n1\":1}" 0 0 0
+          else if text.contains "\"offset\":1" then
+            prefixObjectInfoJson "{\"$O.objects.M.b\":1}" 1 1 2
+          else
+            prefixObjectInfoJson "{\"$O.objects.M.a\":1}" 0 1 2
+        else if subject == root ++ ".STREAM.MSG.GET.OBJ_objects" then
+          if text.contains ("\"last_by_subj\":\"" ++ prefixPresentSubject ++ "\"") then
+            prefixObjectStoredMessageJson prefixPresentSubject
+              (prefixStandardBase64 prefixObjectMetaDoc.toUTF8) "1"
+          else if text.contains "\"next_by_subj\":\"$O.objects.C.n1\"" then
+            prefixObjectStoredMessageJson "$O.objects.C.n1"
+              (prefixStandardBase64 "hello".toUTF8) "1"
+          else
+            prefixObjectGetMissingJson
+        else if subject == root ++ ".CONSUMER.CREATE.OBJ_objects.wconsumer" then
+          prefixObjectConsumerJson
+        else if subject == root ++ ".CONSUMER.DELETE.OBJ_objects.wconsumer" then
+          "{\"type\":\"io.nats.jetstream.api.v1.consumer_delete_response\"," ++
+            "\"success\":true}"
+        else if subject == root ++ ".STREAM.UPDATE.OBJ_objects" then
+          prefixObjectSystemErrorJson
+        else if subject == root ++ ".STREAM.CREATE.OBJ_objects" then
+          prefixObjectSystemErrorJson
+        else if subject == root ++ ".STREAM.DELETE.OBJ_objects" then
+          prefixObjectSystemErrorJson
+        else if subject == root ++ ".STREAM.PURGE.OBJ_objects" then
+          prefixObjectSystemErrorJson
+        else
+          prefixObjectSystemErrorJson
+      let reply : Nats.Msg :=
+        { subject := Nats.Wire.viewOfString "reply",
+          payload := Nats.Wire.viewOfString answer }
+      return .ok reply
+    publish := fun subject payload headers => do
+      log.publishes.modify (fun recorded =>
+        recorded ++ [(subject, payload, headers, 0)])
+      return .ok ()
+    publishAck := fun subject payload headers timeout => do
+      log.publishes.modify (fun recorded =>
+        recorded ++ [(subject, payload, headers, timeout)])
+      let reply : Nats.Msg :=
+        { subject := Nats.Wire.viewOfString "reply",
+          payload := Nats.Wire.viewOfString "{\"stream\":\"OBJ_objects\",\"seq\":1}" }
+      return .ok reply
+    pullBatch := fun stream consumer request timeout => do
+      log.pulls.modify (fun recorded =>
+        recorded ++ [(stream, consumer, request, timeout)])
+      let batch : Fetch.Batch :=
+        { messages := [],
+          status := some (.noMessages (Nats.Wire.viewOfString "no messages")) }
+      return .ok batch }
+
+/-- The exact API request subjects every object client route sends under
+`root`, in the suite's order. -/
+private def prefixObjectRequestSubjects (root : String) : List String :=
+  [ root ++ ".STREAM.CREATE.OBJ_objects"
+  , root ++ ".STREAM.INFO.OBJ_objects"
+  , root ++ ".STREAM.INFO.OBJ_objects"
+  , root ++ ".STREAM.UPDATE.OBJ_objects"
+  , root ++ ".STREAM.INFO.OBJ_objects"
+  , root ++ ".STREAM.UPDATE.OBJ_objects"
+  , root ++ ".STREAM.DELETE.OBJ_objects"
+  , root ++ ".STREAM.MSG.GET.OBJ_objects"
+  , root ++ ".STREAM.MSG.GET.OBJ_objects"
+  , root ++ ".STREAM.MSG.GET.OBJ_objects"
+  , root ++ ".STREAM.MSG.GET.OBJ_objects"
+  , root ++ ".STREAM.PURGE.OBJ_objects"
+  , root ++ ".STREAM.MSG.GET.OBJ_objects"
+  , root ++ ".STREAM.INFO.OBJ_objects"
+  , root ++ ".STREAM.INFO.OBJ_objects"
+  , root ++ ".STREAM.MSG.GET.OBJ_objects"
+  , root ++ ".STREAM.MSG.GET.OBJ_objects"
+  , root ++ ".STREAM.INFO.OBJ_objects"
+  , root ++ ".STREAM.MSG.GET.OBJ_objects"
+  , root ++ ".CONSUMER.CREATE.OBJ_objects.wconsumer"
+  , root ++ ".CONSUMER.DELETE.OBJ_objects.wconsumer" ]
+
+/-- Run every object client operation once over the fake prefix broker under
+`apiPrefix` and return its log. -/
+private def runPrefixObjectSuite (apiPrefix : ApiPrefix) :
+    IO PrefixObjectLog := do
+  let log ← newPrefixObjectLog
+  let broker := prefixObjectBroker apiPrefix.prefix log
+  let client ←
+    match ← Client.create broker "objects" 4321 apiPrefix with
+    | .ok client => pure client
+    | .error _ =>
+      let nuidSeq ← IO.mkRef 0
+      pure { broker, bucket := "objects", timeoutMs := 4321, nuidSeq, apiPrefix }
+  let _ ← Client.createBucket client
+  let _ ← Client.bucketStatus client
+  let _ ← Client.updateBucket client 1024
+  let _ ← Client.seal client
+  let _ ← Client.deleteBucket client
+  let _ ← Client.put client "putobject" "hello".toUTF8
+  let _ ← Client.metadata client "missing"
+  let _ ← Client.get client "missing"
+  let _ ← Client.info client "missing"
+  let _ ← Client.delete client "present"
+  let _ ← Client.update client "present" (some "new description")
+  let _ ← Client.link client "lnk" "target" "obj"
+  let _ ← Client.list client
+  let chunkDigest := digest "hello".toUTF8
+  let upload : Upload :=
+    { bucket := "objects", name := "obj", nuid := "n1", size := 5,
+      chunks := #[{ index := 0, size := 5, digest := chunkDigest }] }
+  let source : Source := { read := fun _ => pure (.ok ByteArray.empty) }
+  let _ ← Client.resumeUpload client upload (.index 1) source
+  match ← Client.watch client "wconsumer" with
+  | .ok handle =>
+    let _ ← Client.watchNext client handle
+    let _ ← Client.stopWatch client handle
+    pure ()
+  | .error _ => pure ()
+  pure log
+
+/-- Every object client API route uses the configured domain prefix with exact
+subjects, the default stays `$JS.API`, request payloads and deadlines are
+unchanged, the watch pull is unchanged, and data publications stay on
+`$O.<bucket>...` with the same metadata subjects and rollup headers. -/
+def configuredPrefixRoutes : IO Result := do
+  let name :=
+    "every object client route uses the configured apiPrefix while request payloads and deadlines, the watch pull, and $O data subjects and headers stay unchanged"
+  let domain : ApiPrefix :=
+    match ApiPrefix.ofDomain? "X" with
+    | .ok value => value
+    | .error _ => .default
+  let defaultLog ← runPrefixObjectSuite .default
+  let configuredLog ← runPrefixObjectSuite domain
+  let defaultRequests ← defaultLog.requests.get
+  let configuredRequests ← configuredLog.requests.get
+  let defaultPublishes ← defaultLog.publishes.get
+  let configuredPublishes ← configuredLog.publishes.get
+  let defaultPulls ← defaultLog.pulls.get
+  let configuredPulls ← configuredLog.pulls.get
+  let defaultRequestSubjects := defaultRequests.map fun entry => entry.1
+  let configuredRequestSubjects := configuredRequests.map fun entry => entry.1
+  let defaultOk := defaultRequestSubjects == prefixObjectRequestSubjects "$JS.API"
+  let configuredOk :=
+    configuredRequestSubjects == prefixObjectRequestSubjects "$JS.X.API"
+  let requestBodiesOk :=
+    defaultRequests.length == configuredRequests.length &&
+      (defaultRequests.zip configuredRequests).all fun (defaultOne, configuredOne) =>
+        defaultOne.2.1 == configuredOne.2.1 &&
+          defaultOne.2.2 == configuredOne.2.2
+  let defaultPublishSubjects := defaultPublishes.map fun entry => entry.1
+  let configuredPublishSubjects := configuredPublishes.map fun entry => entry.1
+  let dataSubjectsOk :=
+    defaultPublishSubjects.length == 6 &&
+      configuredPublishSubjects.length == 6 &&
+      defaultPublishSubjects.all (fun subject => subject.startsWith "$O.objects.") &&
+      configuredPublishSubjects.all (fun subject => subject.startsWith "$O.objects.") &&
+      prefixChunkSubjectMatches defaultPublishes &&
+      prefixChunkSubjectMatches configuredPublishes &&
+      defaultPublishSubjects.drop 1 ==
+        [ prefixPutObjectSubject, prefixPresentSubject,
+          prefixPresentSubject, prefixLinkSubject, prefixResumeSubject ] &&
+      configuredPublishSubjects.drop 1 ==
+        [ prefixPutObjectSubject, prefixPresentSubject,
+          prefixPresentSubject, prefixLinkSubject, prefixResumeSubject ]
+  let expectedHeaders :=
+    [ none, prefixRollupHeaders, prefixRollupHeaders, prefixRollupHeaders,
+      prefixRollupHeaders, prefixRollupHeaders ]
+  let publishHeadersOk :=
+    defaultPublishes.map (fun entry => entry.2.2.1) == expectedHeaders &&
+      configuredPublishes.map (fun entry => entry.2.2.1) == expectedHeaders &&
+      defaultPublishes.length == configuredPublishes.length &&
+      (defaultPublishes.zip configuredPublishes).all fun (defaultOne, configuredOne) =>
+        defaultOne.2.2.1 == configuredOne.2.2.1 &&
+          defaultOne.2.2.2 == configuredOne.2.2.2
+  let pullsOk := defaultPulls == configuredPulls && defaultPulls.length == 1
+  let omittedLog ← newPrefixObjectLog
+  let omittedBroker := prefixObjectBroker "$JS.API" omittedLog
+  let omittedResult ← Client.create omittedBroker "objects"
+  let omittedOk ←
+    match omittedResult with
+    | .ok omittedClient =>
+      let _ ← Client.createBucket omittedClient
+      let recorded ← omittedLog.requests.get
+      pure (match recorded with
+        | [(subject, _, _)] =>
+          subject == "$JS.API.STREAM.CREATE.OBJ_objects"
+        | _ => false)
+    | .error _ => pure false
+  check name
+    (defaultOk && configuredOk && requestBodiesOk && dataSubjectsOk &&
+      publishHeadersOk && pullsOk && omittedOk)
+    s!"default subjects {defaultOk} ({defaultRequestSubjects.length} requests), \
+      configured subjects {configuredOk} ({configuredRequestSubjects.length} requests), \
+      request bodies {requestBodiesOk}, data subjects {dataSubjectsOk} \
+      ({defaultPublishSubjects.length}/{configuredPublishSubjects.length}), \
+      publish headers {publishHeadersOk}, pulls {pullsOk}, omitted prefix {omittedOk}"
+
 /-- Every object check. -/
 def run : IO (List Result) := do
   let roundTrip ← metaRoundTrip
@@ -810,7 +1158,9 @@ def run : IO (List Result) := do
   let uploads ← uploadChunkRecords
   let resume ← resumeSelection
   let chunkInfo ← chunkInfoValidation
+  let prefixRoutes ← configuredPrefixRoutes
   return [roundTrip, modified, optionals, refused, subjects, chunks, boundaries,
-    assembled, vectors, incremental, streaming, uploads, resume, chunkInfo]
+    assembled, vectors, incremental, streaming, uploads, resume, chunkInfo,
+    prefixRoutes]
 
 end NatsTest.JetStream.Object

@@ -12,6 +12,16 @@
   Every failure this layer reports is its own typed [`Error`]; the broker seam
   hands an operation's failure over as the transport's own message.
 
+  ## API prefix
+
+  Every JetStream API request subject is addressed under the client's
+  `apiPrefix`, which defaults to `$JS.API` and can be configured to a
+  domain-scoped `$JS.<domain>.API` or any imported or remapped prefix.  The
+  prefix changes only the JetStream API request subjects; object data subjects
+  stay on `$O.<bucket>.C...`/`$O.<bucket>.M...`, and payloads, headers and
+  metadata stay unchanged.  It is distinct from LeanIn's application
+  `subjectPrefix`, which never applies to JetStream protocol subjects.
+
   ## The broker facts these paths rest on
 
   The paths below were observed against `nats-server` v2.15.3 with JetStream
@@ -75,6 +85,7 @@ import Nats.JetStream.Object.Transfer
 import Nats.JetStream.Get
 import Nats.JetStream.Fetch
 import Nats.JetStream.Ack
+import Nats.JetStream.ApiPrefix
 import Nats.JetStream.Api.Stream
 import Nats.JetStream.Api.Consumer
 import Nats.JetStream.Api.Error
@@ -135,13 +146,18 @@ structure Broker where
         "this broker has no pull transport, so a watch cannot run over it")
 
 /-- One object-store client: a broker, the bucket it addresses, the request
-deadline it sends with, and the sequence its chunk-group identifiers advance.
+deadline it sends with, the sequence its chunk-group identifiers advance and
+the JetStream API prefix its API requests are addressed under.
 
 The bucket is validated by [`Client.create`] as one subject token, because the
 bucket appears in the stream name `OBJ_<bucket>` and in each subject's second
 token; a value that changed either shape would address a different store.  The
 `nuidSeq` counter makes every put's chunk-group identifier fresh within this
-client. -/
+client.
+
+`apiPrefix` addresses only JetStream API requests (`STREAM.*`, `CONSUMER.*`,
+`STREAM.MSG.GET`); object data subjects stay on `$O.<bucket>.C...` and
+`$O.<bucket>.M...`. -/
 structure Client where
   /-- The transport the client sends through. -/
   broker : Broker
@@ -151,6 +167,8 @@ structure Client where
   timeoutMs : Nat := 5000
   /-- The chunk-group sequence this client has handed out so far. -/
   nuidSeq : IO.Ref Nat
+  /-- The root subject API requests are addressed under; `$JS.API` by default. -/
+  apiPrefix : ApiPrefix := .default
 
 namespace Client
 
@@ -307,14 +325,6 @@ def chunkSubjectFilter (bucket : String) : String := s!"$O.{bucket}.C.>"
 /-- The metadata subject filter a bucket's stream stores: `$O.<bucket>.M.>`. -/
 def metaSubjectFilter (bucket : String) : String := s!"$O.{bucket}.M.>"
 
-/-- The `$JS.API.STREAM.PURGE.{stream}` subject, refusing a name that is not a
-single subject token so the purge cannot address another stream. -/
-private def purgeSubject (stream : String) : Except String String :=
-  if isToken stream then
-    pure s!"$JS.API.STREAM.PURGE.{stream}"
-  else
-    throw s!"{stream} is not a stream name: a stream name is a single nonempty subject token"
-
 /-- Why a bucket name was refused, in the accepted form. -/
 private def invalidBucket (bucket : String) : Error :=
   .invalidInput s!"{reprStr bucket} is not a valid bucket name: a bucket name \
@@ -328,12 +338,15 @@ private def invalidBucket (bucket : String) : Error :=
 The bucket must be one subject token: it becomes the stream's `OBJ_<bucket>`
 name and each subject's second token, so an empty or dotted value would address
 a different stream or subject shape and is refused as
-[`Error.invalidInput`].  A fresh chunk-group sequence starts at zero. -/
-def create (broker : Broker) (bucket : String) (timeoutMs : Nat := 5000) :
+[`Error.invalidInput`].  A fresh chunk-group sequence starts at zero.  The
+client's JetStream API requests are addressed under `apiPrefix`, `$JS.API` by
+default; object data subjects stay on `$O.<bucket>...` whatever the prefix. -/
+def create (broker : Broker) (bucket : String) (timeoutMs : Nat := 5000)
+    (apiPrefix : ApiPrefix := .default) :
     IO (Except Error Client) := do
   if isToken bucket then
     let nuidSeq ← IO.mkRef 0
-    return .ok { broker, bucket, timeoutMs, nuidSeq }
+    return .ok { broker, bucket, timeoutMs, nuidSeq, apiPrefix }
   else
     return .error (invalidBucket bucket)
 
@@ -429,7 +442,7 @@ accepts returns `()`. -/
 def createBucket (client : Client) (storage : StoragePolicy := .file) :
     IO (Except Error Unit) := do
   let stream := streamName client.bucket
-  match Api.Stream.StreamSubject.create? stream with
+  match Api.Stream.StreamSubject.create? stream client.apiPrefix with
   | .error message => return .error (.invalidInput message)
   | .ok subject =>
     let body : Json :=
@@ -464,7 +477,7 @@ caller that resubmits the configuration must send the members this layer does
 not model, and the typed description drops them. -/
 private def streamInfo (client : Client) (stream : String) :
     IO (Except Error (Json × Api.Stream.StreamInfoResponse)) := do
-  match Api.Stream.InfoRequest.make? stream none with
+  match Api.Stream.InfoRequest.make? stream none client.apiPrefix with
   | .error message => return .error (.invalidInput message)
   | .ok request =>
     let body := Api.Stream.InfoRequest.body request
@@ -482,8 +495,9 @@ private def streamInfo (client : Client) (stream : String) :
 /-- Report the `OBJ_<bucket>` stream: the settings the server applied and its
 current state.
 
-The exchange is one `$JS.API.STREAM.INFO.OBJ_<bucket>` request with no options,
-so the answer describes the whole stream.  The decoded
+The exchange is one `$JS.API.STREAM.INFO.OBJ_<bucket>` request by default (or
+the same route under `client.apiPrefix`) with no options, so the answer
+describes the whole stream.  The decoded
 `Api.Stream.StreamInfoResponse` carries the configuration, the message counts
 and the first and last timestamps.  A server refusal is [`Error.api`] and a
 reply of the wrong shape is [`Error.malformed`], never an empty status. -/
@@ -510,7 +524,8 @@ private def configWith (json : Json) (key : String) (value : Json) :
         {config.compress}"
   pure (Json.obj (members.insert key value))
 
-/-- Submit a complete stream configuration to `$JS.API.STREAM.UPDATE`.
+/-- Submit a complete stream configuration to `$JS.API.STREAM.UPDATE` by
+default, or the same route under the client's `apiPrefix`.
 
 `STREAM.UPDATE` replaces the stream's whole configuration rather than patching
 one member, and a partial submission is refused (`10052`), so a caller reads
@@ -521,7 +536,7 @@ and submits the rest exactly as the server wrote it.  A refusal is
 applied. -/
 private def submitConfig (client : Client) (config : Json) :
     IO (Except Error Api.Stream.StreamUpdateResponse) := do
-  match Api.Stream.StreamSubject.update? (streamName client.bucket) with
+  match Api.Stream.StreamSubject.update? (streamName client.bucket) client.apiPrefix with
   | .error message => return .error (.invalidInput message)
   | .ok subject =>
     match ← requestJson client "STREAM.UPDATE" subject config with
@@ -542,7 +557,8 @@ private def submitConfig (client : Client) (config : Json) :
 `maxBytes` is the server's signed limit: `-1` means unlimited, as the stream
 configuration's `max_bytes` carries it.  The exchange reads the complete
 configuration with `STREAM.INFO`, replaces only `max_bytes`, and submits it to
-`$JS.API.STREAM.UPDATE.OBJ_<bucket>`.
+`$JS.API.STREAM.UPDATE.OBJ_<bucket>` by default (or the same route under
+`client.apiPrefix`).
 
 The configuration is kept as the raw JSON object the server returned, so every
 member this module does not model — `allow_rollup_hdrs`, a description,
@@ -565,7 +581,9 @@ def updateBucket (client : Client) (maxBytes : Int) :
 /-- Seal the bucket so the stream stores no further message.
 
 The exchange reads the complete configuration with `STREAM.INFO`, sets
-`sealed` to `true`, and submits it to `$JS.API.STREAM.UPDATE.OBJ_<bucket>`, so
+`sealed` to `true`, and submits it to
+`$JS.API.STREAM.UPDATE.OBJ_<bucket>` by default (or the same route under
+`client.apiPrefix`), so
 every other member the server wrote is preserved.  Against the observed
 server, sealing also turns off `allow_rollup_hdrs` and turns on `deny_delete`
 and `deny_purge`, and a later unseal is refused (`10052`); a sealed bucket can
@@ -587,13 +605,14 @@ def «seal» (client : Client) :
 
 /-- Delete the `OBJ_<bucket>` stream and the messages it stores.
 
-The exchange is one `$JS.API.STREAM.DELETE.OBJ_<bucket>` request with an empty
-body.  A success `type` carrying `success: true` is the deletion; a
+The exchange is one `$JS.API.STREAM.DELETE.OBJ_<bucket>` request by default (or
+the same route under `client.apiPrefix`) with an empty body.  A success `type`
+carrying `success: true` is the deletion; a
 `success: false` answer is [`Error.bucketNotDeleted`] and a present `error` is
 the typed API error, so a bucket that is still there is never reported as
 deleted. -/
 def deleteBucket (client : Client) : IO (Except Error Unit) := do
-  match Api.Stream.DeleteRequest.make? (streamName client.bucket) with
+  match Api.Stream.DeleteRequest.make? (streamName client.bucket) client.apiPrefix with
   | .error message => return .error (.invalidInput message)
   | .ok request =>
     let body := Api.Stream.DeleteRequest.body request
@@ -805,7 +824,7 @@ caller decides whether that is a get's `deleted` or a delete's not-found. -/
 private def readLatestStored (client : Client) (subject : String) :
     IO (Except Error (Option Get.StoredMessage)) := do
   match Get.GetRequest.make? (streamName client.bucket)
-      ({ last_by_subj := some subject } : Get.GetSelector) with
+      ({ last_by_subj := some subject } : Get.GetSelector) client.apiPrefix with
   | .error message => pure (.error (.invalidInput message))
   | .ok request =>
     match request.body? with
@@ -892,7 +911,7 @@ private def readChunkMessage (client : Client) (chunkSubject : String)
   let selector : Get.GetSelector :=
     { next_by_subj := some chunkSubject
       seq := lastSeq.map (fun seq => seq + 1) }
-  match Get.GetRequest.make? (streamName client.bucket) selector with
+  match Get.GetRequest.make? (streamName client.bucket) selector client.apiPrefix with
   | .error message => pure (.error (.invalidInput message))
   | .ok request =>
     match request.body? with
@@ -965,7 +984,8 @@ private partial def resolveContentMeta (client : Client) (name : String)
         match link.name with
         | none => return .error (.linkObject name)
         | some targetName =>
-          match ← create client.broker link.bucket client.timeoutMs with
+          match ← create client.broker link.bucket client.timeoutMs
+              client.apiPrefix with
           | .error error => return .error error
           | .ok target =>
             resolveContentMeta target targetName ((client.bucket, name) :: visited)
@@ -1119,7 +1139,7 @@ private def storedChunkCount (client : Client) (chunkSubject : String) :
     IO (Except Error Nat) := do
   match Api.Stream.InfoRequest.make? (streamName client.bucket)
       (some ({ subjects_filter := some chunkSubject } :
-        Api.Stream.StreamInfoRequest)) with
+        Api.Stream.StreamInfoRequest)) client.apiPrefix with
   | .error message =>
     pure (.error (.resumeRefused s!"the stored chunk subject {chunkSubject} \
       cannot be queried: {message}"))
@@ -1398,7 +1418,7 @@ private def infoPage (client : Client) (stream filter : String) (offset : Int) :
     IO (Except Error InfoPage) := do
   match Api.Stream.InfoRequest.make? stream
       (some ({ subjects_filter := some filter, offset := some offset } :
-        Api.Stream.StreamInfoRequest)) with
+        Api.Stream.StreamInfoRequest)) client.apiPrefix with
   | .error message => pure (.error (.invalidInput message))
   | .ok request =>
     let body := Api.Stream.InfoRequest.body request
@@ -1582,7 +1602,8 @@ def delete (client : Client) (name : String) : IO (Except Error Unit) := do
         return .error (.broker "metadata tombstone publish" message)
       | .ok () =>
         let chunkSubject := chunkSubjectFor client.bucket objectMeta.nuid
-        match purgeSubject (streamName client.bucket) with
+        match Api.Stream.StreamSubject.purge? (streamName client.bucket)
+            client.apiPrefix with
         | .error message =>
           return .error (.purgeFailed name
             s!"the purge request could not be addressed: {message}")
@@ -1836,7 +1857,8 @@ def watch (client : Client) (consumer : String) :
     IO (Except Error Watch.Handle) := do
   let stream := streamName client.bucket
   match Api.Consumer.CreateRequest.make? stream consumer stream
-      (watchConsumerConfig consumer (metaSubjectFilter client.bucket)) with
+      (watchConsumerConfig consumer (metaSubjectFilter client.bucket))
+      client.apiPrefix with
   | .error message => return .error (.invalidInput message)
   | .ok request =>
     let body := Api.Consumer.CreateRequest.body request
@@ -1882,7 +1904,8 @@ response says `success: true`.  A response saying it did not delete is
 consumer that remains is never reported as stopped. -/
 def stopWatch (client : Client) (handle : Watch.Handle) :
     IO (Except Error Unit) := do
-  match Api.Consumer.DeleteRequest.make? handle.stream handle.consumer with
+  match Api.Consumer.DeleteRequest.make? handle.stream handle.consumer
+      client.apiPrefix with
   | .error message => return .error (.invalidInput message)
   | .ok request =>
     let body := Api.Consumer.DeleteRequest.body request
