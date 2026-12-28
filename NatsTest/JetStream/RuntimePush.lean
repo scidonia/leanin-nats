@@ -38,7 +38,9 @@
   A handler the check holds on a latch runs beside the reading loop, and the
   run's own record marks a settlement published while its delivery, or an
   earlier one, had not decided, so the withholding is observed rather than
-  inferred from timing.
+  inferred from timing.  A grouped consumer whose acknowledgement policy is not
+  `.explicit` is refused before subscribing as the exact handler configuration
+  failure, with no subscription, flush, read, handler or settlement.
 -/
 import Nats.JetStream.Runtime.Push
 import NatsTest.Harness
@@ -1492,11 +1494,66 @@ def flowControlSettlesLikeAll : IO Result := do
     let retried ← retryRun .flowControl
     pure [refused, missing, withheld, retried]
 
+/-- The configuration for a grouped consumer with `ackPolicy`, over the
+controlled delivery subject. -/
+private def groupedConfig (ackPolicy : AckPolicy) : Push.Config :=
+  { delivery :=
+      { ackPolicy := ackPolicy
+        ackWait := 30
+        maxDeliver := some 3
+        maxAckPending := none }
+    subject := deliverySubject
+    deliverGroup := some "workers" }
+
+/-- Run one grouped consumer whose acknowledgement policy is not `.explicit`.
+
+The operations record a subscription, flush, read or settlement in the effect
+log, and the handler records an invocation.  A run must report the exact
+handler configuration failure with an empty effect log and no handler call, so
+no transport operation and no settlement happened. -/
+private def groupedRefusalRun (ackPolicy : AckPolicy) : IO Observation := do
+  let client ← IO.mkRef ([] : List Effect)
+  let handled ← IO.mkRef ([] : List (Nats.Msg × Option AckAddress))
+  let ops : Push.Ops RecordingClient ScriptedSubscription String :=
+    { scriptedOps (.ok ()) (.ok ()) with
+      settle := fun client reply settlement => do
+        client.modify (fun effects => effects ++ [.settle reply settlement])
+        pure (.ok ()) }
+  let outcome ←
+    Push.run ops client (groupedConfig ackPolicy) (recordingHandler client handled)
+  let effects ← client.get
+  let pairs ← handled.get
+  let expected : Push.Failure String :=
+    .handler
+      "invalid Push config: a grouped push consumer requires explicit acknowledgement"
+  let reported : Bool :=
+    match outcome with
+    | .error failure => failure == expected
+    | .ok () => false
+  pure
+    { ok := effects.isEmpty && pairs.isEmpty && reported
+      detail :=
+        s!"effects {repr effects}, handled {repr pairs}, outcome {repr outcome}" }
+
+/-- A grouped push consumer whose acknowledgement policy is `.all`, `.none` or
+`.flowControl` is refused before subscribing as the exact handler
+configuration failure, with no subscription, flush, read, handler or
+settlement. -/
+def refusesGroupedNonExplicit : IO Result := do
+  let name :=
+    "a grouped push consumer with a non-explicit acknowledgement policy is \
+     refused before any transport call"
+  attempt name do
+    let all ← groupedRefusalRun .all
+    let none ← groupedRefusalRun .none
+    let flowControl ← groupedRefusalRun .flowControl
+    pure [all, none, flowControl]
+
 /-- Every check of the push runtime: its subscription and interest flush, the
 settlement each handler outcome publishes at the time it was decided, the
-failures a delivery without an address and a refused settlement report, and the
+failures a delivery without an address and a refused settlement report, the
 acknowledgement-policy semantics that decide when a settlement may be
-published. -/
+published, and the grouped non-explicit configuration refusals. -/
 def run : IO (List Result) := do
   let subscription ← subscribesFlushesAndDispatches
   let settlement ← acknowledgesAfterHandler
@@ -1508,9 +1565,10 @@ def run : IO (List Result) := do
   let cumulative ← cumulativeAcknowledgementWithholdsLaterAck
   let retry ← retriedDeliveryPrecedesLaterAck
   let flowControl ← flowControlSettlesLikeAll
+  let groupedRefusal ← refusesGroupedNonExplicit
   let results : List Result :=
     [ subscription, settlement, negative, refusal, exception, redelivery
-    , dispatchOnly, cumulative, retry, flowControl ]
+    , dispatchOnly, cumulative, retry, flowControl, groupedRefusal ]
   return results
 
 end NatsTest.JetStream.RuntimePush

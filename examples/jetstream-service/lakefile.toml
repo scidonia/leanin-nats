@@ -84,6 +84,17 @@ name = "jetstream-service-push-window-contract"
 root = "JetStreamServicePushWindowContract"
 moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 
+# A test-only executable: the live grouped acknowledgement-policy contract.  It
+# is an in-process library caller that binds grouped push services through
+# `Nats.JetStream.Service` and runs direct `Push.run` consumers with grouped
+# non-explicit policies, observing the typed pre-transport refusals.  It is not
+# a default target; the gate builds it by name before it runs the grouped
+# policy scenario.
+[[lean_exe]]
+name = "jetstream-service-grouped-policy-contract"
+root = "JetStreamServiceGroupedPolicyContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+
 # Native scenario drivers for JS1-JS3; scripts/test.sh builds the selected
 # one by name. JS4 drives only the pull server's process boundary and keeps
 # the interpreter runner.

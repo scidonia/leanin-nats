@@ -31,6 +31,11 @@
   that delivery's own reply and no terminal `.ack` or `.term` for it: the
   binding forwards the runtime's working acknowledgement instead of settling
   the work.
+
+  The refusal runs bind a grouped spec with each non-explicit acknowledgement
+  policy — `.all`, `.none` and `.flowControl` — and require the exact
+  `invalidConfiguration` failure before the transport is called: no
+  subscription, interest flush, delivery read or settlement.
 -/
 import Nats.JetStream.Service
 import NatsTest.Harness
@@ -77,13 +82,18 @@ private def deliveredWork (address : AckAddress) : Nats.Msg :=
     reply := some (viewOfString (acknowledgementSubject address))
     payload := viewOfString s!"work:{address.streamSeq}" }
 
-/-- The consumer configuration both runs use: explicit acknowledgement with a
-bounded redelivery count and no pending bound. -/
-private def explicitDelivery : Delivery.Config :=
-  { ackPolicy := .explicit
+/-- A consumer configuration with `ackPolicy`, a bounded redelivery count and
+no pending bound. -/
+private def deliveryWithPolicy (ackPolicy : AckPolicy) : Delivery.Config :=
+  { ackPolicy := ackPolicy
     ackWait := 30
     maxDeliver := some 3
     maxAckPending := none }
+
+/-- The consumer configuration both runs use: explicit acknowledgement with a
+bounded redelivery count and no pending bound. -/
+private def explicitDelivery : Delivery.Config :=
+  deliveryWithPolicy .explicit
 
 /-- One scripted run's records: the deliveries still to read, the
 queue-aware subscriptions, the interest flushes, the deliveries read, and the
@@ -295,6 +305,46 @@ private def runWorkingCase : IO Observation := do
            reads {repr reads}, settlements {repr settlements}, \
            outcome {repr outcome}" }
 
+/-- Run one grouped binding whose acknowledgement policy is not `.explicit`
+over one scripted delivery.
+
+The binding's mode is an unbounded push over the scripted transport, and its
+handler settles every delivery with `.ack`.  A run must return the exact
+`invalidConfiguration` failure for the grouped non-explicit policy without any
+transport call or settlement: no queue-aware subscription, no interest flush,
+no delivery read, and no settlement. -/
+private def runGroupedRefusalCase (ackPolicy : AckPolicy) : IO Observation := do
+  let address := scriptedAddress 7 1
+  let delivery := deliveredWork address
+  let script ← newScript [delivery]
+  let binding : Nats.JetStream.Service.Binding Unit Unit String :=
+    { spec :=
+        { delivery := deliveryWithPolicy ackPolicy
+          deliverSubject := some deliverySubject
+          deliverGroup := some workerGroup }
+      mode := .push (scriptOps script) none
+      handler := fun _ _ => pure (.settle .ack)
+      publish := fun _ _ _ => pure (.ok ()) }
+  let outcome ← Nats.JetStream.Service.run binding ()
+  let subscriptions ← script.subscriptions.get
+  let flushes ← script.flushes.get
+  let reads ← script.reads.get
+  let settlements ← script.settlements.get
+  let expected : Nats.JetStream.Service.Failure String :=
+    .invalidConfiguration "a grouped service requires explicit acknowledgement"
+  let refused :=
+    match outcome with
+    | .error failure => failure == expected
+    | .ok _ => false
+  pure
+    { ok :=
+        subscriptions.isEmpty && flushes.isEmpty && reads.isEmpty &&
+          settlements.isEmpty && refused
+      detail :=
+        s!"subscriptions {repr subscriptions}, flushes {repr flushes}, \
+           reads {repr reads}, settlements {repr settlements}, \
+           outcome {repr outcome}" }
+
 /-- A grouped explicit-ack service forwards a handler's `.working` outcome as
 one working settlement on the delivered work's own acknowledgement reply,
 without converting it to a terminal `.ack` or `.term`.
@@ -308,11 +358,38 @@ def forwardsWorkingOnItsOwnReply : IO Result := do
      settlement on its own reply"
   attempt name runWorkingCase
 
+/-- A grouped service refuses the cumulative all acknowledgement policy before
+any transport call. -/
+def refusesGroupedAll : IO Result := do
+  let name :=
+    "a grouped service refuses the all acknowledgement policy before any \
+     transport call"
+  attempt name (runGroupedRefusalCase .all)
+
+/-- A grouped service refuses the none acknowledgement policy before any
+transport call. -/
+def refusesGroupedNone : IO Result := do
+  let name :=
+    "a grouped service refuses the none acknowledgement policy before any \
+     transport call"
+  attempt name (runGroupedRefusalCase .none)
+
+/-- A grouped service refuses the flow-control acknowledgement policy before
+any transport call. -/
+def refusesGroupedFlowControl : IO Result := do
+  let name :=
+    "a grouped service refuses the flow-control acknowledgement policy before \
+     any transport call"
+  attempt name (runGroupedRefusalCase .flowControl)
+
 /-- Every JetStream service check. -/
 def run : IO (List Result) := do
   let grouped ← settlesEachWorkOnce
   let control ← forwardsNoGroupWithoutAName
   let working ← forwardsWorkingOnItsOwnReply
-  return [grouped, control, working]
+  let all ← refusesGroupedAll
+  let none ← refusesGroupedNone
+  let flowControl ← refusesGroupedFlowControl
+  return [grouped, control, working, all, none, flowControl]
 
 end NatsTest.JetStream.Service

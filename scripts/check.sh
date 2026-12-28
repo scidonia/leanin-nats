@@ -273,6 +273,8 @@ live "examples/jetstream-service: failed-handler redelivery (JS3)" bash examples
 
 live "examples/jetstream-service: pull failure exit (JS4)" bash examples/jetstream-service/scripts/test.sh JS4
 
+live "examples/jetstream-service: grouped non-explicit acknowledgement policy is refused before transport (JSB3)" bash examples/jetstream-service/scripts/test.sh JSB3
+
 step "examples/jetstream-queue: build"
 (cd examples/jetstream-queue && lake build)
 

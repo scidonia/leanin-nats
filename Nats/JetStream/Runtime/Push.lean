@@ -1603,13 +1603,17 @@ negative acknowledgement is attempted once when the queue reaches it, including
 after every handler has returned.
 
 The zero window is rejected before subscription as `.handler` with the
-diagnostic `invalid Push config: maxInFlight must be positive`; this is the
-existing failure surface's only pre-subscription message-bearing case.
+diagnostic `invalid Push config: maxInFlight must be positive`, and a grouped
+consumer whose acknowledgement policy is `.all`, `.none` or `.flowControl` is
+rejected before subscription as `.handler` with the diagnostic `invalid Push
+config: a grouped push consumer requires explicit acknowledgement`; these
+configuration refusals occur before any transport call.
 
 The configured `deliverGroup`, when present, is passed to the transport's
 queue-aware subscription, so a consumer that names a group joins it; the
 default operation ignores the group, and a consumer without one passes `none`,
-so both keep the subject-only subscription.
+so both keep the subject-only subscription.  A grouped consumer is accepted
+only with explicit acknowledgement.
 
 The subscription is flushed before the first read, so the server has processed
 the interest and a read cannot race it.  A flush the transport refuses withdraws
@@ -1637,6 +1641,9 @@ def run {Client Subscription Error : Type} (ops : Ops Client Subscription Error)
     IO (Except (Failure Error) Unit) := do
   if config.maxInFlight = some 0 then
     return .error (.handler "invalid Push config: maxInFlight must be positive")
+  if config.deliverGroup.isSome && config.delivery.ackPolicy != .explicit then
+    return .error (.handler
+      "invalid Push config: a grouped push consumer requires explicit acknowledgement")
 
   match ← ops.subscribeWithQueue client config.subject config.deliverGroup with
   | .error error => return .error (.transport error)
