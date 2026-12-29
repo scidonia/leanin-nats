@@ -739,8 +739,8 @@ private def startWorker (binary : String) (port : UInt16) : IO Worker := do
       args := #[toString port]
       stdout := .piped
       stderr := .piped }
-  let outTask ← IO.asTask child.stdout.readToEnd
-  let errTask ← IO.asTask child.stderr.readToEnd
+  let outTask ← IO.asTask child.stdout.readToEnd _root_.Task.Priority.dedicated
+  let errTask ← IO.asTask child.stderr.readToEnd _root_.Task.Priority.dedicated
   let stopped ← IO.mkRef false
   let exitRef ← IO.mkRef (none : Option UInt32)
   let captureFinished : IO Bool := do
@@ -796,8 +796,8 @@ private def startCaller (port : UInt16) : IO Caller := do
       args := #["push", invocationPayload, toString port]
       stdout := .piped
       stderr := .piped }
-  let outTask ← IO.asTask child.stdout.readToEnd
-  let errTask ← IO.asTask child.stderr.readToEnd
+  let outTask ← IO.asTask child.stdout.readToEnd _root_.Task.Priority.dedicated
+  let errTask ← IO.asTask child.stderr.readToEnd _root_.Task.Priority.dedicated
   let stopped ← IO.mkRef false
   let exitRef ← IO.mkRef (none : Option UInt32)
   let captureFinished : IO Bool := do

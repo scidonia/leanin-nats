@@ -710,8 +710,8 @@ private def startWorker (binary : String) (port : UInt16) : IO Worker := do
       args := #[toString port]
       stdout := .piped
       stderr := .piped }
-  let outTask ← IO.asTask child.stdout.readToEnd
-  let errTask ← IO.asTask child.stderr.readToEnd
+  let outTask ← IO.asTask child.stdout.readToEnd _root_.Task.Priority.dedicated
+  let errTask ← IO.asTask child.stderr.readToEnd _root_.Task.Priority.dedicated
   let stopped ← IO.mkRef false
   let exitRef ← IO.mkRef (none : Option UInt32)
   let captureFinished : IO Bool := do
@@ -767,8 +767,8 @@ private def runCaller (port : UInt16) : IO (UInt32 × String × String) := do
       args := #["push", invocationPayload, toString port]
       stdout := .piped
       stderr := .piped }
-  let outTask ← IO.asTask child.stdout.readToEnd
-  let errTask ← IO.asTask child.stderr.readToEnd
+  let outTask ← IO.asTask child.stdout.readToEnd _root_.Task.Priority.dedicated
+  let errTask ← IO.asTask child.stderr.readToEnd _root_.Task.Priority.dedicated
   let (outResult, errResult) ← awaitCapturePair outTask errTask 20000
   if captureTimedOut outResult || captureTimedOut errResult then
     child.kill
