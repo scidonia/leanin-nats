@@ -2,9 +2,9 @@
   A standalone check that the `INFO` response is valid JSON when a string
   field carries a control character.
 
-  The service accepts arbitrary `String` values for its name, version,
-  description, metadata and endpoint fields, so a value is not restricted to
-  characters that need no escape.  U+0008 is the reported case: JSON writes it
+  `Micro.build` validates the name (1 to 64 chars from [A-Za-z0-9_-]) and the
+  version (semantic version); description, metadata and endpoint fields take
+  arbitrary `String` values.  U+0008 is the reported case: JSON writes it
   as the four hex digits of `\u0008`, and an escape carrying only two (`\u08`)
   is not JSON at all.  This check therefore asks for `$SRV.INFO`, parses the
   answer with `Lean.Json.parse`, and compares the parsed metadata with the
@@ -78,11 +78,11 @@ abbrev anyContract : Contract :=
     relates := fun _ _ _ => True }
 
 /-- The definition `INFO` describes.  The service name stays a valid subject
-token because `Micro.build` appends it to the discovery keys; every field that
-reaches only JSON carries U+0008. -/
+token and the version a valid semantic version because `Micro.build` checks
+both; every remaining field that reaches only JSON carries U+0008. -/
 def definition : Micro.Definition where
   name := "escape-micro"
-  version := withBackspace "1.2" ++ "3"
+  version := "1.2.3"
   description := withBackspace "a description" ++ " with a control character"
   metadata := [(metadataKey, metadataValue)]
   endpoints := [{

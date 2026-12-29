@@ -14,8 +14,10 @@
   failing endpoint invocation and SM4 holds one endpoint handler at a gate while
   the discoverer asks for the counters.
 
-  SM5 and SM6 act as a service integrator at the public `Micro.build` call; they
-  need no broker and no connection.
+  SM5, SM6, SM8 and SM9 act as a service integrator at the public
+  `Micro.build` call; they need no broker and no connection.  SM10 acts as a
+  discovering client on a service built with a configured discovery prefix and
+  requests the configured, default and case-mismatched discovery subjects.
 
   The `MICRO_SERVICE_RESPONDER` environment variable names the responder the
   scenario runs against.  When it is `external`, the fixture starts no service
@@ -213,6 +215,50 @@ def requestJson (port : UInt16) (subject : String) (timeoutMs : Nat) :
         | .error error => return .error s!"the response on {subject} is not JSON: {error}"
         | .ok json => return .ok json
 
+/-- What one raw request settled as: a message the broker delivered, or a
+settled no-answer. -/
+inductive RawOutcome where
+  | delivered (message : Nats.Msg)
+  | noAnswer (reason : Nats.RequestError)
+
+/-- Make one request on a connection of the discovering client's own and report
+whether a message was delivered or the request settled without an answer. -/
+def requestRaw (port : UInt16) (subject : String) (timeoutMs : Nat) :
+    IO (Except String RawOutcome) := do
+  match ← start { host := "127.0.0.1", port } with
+  | .error error =>
+    return .error s!"the discovering client could not connect: {error.message}"
+  | .ok client => do
+    let result ← client.request subject "".toUTF8 timeoutMs
+    let _ ← client.close
+    match result with
+    | .error refusal => return .error s!"the request on {subject} was refused: {refusal.message}"
+    | .ok (.error reason) => return .ok (.noAnswer reason)
+    | .ok (.ok message) => return .ok (.delivered message)
+
+/-- Parse a delivered message as JSON, reporting a no-answer as a failure. -/
+def deliveredJson (subject : String) (outcome : RawOutcome) :
+    Except String Lean.Json :=
+  match outcome with
+  | .noAnswer reason => .error s!"the request on {subject} received no answer: {repr reason}"
+  | .delivered message =>
+    match Nats.Wire.viewText? message.payload with
+    | none => .error s!"the response on {subject} is not text"
+    | some text =>
+      match Lean.Json.parse text with
+      | .error error => .error s!"the response on {subject} is not JSON: {error}"
+      | .ok json => .ok json
+
+/-- A request settled with no delivered answer: a timeout or no responders. -/
+def expectNoAnswer (subject : String) (outcome : RawOutcome) : Except String Unit :=
+  match outcome with
+  | .noAnswer .timeout => .ok ()
+  | .noAnswer .noResponders => .ok ()
+  | .noAnswer reason =>
+    .error s!"the request on {subject} settled with unexpected no-answer reason {repr reason}"
+  | .delivered _ =>
+    .error s!"expected no delivered answer on {subject}, but a message was delivered"
+
 /-! ## Assertions -/
 
 /-- A condition the scenario requires, with the message a line reports. -/
@@ -226,6 +272,22 @@ def expectString (label expected actual : String) : Except String Unit :=
 /-- `actual` equals `expected`. -/
 def expectNat (label : String) (expected actual : Nat) : Except String Unit :=
   ensure (expected = actual) s!"{label}: expected {expected}, got {actual}"
+
+/-- A refusal result whose message is exactly `expected`. -/
+def expectRefusal (label expected : String)
+    (result : Except Micro.BuildError Micro.Micro) : Except String Unit :=
+  match result with
+  | .error err => expectString label expected (Micro.BuildError.message err)
+  | .ok _ =>
+    .error s!"{label}: expected refusal with message {repr expected}, got .ok"
+
+/-- A build result carrying the nine default subjects. -/
+def expectDefaultSubjects (label : String)
+    (result : Except Micro.BuildError Micro.Micro) : Except String Unit :=
+  match result with
+  | .ok micro => expectNat s!"{label} subjects" 9 micro.subjects.length
+  | .error err =>
+    .error s!"{label}: expected a built service with 9 subjects, got refusal: {repr (Micro.BuildError.message err)}"
 
 /-- The JSON text names a member of the object. -/
 def member (label : String) (json : Lean.Json) (key : String) : Except String Lean.Json :=
@@ -509,6 +571,8 @@ def scenarioSM5 (_port : UInt16) : IO (Except String Unit) := do
     pure (expectString "duplicate subject" subject reported)
   | .error (.reservedSubject reported) =>
     pure (.error s!"expected duplicateSubject {subject}, got reservedSubject {reported}")
+  | .error err =>
+    pure (.error s!"expected duplicateSubject {subject}, got {Micro.BuildError.message err}")
   | .ok _ =>
     pure (.error s!"expected duplicateSubject {subject}, but the service was built")
 
@@ -525,8 +589,175 @@ def scenarioSM6 (_port : UInt16) : IO (Except String Unit) := do
     pure (expectString "reserved subject" subject reported)
   | .error (.duplicateSubject reported) =>
     pure (.error s!"expected reservedSubject {subject}, got duplicateSubject {reported}")
+  | .error err =>
+    pure (.error s!"expected reservedSubject {subject}, got {Micro.BuildError.message err}")
   | .ok _ =>
     pure (.error s!"expected reservedSubject {subject}, but the service was built")
+
+/-! ## SM8 — name validation -/
+
+def scenarioSM8 (_port : UInt16) : IO (Except String Unit) := do
+  let clock ← scriptedClock #[]
+  let baseDefinition := { definitionOf [] with version := "1.0.0" }
+  let invalidNames : List String :=
+    [ "", String.ofList (List.replicate 65 'a'), "has space", "has.dot",
+      "has/slash", "name$" ]
+  let validNames : List String :=
+    [ "a", "a_b-C9", String.ofList (List.replicate 64 'a') ]
+  let mut refusals : Except String Unit := .ok ()
+  for name in invalidNames do
+    match refusals with
+    | .error _ => pure ()
+    | .ok () =>
+      let expected := s!"the service name {name} must be 1 to 64 characters from [A-Za-z0-9_-]"
+      let result ← Micro.build clock { baseDefinition with name := name }
+      refusals := expectRefusal s!"service name {repr name}" expected result
+  match refusals with
+  | .error message => return .error message
+  | .ok () =>
+    let mut acceptances : Except String Unit := .ok ()
+    for name in validNames do
+      match acceptances with
+      | .error _ => pure ()
+      | .ok () =>
+        let result ← Micro.build clock { baseDefinition with name := name }
+        acceptances := expectDefaultSubjects s!"service name {repr name}" result
+    return acceptances
+
+/-! ## SM9 — SemVer validation -/
+
+def scenarioSM9 (_port : UInt16) : IO (Except String Unit) := do
+  let clock ← scriptedClock #[]
+  let baseDefinition := { definitionOf [] with name := "contract-micro" }
+  let invalidVersions : List String :=
+    [ "", "1.2", "1.2.3.4", "01.2.3", "1.02.3", "1.2.03", "v1.2.3",
+      "1.2.3-", "1.2.3+", "1.2.3-01", "1.2.3-alpha..1", "1.2.3+build..1",
+      "1.2.3-alpha_1", " 1.2.3", "1.2.3 ", "1.2.3+meta+more", "1.2.3-alpha+" ]
+  let validVersions : List String :=
+    [ "0.0.0", "1.2.3", "10.20.30", "1.2.3-0", "1.2.3-alpha",
+      "1.2.3-alpha.1", "1.2.3-0.3.7", "1.2.3-x.7.z.92", "1.2.3-01a",
+      "1.2.3-alpha-beta", "1.2.3--", "1.2.3+build", "1.2.3+001",
+      "1.2.3-alpha.1+build.1", "1.2.3-x-y.z+build-meta.1" ]
+  let mut refusals : Except String Unit := .ok ()
+  for version in invalidVersions do
+    match refusals with
+    | .error _ => pure ()
+    | .ok () =>
+      let expected := s!"the service version {version} is not a valid semantic version"
+      let result ← Micro.build clock { baseDefinition with version := version }
+      refusals := expectRefusal s!"service version {repr version}" expected result
+  match refusals with
+  | .error message => return .error message
+  | .ok () =>
+    let mut acceptances : Except String Unit := .ok ()
+    for version in validVersions do
+      match acceptances with
+      | .error _ => pure ()
+      | .ok () =>
+        let result ← Micro.build clock { baseDefinition with version := version }
+        acceptances := expectDefaultSubjects s!"service version {repr version}" result
+    return acceptances
+
+/-! ## SM10 — configured discovery prefix -/
+
+/-- A discovery subject in the `prefix.verb` form. -/
+def discoverySubject (subjectPrefix verb : String) : String :=
+  s!"{subjectPrefix}.{verb}"
+
+/-- Request one configured-prefix verb and parse the delivered response. -/
+def requestDeliveredJson (port : UInt16) (subject : String) (timeoutMs : Nat) :
+    IO (Except String Lean.Json) := do
+  match ← requestRaw port subject timeoutMs with
+  | .error message => return .error message
+  | .ok outcome => return deliveredJson subject outcome
+
+def checkCustomPing (served : ServedService) (port : UInt16) :
+    IO (Except String Unit) := do
+  let subject := discoverySubject "Custom.SRV" "PING"
+  match ← requestDeliveredJson port subject 3000 with
+  | .error message => return .error message
+  | .ok json =>
+    return do
+      let id ← builtId served
+      let _ ← expectIdentity "Custom.SRV.PING" "io.nats.micro.v1.ping_response" json id
+      let _ ← ensure ((json.getObjVal? "endpoints").toOption.isNone)
+        "Custom.SRV.PING must not carry an endpoint array"
+      return ()
+
+def checkCustomInfo (served : ServedService) (port : UInt16)
+    (endpoints : List Micro.Endpoint) : IO (Except String Unit) := do
+  let subject := discoverySubject "Custom.SRV" "INFO"
+  match ← requestDeliveredJson port subject 3000 with
+  | .error message => return .error message
+  | .ok json =>
+    return do
+      let id ← builtId served
+      let _ ← expectIdentity "Custom.SRV.INFO" "io.nats.micro.v1.info_response" json id
+      let _ ← expectString "INFO description" serviceDescription
+        (← stringMember "Custom.SRV.INFO" json "description")
+      let entries ← arrayMember "Custom.SRV.INFO" json "endpoints"
+      let _ ← expectNat "INFO endpoint count" endpoints.length entries.size
+      for endpoint in endpoints do
+        let entry ← findEndpoint "Custom.SRV.INFO" entries endpoint.name
+        let _ ← expectEndpoint "Custom.SRV.INFO" endpoint entry
+        pure ()
+      return ()
+
+def checkCustomStats (served : ServedService) (port : UInt16)
+    (endpoints : List Micro.Endpoint) : IO (Except String Unit) := do
+  let subject := discoverySubject "Custom.SRV" "STATS"
+  match ← requestDeliveredJson port subject 3000 with
+  | .error message => return .error message
+  | .ok json =>
+    return do
+      let id ← builtId served
+      let _ ← expectIdentity "Custom.SRV.STATS" "io.nats.micro.v1.stats_response" json id
+      let started ← stringMember "Custom.SRV.STATS" json "started"
+      let _ ← expectInstant "Custom.SRV.STATS started" fixedWall started
+      let entries ← arrayMember "Custom.SRV.STATS" json "endpoints"
+      let _ ← expectNat "STATS endpoint count" endpoints.length entries.size
+      for endpoint in endpoints do
+        let label := s!"Custom.SRV.STATS #{endpoint.name}"
+        let entry ← findEndpoint "Custom.SRV.STATS" entries endpoint.name
+        let _ ← expectString s!"{label} subject" endpoint.handler.subject
+          (← stringMember label entry "subject")
+        let _ ← expectString s!"{label} queue_group" ""
+          (← stringMember label entry "queue_group")
+        let _ ← expectNat s!"{label} data.in_flight" 0
+          (← inFlight label entry)
+        pure ()
+      return ()
+
+def checkNoAnswer (port : UInt16) (subject : String) :
+    IO (Except String Unit) := do
+  match ← requestRaw port subject 1000 with
+  | .error message => return .error message
+  | .ok outcome => return expectNoAnswer subject outcome
+
+def scenarioSM10 (external : Bool) (port : UInt16) : IO (Except String Unit) := do
+  let clock ← scriptedClock #[]
+  let endpoints : List Micro.Endpoint :=
+    [ { name := "custom-alpha", metadata := [("tier", "primary")],
+        handler := echoHandler "contract.custom.alpha" }
+    , { name := "custom-beta", metadata := [("tier", "secondary")],
+        handler := echoHandler "contract.custom.beta" } ]
+  let definition := { definitionOf endpoints with discoveryPrefix := "Custom.SRV" }
+  withService external clock definition port fun served => do
+    match ← checkCustomPing served port with
+    | .error message => return .error message
+    | .ok () =>
+      match ← checkCustomInfo served port endpoints with
+      | .error message => return .error message
+      | .ok () =>
+        match ← checkCustomStats served port endpoints with
+        | .error message => return .error message
+        | .ok () =>
+          match ← checkNoAnswer port (discoverySubject "$SRV" "INFO") with
+          | .error message => return .error message
+          | .ok () =>
+            match ← checkNoAnswer port (discoverySubject "custom.srv" "INFO") with
+            | .error message => return .error message
+            | .ok () => return .ok ()
 
 /-! ## Entry point -/
 
@@ -537,6 +768,9 @@ def scenarioTitle : String → String
   | "SM4" => "STATS observes accepted work while it is in flight"
   | "SM5" => "duplicate endpoint subjects are refused with their typed subject"
   | "SM6" => "reserved discovery subjects are refused"
+  | "SM8" => "invalid service names are refused with their rule message"
+  | "SM9" => "invalid semantic versions are refused with their rule message"
+  | "SM10" => "a configured discovery prefix serves the configured subjects"
   | _ => "the requested service-micro scenario"
 
 def run (args : List String) : IO UInt32 := do
@@ -565,8 +799,14 @@ def run (args : List String) : IO UInt32 := do
       | none => pure (.error "SM4 needs the broker port as its first argument")
     | "SM5" => scenarioSM5 0
     | "SM6" => scenarioSM6 0
+    | "SM8" => scenarioSM8 0
+    | "SM9" => scenarioSM9 0
+    | "SM10" =>
+      match port? with
+      | some port => scenarioSM10 external port
+      | none => pure (.error "SM10 needs the broker port as its first argument")
     | other =>
-      pure (.error s!"unknown scenario selector '{other}': expected SM1, SM2, SM3, SM4, SM5 or SM6")
+      pure (.error s!"unknown scenario selector '{other}': expected SM1, SM2, SM3, SM4, SM5, SM6, SM7, SM8, SM9 or SM10")
   match run with
   | .ok () => do
     IO.println s!"PASS {selector} {scenarioTitle selector}"

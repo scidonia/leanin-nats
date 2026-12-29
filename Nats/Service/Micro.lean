@@ -4,10 +4,14 @@
 
   <https://github.com/nats-io/nats-architecture-and-design/blob/main/adr/ADR-32.md>
 
-  This API's discovery surface is the root subjects `$SRV.PING`, `$SRV.INFO`,
-  and `$SRV.STATS`. The responder handles exact keys and uses no wildcard
+  This API's discovery surface is the root subjects `<prefix>.PING`,
+  `<prefix>.INFO` and `<prefix>.STATS`, where `<prefix>` is the definition's
+  configurable `discoveryPrefix` and defaults to `$SRV`. A configured
+  `queueGroup` is reported per endpoint in `INFO` and `STATS` and defaults to no
+  queue group (`""`). The responder handles exact keys and uses no wildcard
   subscription. The configuration is a definition — name, version, description,
-  string metadata and endpoints — plus runtime statistics its handlers feed.
+  string metadata, discovery prefix, queue group and endpoints — plus runtime
+  statistics its handlers feed.
 
   Each response carries the standard fields `type`, `name`, `id`, `version` and
   `metadata`. ADR-32 assigns the instance `id` at startup, so `build` generates
@@ -25,10 +29,17 @@
   JSON and defines no in-flight member.  The in-flight count this module
   tracks is therefore reported as `data.in_flight`, never as a standard field.
 
-  The exact-key responder runtime exposes no queue-group argument, so an
-  endpoint is served on its own single subscription and reports an empty
-  `queue_group`; advertising a group the responder does not join would be a
-  claim about routing the service does not make.
+  The exact-key responder runtime takes no queue-group argument, so the core
+  model records the configured `queueGroup` and reports it in `INFO` and
+  `STATS` (empty when unset); joining the configured group on an endpoint's
+  subscription belongs to the serving layer that subscribes the subjects.
+
+  `build` validates the definition before generating the instance id, reading
+  the start time or creating a responder. The service `name` is 1–64 characters
+  from `[A-Za-z0-9_-]`, the `version` follows the SemVer 2.0 grammar used by
+  ADR-32 clients, the `discoveryPrefix` is a publish subject, and a configured
+  `queueGroup` is a single NATS token. Each refusal names the offending value
+  in a typed `BuildError`.
 
   Counting happens in the endpoint handler the responder calls.  The runtime
   invokes `Handler.respond` only after the pure session accepted the request
@@ -75,7 +86,7 @@ definition rather than a mutation of a running one. -/
 structure Definition where
   /-- The kind of service, shared by every instance of it. -/
   name : String
-  /-- The service version. -/
+  /-- The service version, a SemVer 2.0 version. -/
   version : String
   /-- A human-readable description of the service. -/
   description : String := ""
@@ -84,6 +95,10 @@ structure Definition where
   /-- The endpoints the service answers, in the order `INFO` and `STATS`
   report them. -/
   endpoints : List Endpoint := []
+  /-- The discovery subject prefix, used verbatim including case. -/
+  discoveryPrefix : String := "$SRV"
+  /-- The queue group endpoint subscriptions join, or `none` for no group. -/
+  queueGroup : Option String := none
 
 /-- The times the service reads: the wall clock for its start time and a
 monotonic clock for handler duration.
@@ -144,6 +159,14 @@ def EndpointStats.averageProcessingNanos (stats : EndpointStats) : Nat :=
 The constructors name the offending subject, so a caller can report or branch on
 the condition without matching message text. -/
 inductive BuildError where
+  /-- The service name is not 1–64 characters from the accepted set. -/
+  | invalidName (name : String)
+  /-- The service version is not a valid semantic version. -/
+  | invalidVersion (version : String)
+  /-- The discovery subject prefix is not a publish subject. -/
+  | invalidDiscoveryPrefix (subjectPrefix : String)
+  /-- The configured queue group is not a single NATS token. -/
+  | invalidQueueGroup (group : String)
   /-- A configured endpoint uses a subject reserved for service discovery. -/
   | reservedSubject (subject : String)
   /-- Two configured endpoints claim the same subject. -/
@@ -152,6 +175,14 @@ inductive BuildError where
 
 /-- A build error in words, for a caller that reports it. -/
 def BuildError.message : BuildError → String
+  | .invalidName name =>
+    s!"the service name {name} must be 1 to 64 characters from [A-Za-z0-9_-]"
+  | .invalidVersion version =>
+    s!"the service version {version} is not a valid semantic version"
+  | .invalidDiscoveryPrefix subjectPrefix =>
+    s!"the discovery subject prefix {subjectPrefix} is not a valid publish subject"
+  | .invalidQueueGroup group =>
+    s!"the queue group {group} is not a valid single-token queue-group name"
   | .reservedSubject subject =>
     s!"the endpoint subject {subject} is reserved for service discovery"
   | .duplicateSubject subject =>
@@ -169,6 +200,8 @@ structure Micro where
   id : String
   /-- The RFC3339 UTC start time `STATS` reports. -/
   started : String
+  /-- The configured endpoint queue group, or `none` when no group is joined. -/
+  queueGroup : Option String
 
 /-! ## JSON rendering -/
 
@@ -224,12 +257,13 @@ def encodePing (definition : Definition) (id : String) : String :=
     ("metadata", metadataJson definition.metadata)
   ]
 
-/-- One `INFO` endpoint entry. -/
-private def endpointInfoJson (endpoint : Endpoint) : String :=
+/-- One `INFO` endpoint entry, reporting `queueGroup` as the endpoint's queue
+group (empty when none is configured). -/
+private def endpointInfoJson (queueGroup : String) (endpoint : Endpoint) : String :=
   jsonObject [
     ("name", jsonString endpoint.name),
     ("subject", jsonString endpoint.handler.subject),
-    ("queue_group", jsonString ""),
+    ("queue_group", jsonString queueGroup),
     ("metadata", metadataJson endpoint.metadata)
   ]
 
@@ -237,6 +271,7 @@ private def endpointInfoJson (endpoint : Endpoint) : String :=
 fields, the description, and every endpoint's name, subject, queue group and
 metadata. -/
 def encodeInfo (definition : Definition) (id : String) : String :=
+  let queueGroup := definition.queueGroup.getD ""
   jsonObject [
     ("type", jsonString "io.nats.micro.v1.info_response"),
     ("name", jsonString definition.name),
@@ -245,16 +280,17 @@ def encodeInfo (definition : Definition) (id : String) : String :=
     ("metadata", metadataJson definition.metadata),
     ("description", jsonString definition.description),
     ("endpoints", "[" ++ String.intercalate ","
-      (definition.endpoints.map endpointInfoJson) ++ "]")
+      (definition.endpoints.map (endpointInfoJson queueGroup)) ++ "]")
   ]
 
 /-- One `STATS` endpoint entry.  The in-flight count sits in the permitted
 `data` object; the counters and timings are the standard members. -/
-private def endpointStatsJson (endpoint : Endpoint) (stats : EndpointStats) : String :=
+private def endpointStatsJson (queueGroup : String) (endpoint : Endpoint)
+    (stats : EndpointStats) : String :=
   jsonObject [
     ("name", jsonString endpoint.name),
     ("subject", jsonString endpoint.handler.subject),
-    ("queue_group", jsonString ""),
+    ("queue_group", jsonString queueGroup),
     ("num_requests", toString stats.numRequests),
     ("num_errors", toString stats.numErrors),
     ("last_error", jsonString (stats.lastError.getD "")),
@@ -268,8 +304,9 @@ one stats entry per endpoint: the standard fields, every endpoint's counters and
 timings, and the RFC3339 UTC start time. -/
 def encodeStats (definition : Definition) (id : String) (started : String)
     (stats : List EndpointStats) : String :=
+  let queueGroup := definition.queueGroup.getD ""
   let entries := (definition.endpoints.zip stats).map fun pair =>
-    endpointStatsJson pair.1 pair.2
+    endpointStatsJson queueGroup pair.1 pair.2
   jsonObject [
     ("type", jsonString "io.nats.micro.v1.stats_response"),
     ("name", jsonString definition.name),
@@ -352,6 +389,116 @@ private def duplicateSubject? : List String → Option String
     if rest.contains subject then some subject
     else duplicateSubject? rest
 
+/-! ## Definition validation -/
+
+/-- A character allowed in a service name: ASCII `A-Z`, `a-z`, `0-9`, `_` or
+`-`. -/
+private def isNameChar (char : Char) : Bool :=
+  let code := char.toNat
+  decide (65 ≤ code ∧ code ≤ 90) ||
+    decide (97 ≤ code ∧ code ≤ 122) ||
+    decide (48 ≤ code ∧ code ≤ 57) ||
+    char == '_' || char == '-'
+
+/-- A service name is 1–64 characters from the accepted set. -/
+private def isValidServiceName (name : String) : Bool :=
+  let chars := name.toList
+  decide (1 ≤ chars.length ∧ chars.length ≤ 64) && chars.all isNameChar
+
+private def isAsciiDigitChar (char : Char) : Bool :=
+  let code := char.toNat
+  decide (48 ≤ code ∧ code ≤ 57)
+
+private def isAsciiAlphaChar (char : Char) : Bool :=
+  let code := char.toNat
+  decide ((65 ≤ code ∧ code ≤ 90) ∨ (97 ≤ code ∧ code ≤ 122))
+
+/-- A character allowed in a SemVer prerelease or build identifier. -/
+private def isSemVerIdentifierChar (char : Char) : Bool :=
+  isAsciiDigitChar char || isAsciiAlphaChar char || char == '-'
+
+/-- A core numeric identifier: `0`, or a nonzero digit followed by digits. -/
+private def isCoreNumericIdentifier (chars : List Char) : Bool :=
+  match chars with
+  | [] => false
+  | '0' :: [] => true
+  | first :: rest =>
+    let code := first.toNat
+    decide (49 ≤ code ∧ code ≤ 57) && rest.all isAsciiDigitChar
+
+/-- A SemVer prerelease identifier: a nonempty run of ASCII alphanumerics and
+hyphens that is not an all-digit run with a leading zero. -/
+private def isPrereleaseIdentifier (chars : List Char) : Bool :=
+  match chars with
+  | [] => false
+  | head :: rest =>
+    chars.all isSemVerIdentifierChar &&
+      !(chars.all isAsciiDigitChar && !rest.isEmpty && head == '0')
+
+/-- A SemVer build identifier: any nonempty run of ASCII alphanumerics and
+hyphens. -/
+private def isBuildIdentifier (chars : List Char) : Bool :=
+  !chars.isEmpty && chars.all isSemVerIdentifierChar
+
+/-- Split a character list at every occurrence of `delimiter`, keeping empty
+pieces. -/
+private def splitOnChar (delimiter : Char) : List Char → List (List Char)
+  | [] => [[]]
+  | char :: rest =>
+    if char = delimiter then
+      [] :: splitOnChar delimiter rest
+    else
+      match splitOnChar delimiter rest with
+      | [] => [[char]]
+      | token :: tokens => (char :: token) :: tokens
+
+/-- Split a character list at the first occurrence of `delimiter`, if any. -/
+private def splitFirstChar (delimiter : Char) :
+    List Char → Option (List Char × List Char)
+  | [] => none
+  | char :: rest =>
+    if char = delimiter then
+      some ([], rest)
+    else
+      match splitFirstChar delimiter rest with
+      | none => none
+      | some (before, after) => some (char :: before, after)
+
+/-- Three dot-separated core numeric identifiers. -/
+private def hasValidSemVerCore (core : List Char) : Bool :=
+  match splitOnChar '.' core with
+  | [major, minor, patch] =>
+    isCoreNumericIdentifier major &&
+      isCoreNumericIdentifier minor &&
+      isCoreNumericIdentifier patch
+  | _ => false
+
+/-- Every dot-separated identifier of a section satisfies `valid`. -/
+private def allValidIdentifiers (valid : List Char → Bool)
+    (identifiers : List Char) : Bool :=
+  (splitOnChar '.' identifiers).all valid
+
+/-- The SemVer 2.0 grammar used by ADR-32 clients: `major.minor.patch`,
+optionally followed by a `-` prerelease and/or a `+` build metadata section,
+with no leading `v`. -/
+private def isValidSemVer (version : String) : Bool :=
+  let chars := version.toList
+  let (beforeBuild, build) :=
+    match splitFirstChar '+' chars with
+    | some (before, after) => (before, some after)
+    | none => (chars, none)
+  let (core, prerelease) :=
+    match splitFirstChar '-' beforeBuild with
+    | some (before, after) => (before, some after)
+    | none => (beforeBuild, none)
+  hasValidSemVerCore core &&
+    (match prerelease with
+      | none => true
+      | some identifiers => allValidIdentifiers isPrereleaseIdentifier identifiers) &&
+    (match build with
+      | none => true
+      | some identifiers => allValidIdentifiers isBuildIdentifier identifiers)
+
 /-- A fresh service instance identifier: the monotonic clock and eight random
 bytes, the composition `Nats.JetStream.Object` uses for a fresh chunk-group
 identifier. It is included in the service responses and is not a
@@ -361,14 +508,16 @@ private def freshInstanceId : IO String := do
   let random ← IO.getRandomBytes 8
   return s!"{nanos}{hexOf random}"
 
-/-- The discovery subjects built for a definition and its generated response id. -/
+/-- The discovery subjects built for a definition and its generated response id,
+under the definition's configured discovery prefix. -/
 private def discoveryKeys (definition : Definition) (id : String) :
     List (Verb × String) :=
+  let subjectPrefix := definition.discoveryPrefix
   let keysFor (verb : Verb) : List (Verb × String) :=
     let verbText := verb.text
-    [ (verb, s!"$SRV.{verbText}")
-    , (verb, s!"$SRV.{verbText}.{definition.name}")
-    , (verb, s!"$SRV.{verbText}.{definition.name}.{id}") ]
+    [ (verb, s!"{subjectPrefix}.{verbText}")
+    , (verb, s!"{subjectPrefix}.{verbText}.{definition.name}")
+    , (verb, s!"{subjectPrefix}.{verbText}.{definition.name}.{id}") ]
   ([Verb.ping, Verb.info, Verb.stats] : List Verb).flatMap keysFor
 
 private def discoveryHandler (definition : Definition) (id : String)
@@ -443,19 +592,33 @@ private def serviceOf (handlers : List Handler) : Service where
     intro subject handler found
     exact find?_subject_eq found
 
-/-- Build the micro service for a definition: subscribe to the root discovery
-subjects and every configured endpoint, and answer the verbs from the
-definition.
+/-- Build the micro service for a definition: subscribe to the discovery
+subjects under the configured prefix and every configured endpoint, and answer
+the verbs from the definition.
 
-The instance id is generated once, before the handlers are built, and the same
-value is reported by all three verbs.
+Validation runs before the instance id is generated, before the start time is
+read and before any responder is created.  The checks run in this order: the
+name (`invalidName`), the SemVer version (`invalidVersion`), the discovery
+prefix (`invalidDiscoveryPrefix`), the configured queue group
+(`invalidQueueGroup`), an endpoint subject reserved for discovery
+(`reservedSubject`), and a subject two endpoints claim (`duplicateSubject`),
+each naming the offending value.
 
-The endpoint set must be servable as configured.  A subject reserved for
-discovery is refused with `reservedSubject`, and a subject two endpoints claim is
-refused with `duplicateSubject`, naming the subject; both checks run before the
-start time is read, so a refused definition has no responder.  A valid
-definition's start time is read once from the wall clock. -/
+The instance id is generated once, after validation, before the handlers are
+built, and the same value is reported by all three verbs.  A valid definition's
+start time is read once from the wall clock. -/
 def build (clock : Clock) (definition : Definition) : IO (Except BuildError Micro) := do
+  if !isValidServiceName definition.name then
+    return .error (.invalidName definition.name)
+  if !isValidSemVer definition.version then
+    return .error (.invalidVersion definition.version)
+  if !Nats.isPublishSubject definition.discoveryPrefix then
+    return .error (.invalidDiscoveryPrefix definition.discoveryPrefix)
+  match definition.queueGroup with
+  | some group =>
+    if !Nats.isQueueGroup group then
+      return .error (.invalidQueueGroup group)
+  | none => pure ()
   let id ← freshInstanceId
   let discovery := discoveryKeys definition id
   let discoverySubjects := discovery.map fun entry => entry.2
@@ -482,7 +645,8 @@ def build (clock : Clock) (definition : Definition) : IO (Except BuildError Micr
         { service := serviceOf (discoveryHandlers ++ endpointHandlers)
           subjects
           id
-          started }
+          started
+          queueGroup := definition.queueGroup }
 
 end Micro
 end Nats.Service
