@@ -4,10 +4,14 @@
 
   <https://github.com/nats-io/nats-architecture-and-design/blob/main/adr/ADR-32.md>
 
-  This API's discovery surface is the root subjects `$SRV.PING`, `$SRV.INFO`,
-  and `$SRV.STATS`. The responder handles exact keys and uses no wildcard
+  This API's discovery surface is the root subjects `<prefix>.PING`,
+  `<prefix>.INFO` and `<prefix>.STATS`, where `<prefix>` is the definition's
+  configurable `discoveryPrefix` and defaults to `$SRV`. A configured
+  `queueGroup` is reported per endpoint in `INFO` and `STATS` and defaults to no
+  queue group (`""`). The responder handles exact keys and uses no wildcard
   subscription. The configuration is a definition — name, version, description,
-  string metadata and endpoints — plus runtime statistics its handlers feed.
+  string metadata, discovery prefix, queue group and endpoints — plus runtime
+  statistics its handlers feed.
 
   Each response carries the standard fields `type`, `name`, `id`, `version` and
   `metadata`. ADR-32 assigns the instance `id` at startup, so `build` generates
@@ -25,16 +29,30 @@
   JSON and defines no in-flight member.  The in-flight count this module
   tracks is therefore reported as `data.in_flight`, never as a standard field.
 
-  The exact-key responder runtime exposes no queue-group argument, so an
-  endpoint is served on its own single subscription and reports an empty
-  `queue_group`; advertising a group the responder does not join would be a
-  claim about routing the service does not make.
+  The exact-key responder runtime takes no queue-group argument, so the core
+  model records the configured `queueGroup` and reports it in `INFO` and
+  `STATS` (empty when unset); joining the configured group on an endpoint's
+  subscription belongs to the serving layer that subscribes the subjects.
 
-  Counting happens in the endpoint handler the responder calls.  The runtime
-  invokes `Handler.respond` only after the pure session accepted the request
-  and scheduled its pending entry, so a counted request is accepted work, and
-  the handler's exception is the runtime's own error path.  Discovery requests
-  are answered by separate handlers and never enter an endpoint's counters.
+  `build` refuses an invalid name, version, discovery prefix or configured queue
+  group before generating the id, and reserved or duplicate endpoint subjects
+  after it; every refusal returns before the start time is read or a responder
+  is created. The `name` is 1–64 characters from `[A-Za-z0-9_-]`; the `version`
+  is SemVer 2.0, the `discoveryPrefix` a publish subject and the `queueGroup` a
+  NATS token; each refusal names the offending value in a typed `BuildError`.
+
+  Counting follows ADR-32's handler-return timing in the endpoint handler the
+  responder calls.  The runtime invokes the handler only after the pure session
+  accepted the request and scheduled its pending entry, so a counted request is
+  accepted work.  While a handler runs only `inFlight` is raised; when it
+  returns, `num_requests`, `processing_time` and the in-flight decrement are
+  recorded; when it raises, those return updates also record `num_errors` and
+  `last_error` and the endpoint answers with an ADR-32 service-error response
+  (`formatErrorHeaders` with code `500` and an empty payload) instead of
+  propagating the exception.  The wrapped handler's contract keeps the original
+  relation for normal answers and additionally admits exactly those formatted
+  error responses.  Discovery requests are answered by separate handlers and
+  never enter an endpoint's counters.
 
   The clock is injectable: a caller supplies both a wall clock, read once for
   `STATS.started`, and a monotonic clock, read around each endpoint handler to
@@ -75,7 +93,7 @@ definition rather than a mutation of a running one. -/
 structure Definition where
   /-- The kind of service, shared by every instance of it. -/
   name : String
-  /-- The service version. -/
+  /-- The service version, a SemVer 2.0 version. -/
   version : String
   /-- A human-readable description of the service. -/
   description : String := ""
@@ -84,6 +102,10 @@ structure Definition where
   /-- The endpoints the service answers, in the order `INFO` and `STATS`
   report them. -/
   endpoints : List Endpoint := []
+  /-- The discovery subject prefix, used verbatim including case. -/
+  discoveryPrefix : String := "$SRV"
+  /-- The queue group endpoint subscriptions join, or `none` for no group. -/
+  queueGroup : Option String := none
 
 /-- The times the service reads: the wall clock for its start time and a
 monotonic clock for handler duration.
@@ -116,18 +138,22 @@ def formatUtc (timestamp : Std.Time.Timestamp) : String :=
 
 /-- One endpoint's counters and timing, as `STATS` reports them.
 
-`lastError` is the last handler exception's message; `STATS` renders it as an
-empty string when there has been none, as ADR-32 specifies.  `processingNanos`
-is the total time spent inside the handler, in nanoseconds, including the time
-a failed handler spent before it raised. -/
+`lastError` is the last handler exception's message, recorded when the handler
+returned with an error; `STATS` renders it as an empty string when there has
+been none, as ADR-32 specifies.  `processingNanos` is the total time spent
+inside the handler, in nanoseconds, including the time a failed handler spent
+before it raised; counters and timing update when the handler returns or
+raises. -/
 structure EndpointStats where
-  /-- Accepted requests the handler was invoked for. -/
+  /-- Accepted requests whose handler returned or raised. -/
   numRequests : Nat := 0
-  /-- Handler invocations that raised. -/
+  /-- Handler invocations that raised, recorded on the handler's error return. -/
   numErrors : Nat := 0
-  /-- The last handler exception's message, when one raised. -/
+  /-- The last handler exception's message, recorded on the handler's error
+  return, when one raised. -/
   lastError : Option String := none
-  /-- Total handler time, in nanoseconds. -/
+  /-- Total handler time, in nanoseconds, recorded when the handler returns or
+  raises. -/
   processingNanos : Nat := 0
   /-- Handlers currently running. -/
   inFlight : Nat := 0
@@ -141,9 +167,17 @@ def EndpointStats.averageProcessingNanos (stats : EndpointStats) : Nat :=
 
 /-- Why a definition cannot be served.
 
-The constructors name the offending subject, so a caller can report or branch on
+The constructors name the offending value, so a caller can report or branch on
 the condition without matching message text. -/
 inductive BuildError where
+  /-- The service name is not 1–64 characters from the accepted set. -/
+  | invalidName (name : String)
+  /-- The service version is not a valid semantic version. -/
+  | invalidVersion (version : String)
+  /-- The discovery subject prefix is not a publish subject. -/
+  | invalidDiscoveryPrefix (subjectPrefix : String)
+  /-- The configured queue group is not a single NATS token. -/
+  | invalidQueueGroup (group : String)
   /-- A configured endpoint uses a subject reserved for service discovery. -/
   | reservedSubject (subject : String)
   /-- Two configured endpoints claim the same subject. -/
@@ -152,6 +186,14 @@ inductive BuildError where
 
 /-- A build error in words, for a caller that reports it. -/
 def BuildError.message : BuildError → String
+  | .invalidName name =>
+    s!"the service name {name} must be 1 to 64 characters from [A-Za-z0-9_-]"
+  | .invalidVersion version =>
+    s!"the service version {version} is not a valid semantic version"
+  | .invalidDiscoveryPrefix subjectPrefix =>
+    s!"the discovery subject prefix {subjectPrefix} is not a valid publish subject"
+  | .invalidQueueGroup group =>
+    s!"the queue group {group} is not a valid single-token queue-group name"
   | .reservedSubject subject =>
     s!"the endpoint subject {subject} is reserved for service discovery"
   | .duplicateSubject subject =>
@@ -169,6 +211,8 @@ structure Micro where
   id : String
   /-- The RFC3339 UTC start time `STATS` reports. -/
   started : String
+  /-- The configured endpoint queue group, or `none` when no group is joined. -/
+  queueGroup : Option String
 
 /-! ## JSON rendering -/
 
@@ -224,12 +268,13 @@ def encodePing (definition : Definition) (id : String) : String :=
     ("metadata", metadataJson definition.metadata)
   ]
 
-/-- One `INFO` endpoint entry. -/
-private def endpointInfoJson (endpoint : Endpoint) : String :=
+/-- One `INFO` endpoint entry, reporting `queueGroup` as the endpoint's queue
+group (empty when none is configured). -/
+private def endpointInfoJson (queueGroup : String) (endpoint : Endpoint) : String :=
   jsonObject [
     ("name", jsonString endpoint.name),
     ("subject", jsonString endpoint.handler.subject),
-    ("queue_group", jsonString ""),
+    ("queue_group", jsonString queueGroup),
     ("metadata", metadataJson endpoint.metadata)
   ]
 
@@ -237,6 +282,7 @@ private def endpointInfoJson (endpoint : Endpoint) : String :=
 fields, the description, and every endpoint's name, subject, queue group and
 metadata. -/
 def encodeInfo (definition : Definition) (id : String) : String :=
+  let queueGroup := definition.queueGroup.getD ""
   jsonObject [
     ("type", jsonString "io.nats.micro.v1.info_response"),
     ("name", jsonString definition.name),
@@ -245,16 +291,17 @@ def encodeInfo (definition : Definition) (id : String) : String :=
     ("metadata", metadataJson definition.metadata),
     ("description", jsonString definition.description),
     ("endpoints", "[" ++ String.intercalate ","
-      (definition.endpoints.map endpointInfoJson) ++ "]")
+      (definition.endpoints.map (endpointInfoJson queueGroup)) ++ "]")
   ]
 
 /-- One `STATS` endpoint entry.  The in-flight count sits in the permitted
 `data` object; the counters and timings are the standard members. -/
-private def endpointStatsJson (endpoint : Endpoint) (stats : EndpointStats) : String :=
+private def endpointStatsJson (queueGroup : String) (endpoint : Endpoint)
+    (stats : EndpointStats) : String :=
   jsonObject [
     ("name", jsonString endpoint.name),
     ("subject", jsonString endpoint.handler.subject),
-    ("queue_group", jsonString ""),
+    ("queue_group", jsonString queueGroup),
     ("num_requests", toString stats.numRequests),
     ("num_errors", toString stats.numErrors),
     ("last_error", jsonString (stats.lastError.getD "")),
@@ -268,8 +315,9 @@ one stats entry per endpoint: the standard fields, every endpoint's counters and
 timings, and the RFC3339 UTC start time. -/
 def encodeStats (definition : Definition) (id : String) (started : String)
     (stats : List EndpointStats) : String :=
+  let queueGroup := definition.queueGroup.getD ""
   let entries := (definition.endpoints.zip stats).map fun pair =>
-    endpointStatsJson pair.1 pair.2
+    endpointStatsJson queueGroup pair.1 pair.2
   jsonObject [
     ("type", jsonString "io.nats.micro.v1.stats_response"),
     ("name", jsonString definition.name),
@@ -352,6 +400,116 @@ private def duplicateSubject? : List String → Option String
     if rest.contains subject then some subject
     else duplicateSubject? rest
 
+/-! ## Definition validation -/
+
+/-- A character allowed in a service name: ASCII `A-Z`, `a-z`, `0-9`, `_` or
+`-`. -/
+private def isNameChar (char : Char) : Bool :=
+  let code := char.toNat
+  decide (65 ≤ code ∧ code ≤ 90) ||
+    decide (97 ≤ code ∧ code ≤ 122) ||
+    decide (48 ≤ code ∧ code ≤ 57) ||
+    char == '_' || char == '-'
+
+/-- A service name is 1–64 characters from the accepted set. -/
+private def isValidServiceName (name : String) : Bool :=
+  let chars := name.toList
+  decide (1 ≤ chars.length ∧ chars.length ≤ 64) && chars.all isNameChar
+
+private def isAsciiDigitChar (char : Char) : Bool :=
+  let code := char.toNat
+  decide (48 ≤ code ∧ code ≤ 57)
+
+private def isAsciiAlphaChar (char : Char) : Bool :=
+  let code := char.toNat
+  decide ((65 ≤ code ∧ code ≤ 90) ∨ (97 ≤ code ∧ code ≤ 122))
+
+/-- A character allowed in a SemVer prerelease or build identifier. -/
+private def isSemVerIdentifierChar (char : Char) : Bool :=
+  isAsciiDigitChar char || isAsciiAlphaChar char || char == '-'
+
+/-- A core numeric identifier: `0`, or a nonzero digit followed by digits. -/
+private def isCoreNumericIdentifier (chars : List Char) : Bool :=
+  match chars with
+  | [] => false
+  | '0' :: [] => true
+  | first :: rest =>
+    let code := first.toNat
+    decide (49 ≤ code ∧ code ≤ 57) && rest.all isAsciiDigitChar
+
+/-- A SemVer prerelease identifier: a nonempty run of ASCII alphanumerics and
+hyphens that is not an all-digit run with a leading zero. -/
+private def isPrereleaseIdentifier (chars : List Char) : Bool :=
+  match chars with
+  | [] => false
+  | head :: rest =>
+    chars.all isSemVerIdentifierChar &&
+      !(chars.all isAsciiDigitChar && !rest.isEmpty && head == '0')
+
+/-- A SemVer build identifier: any nonempty run of ASCII alphanumerics and
+hyphens. -/
+private def isBuildIdentifier (chars : List Char) : Bool :=
+  !chars.isEmpty && chars.all isSemVerIdentifierChar
+
+/-- Split a character list at every occurrence of `delimiter`, keeping empty
+pieces. -/
+private def splitOnChar (delimiter : Char) : List Char → List (List Char)
+  | [] => [[]]
+  | char :: rest =>
+    if char = delimiter then
+      [] :: splitOnChar delimiter rest
+    else
+      match splitOnChar delimiter rest with
+      | [] => [[char]]
+      | token :: tokens => (char :: token) :: tokens
+
+/-- Split a character list at the first occurrence of `delimiter`, if any. -/
+private def splitFirstChar (delimiter : Char) :
+    List Char → Option (List Char × List Char)
+  | [] => none
+  | char :: rest =>
+    if char = delimiter then
+      some ([], rest)
+    else
+      match splitFirstChar delimiter rest with
+      | none => none
+      | some (before, after) => some (char :: before, after)
+
+/-- Three dot-separated core numeric identifiers. -/
+private def hasValidSemVerCore (core : List Char) : Bool :=
+  match splitOnChar '.' core with
+  | [major, minor, patch] =>
+    isCoreNumericIdentifier major &&
+      isCoreNumericIdentifier minor &&
+      isCoreNumericIdentifier patch
+  | _ => false
+
+/-- Every dot-separated identifier of a section satisfies `valid`. -/
+private def allValidIdentifiers (valid : List Char → Bool)
+    (identifiers : List Char) : Bool :=
+  (splitOnChar '.' identifiers).all valid
+
+/-- The SemVer 2.0 grammar used by ADR-32 clients: `major.minor.patch`,
+optionally followed by a `-` prerelease and/or a `+` build metadata section,
+with no leading `v`. -/
+private def isValidSemVer (version : String) : Bool :=
+  let chars := version.toList
+  let (beforeBuild, build) :=
+    match splitFirstChar '+' chars with
+    | some (before, after) => (before, some after)
+    | none => (chars, none)
+  let (core, prerelease) :=
+    match splitFirstChar '-' beforeBuild with
+    | some (before, after) => (before, some after)
+    | none => (beforeBuild, none)
+  hasValidSemVerCore core &&
+    (match prerelease with
+      | none => true
+      | some identifiers => allValidIdentifiers isPrereleaseIdentifier identifiers) &&
+    (match build with
+      | none => true
+      | some identifiers => allValidIdentifiers isBuildIdentifier identifiers)
+
 /-- A fresh service instance identifier: the monotonic clock and eight random
 bytes, the composition `Nats.JetStream.Object` uses for a fresh chunk-group
 identifier. It is included in the service responses and is not a
@@ -361,14 +519,16 @@ private def freshInstanceId : IO String := do
   let random ← IO.getRandomBytes 8
   return s!"{nanos}{hexOf random}"
 
-/-- The discovery subjects built for a definition and its generated response id. -/
+/-- The discovery subjects built for a definition and its generated response id,
+under the definition's configured discovery prefix. -/
 private def discoveryKeys (definition : Definition) (id : String) :
     List (Verb × String) :=
+  let subjectPrefix := definition.discoveryPrefix
   let keysFor (verb : Verb) : List (Verb × String) :=
     let verbText := verb.text
-    [ (verb, s!"$SRV.{verbText}")
-    , (verb, s!"$SRV.{verbText}.{definition.name}")
-    , (verb, s!"$SRV.{verbText}.{definition.name}.{id}") ]
+    [ (verb, s!"{subjectPrefix}.{verbText}")
+    , (verb, s!"{subjectPrefix}.{verbText}.{definition.name}")
+    , (verb, s!"{subjectPrefix}.{verbText}.{definition.name}.{id}") ]
   ([Verb.ping, Verb.info, Verb.stats] : List Verb).flatMap keysFor
 
 private def discoveryHandler (definition : Definition) (id : String)
@@ -386,39 +546,78 @@ private structure EndpointRuntime where
   endpoint : Endpoint
   stats : Std.Mutex EndpointStats
 
-/-- Wrap an endpoint handler so its accepted work updates that endpoint's
-counters.
+/-- The relation an instrumented endpoint handler's contract admits beyond its
+original contract: an ADR-32 service-error response, whose header block is
+`formatErrorHeaders`'s output for some code and description and whose payload
+is empty. -/
+private def relatesErrorResponse (headers : Option Headers.HeaderBlock)
+    (bytes : Wire.Bytes) : Prop :=
+  bytes = ByteArray.empty ∧
+    ∃ code description, headers = some (formatErrorHeaders code description)
 
-The request count and the in-flight increment happen before the handler is
-invoked; the in-flight decrement and the duration happen after it returns or
-raises.  A handler that raises is counted as an error with its message, and the
-exception is re-raised so the responder's own fault path still reports it and
-releases the pending entry.  The handler's contract and subject are unchanged:
-the wrapper measures the work, it does not alter what the answer promises. -/
+/-- The error-tolerant contract an endpoint wrapper carries: it accepts what
+the original contract accepts, relates normal answers exactly as the original
+contract does, and additionally admits exactly the formatted ADR-32 error
+responses. -/
+private def errorTolerantContract (contract : Contract) : Contract where
+  accepts := contract.accepts
+  relates := fun payload headers bytes =>
+    contract.relates payload headers bytes ∨ relatesErrorResponse headers bytes
+
+/-- Run one handler invocation under the endpoint's ADR-32 accounting and error
+conversion.
+
+While the work runs only `inFlight` is raised.  On return or failure the
+in-flight decrement, the request count and the duration are recorded; a failure
+additionally records the error count and last-error message, and its answer is
+the formatted ADR-32 error response with code `500` and an empty payload under
+the error-tolerant contract.  A normal answer keeps the original relation's
+proof. -/
+private def account {contract : Contract} {payload : Wire.Bytes}
+    (clock : Clock) (stats : Std.Mutex EndpointStats)
+    (work : IO (Answer contract payload)) :
+    IO (Answer (errorTolerantContract contract) payload) := do
+  let start ← clock.monotonicNanos
+  stats.atomically (modify fun current => { current with
+    inFlight := current.inFlight + 1 })
+  try
+    let answer ← work
+    let stop ← clock.monotonicNanos
+    stats.atomically (modify fun current => { current with
+      inFlight := current.inFlight - 1
+      numRequests := current.numRequests + 1
+      processingNanos := current.processingNanos + (stop - start) })
+    return ⟨answer.response, Or.inl answer.satisfies⟩
+  catch error =>
+    let stop ← clock.monotonicNanos
+    let message := toString error
+    stats.atomically (modify fun current => { current with
+      inFlight := current.inFlight - 1
+      numRequests := current.numRequests + 1
+      numErrors := current.numErrors + 1
+      lastError := some message
+      processingNanos := current.processingNanos + (stop - start) })
+    return ⟨serviceErrorResponse 500 message,
+      Or.inr ⟨rfl, 500, message, rfl⟩⟩
+
+/-- Wrap an endpoint handler so its accepted work updates that endpoint's
+counters and its failures answer with an ADR-32 service error.
+
+Both `respond` and `respondWithPublish` are wrapped through the same accounting
+and error conversion; `respondWithPublish` passes the caller's publish action
+through to the wrapped handler, so a handler overriding either entry point is
+covered.  The handler's subject is unchanged, and its contract is the
+error-tolerant wrapper contract: normal answers uphold the original relation
+and failures answer with the formatted service-error response. -/
 private def instrument (clock : Clock) (stats : Std.Mutex EndpointStats)
     (handler : Handler) : Handler where
   subject := handler.subject
-  contract := handler.contract
-  respond := fun payload headers accepted => do
-    let start ← clock.monotonicNanos
-    stats.atomically (modify fun current => { current with
-      numRequests := current.numRequests + 1
-      inFlight := current.inFlight + 1 })
-    try
-      let answer ← handler.respond payload headers accepted
-      let stop ← clock.monotonicNanos
-      stats.atomically (modify fun current => { current with
-        inFlight := current.inFlight - 1
-        processingNanos := current.processingNanos + (stop - start) })
-      return answer
-    catch error =>
-      let stop ← clock.monotonicNanos
-      stats.atomically (modify fun current => { current with
-        inFlight := current.inFlight - 1
-        numErrors := current.numErrors + 1
-        lastError := some (toString error)
-        processingNanos := current.processingNanos + (stop - start) })
-      throw error
+  contract := errorTolerantContract handler.contract
+  respond := fun payload headers accepted =>
+    account clock stats (handler.respond payload headers accepted)
+  respondWithPublish := fun publish payload headers accepted =>
+    account clock stats
+      (handler.respondWithPublish publish payload headers accepted)
 
 /-- A handler returned for a key owns that key: the lookup compares the
 handler's own subject with the requested key. -/
@@ -443,19 +642,33 @@ private def serviceOf (handlers : List Handler) : Service where
     intro subject handler found
     exact find?_subject_eq found
 
-/-- Build the micro service for a definition: subscribe to the root discovery
-subjects and every configured endpoint, and answer the verbs from the
-definition.
+/-- Build the micro service for a definition: subscribe to the discovery
+subjects under the configured prefix and every configured endpoint, and answer
+the verbs from the definition.
 
-The instance id is generated once, before the handlers are built, and the same
-value is reported by all three verbs.
-
-The endpoint set must be servable as configured.  A subject reserved for
-discovery is refused with `reservedSubject`, and a subject two endpoints claim is
-refused with `duplicateSubject`, naming the subject; both checks run before the
-start time is read, so a refused definition has no responder.  A valid
-definition's start time is read once from the wall clock. -/
+The checks run in this order: the name (`invalidName`), the SemVer version
+(`invalidVersion`), the discovery prefix (`invalidDiscoveryPrefix`), the
+configured queue group (`invalidQueueGroup`), an endpoint subject reserved for
+discovery (`reservedSubject`), and a subject two endpoints claim
+(`duplicateSubject`), each naming the offending value. The first four checks
+return before the instance id is generated, the reserved and duplicate subject
+checks after it, and every refusal returns before the start time is read or a
+responder is created. The instance id is generated once, before the reserved
+and duplicate checks and the handlers, and the same value is reported by all
+three verbs. A valid definition's start time is read once from the wall
+clock. -/
 def build (clock : Clock) (definition : Definition) : IO (Except BuildError Micro) := do
+  if !isValidServiceName definition.name then
+    return .error (.invalidName definition.name)
+  if !isValidSemVer definition.version then
+    return .error (.invalidVersion definition.version)
+  if !Nats.isPublishSubject definition.discoveryPrefix then
+    return .error (.invalidDiscoveryPrefix definition.discoveryPrefix)
+  match definition.queueGroup with
+  | some group =>
+    if !Nats.isQueueGroup group then
+      return .error (.invalidQueueGroup group)
+  | none => pure ()
   let id ← freshInstanceId
   let discovery := discoveryKeys definition id
   let discoverySubjects := discovery.map fun entry => entry.2
@@ -482,7 +695,8 @@ def build (clock : Clock) (definition : Definition) : IO (Except BuildError Micr
         { service := serviceOf (discoveryHandlers ++ endpointHandlers)
           subjects
           id
-          started }
+          started
+          queueGroup := definition.queueGroup }
 
 end Micro
 end Nats.Service

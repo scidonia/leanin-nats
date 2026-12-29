@@ -7,7 +7,7 @@
 # scenarios (JO1–JO14); the fourteen JetStream administration scenarios
 # (AD1–AD14); the JetStream service scenarios (JS1–JS5 and JSB3–JSB6; JSB1 and
 # JSB2 are focused non-gate selectors); the queue scenario (JQ1); the push-window
-# scenarios (PW1 and PW1-CAP); the service-micro scenarios (SM1–SM7); and the
+# scenarios (PW1 and PW1-CAP); the service-micro scenarios (SM1–SM17); and the
 # dead-letter scenarios (JDP1–JDP4). In the slow set it runs the
 # transport-leanin channel and client TLS and `wss://` selectors — including the
 # client certificate/key and server-name configuration, insecure-skip-verify
@@ -320,6 +320,26 @@ live "examples/service-micro: duplicate endpoint subjects are refused (SM5)" bas
 live "examples/service-micro: reserved discovery subjects are refused (SM6)" bash examples/service-micro/scripts/test.sh SM6
 
 live "examples/service-micro: a control character in a field still parses as JSON (SM7)" bash examples/service-micro/scripts/test.sh SM7
+
+live "examples/service-micro: invalid service names are refused with their rule message (SM8)" bash examples/service-micro/scripts/test.sh SM8
+
+live "examples/service-micro: invalid semantic versions are refused with their rule message (SM9)" bash examples/service-micro/scripts/test.sh SM9
+
+live "examples/service-micro: a configured discovery prefix serves the configured subjects (SM10)" bash examples/service-micro/scripts/test.sh SM10
+
+live "examples/service-micro: a configured queue group is reported in INFO (SM11)" bash examples/service-micro/scripts/test.sh SM11
+
+live "examples/service-micro: a configured queue group is reported in STATS (SM12)" bash examples/service-micro/scripts/test.sh SM12
+
+live "examples/service-micro: grouped instances keep prefixed discovery plain (SM13)" bash examples/service-micro/scripts/test.sh SM13
+
+live "examples/service-micro: grouped instances share one endpoint handler (SM14)" bash examples/service-micro/scripts/test.sh SM14
+
+live "examples/service-micro: endpoint group membership matches the configured name (SM15)" bash examples/service-micro/scripts/test.sh SM15
+
+live "examples/service-micro: a raising endpoint answers with the ADR-32 error response (SM16)" bash examples/service-micro/scripts/test.sh SM16
+
+live "examples/service-micro: the typed service-error parser binds ADR-32 error headers (SM17)" bash examples/service-micro/scripts/test.sh SM17
 
 step "examples/jetstream-dlq: build"
 (cd examples/jetstream-dlq && lake build)

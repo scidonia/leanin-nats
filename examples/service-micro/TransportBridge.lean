@@ -362,51 +362,112 @@ private def uniqueSubjects (subjects : List String) : List String :=
   subjects.foldl (fun seen subject =>
     if seen.contains subject then seen else seen ++ [subject]) []
 
-/-- A running service responder, bound to the runtime of its client. -/
+/-- A running service responder, bound to the runtime of its client.
+
+The responder owns every route it started: a default no-queue service has one
+plain route over its subjects, while a configured queue group has a plain
+discovery route and a grouped endpoint route. -/
 structure Responder where
-  inner : Nats.Transport.LeanIn.Service.Responder
+  /-- Every route this responder started, in start order. -/
+  inners : List Nats.Transport.LeanIn.Service.Responder
   pool : Runtime.BlockingPool
   runtime : RuntimeHandle
 
-/-- Start serving a core service over a client.  The core handlers are bound
-to the machine route and each `respond` runs on a blocking-pool thread; the
-pool is wide enough for several handlers to be in flight at once, so one held
-handler does not starve another subject's answer. -/
-def start (client : Client) (service : Nats.Service.Service) (subjects : List String) :
+/-- Start serving a core service over a client with an explicit discovery and
+endpoint subject split and a configured queue group.
+
+When `queueGroup` is `none`, every subject is served on one plain route with no
+queue group, matching `start`.  When it is `some group`, the discovery subjects
+are served on a plain route, so every instance answers discovery even when a
+group is configured, and the endpoint subjects are served on a route joined to
+`group`.  Both routes use one service handle on the client's connection.  Every
+started route is kept in the returned `Responder` for `Responder.drain`. -/
+def startConfigured (client : Client) (service : Nats.Service.Service)
+    (discoverySubjects : List String) (endpointSubjects : List String)
+    (queueGroup : Option String) :
     IO (Except ClientError Responder) := do
-  let hooks <- Runtime.Hooks.new
-  let pool <- Runtime.BlockingPool.new 8
-  let subjects := uniqueSubjects subjects
-  let bundles := subjects.filterMap fun subject =>
-    (service.handlerFor subject).map fun handler =>
-      blockingMachine pool hooks handler
+  let hooks ← Runtime.Hooks.new
+  let pool ← Runtime.BlockingPool.new 8
+  let bundlesFor (subjects : List String) :=
+    subjects.filterMap fun subject =>
+      (service.handlerFor subject).map fun handler =>
+        blockingMachine pool hooks handler
   match ← runClient client.runtime
       (Nats.Transport.LeanIn.Connection.service client.connection {}) with
   | .error error => do
     Runtime.BlockingPool.shutdown pool
     pure (.error error)
   | .ok serviceHandle =>
-    match ← runClient client.runtime
-        (Nats.Transport.LeanIn.Service.startMachine serviceHandle () bundles subjects) with
-    | .ok inner => pure (.ok { inner, pool, runtime := client.runtime })
-    | .error error => do
-      Runtime.BlockingPool.shutdown pool
-      pure (.error error)
+    match queueGroup with
+    | none =>
+      let subjects := uniqueSubjects (discoverySubjects ++ endpointSubjects)
+      match ← runClient client.runtime
+          (Nats.Transport.LeanIn.Service.startMachine serviceHandle ()
+            (bundlesFor subjects) subjects) with
+      | .ok inner => pure (.ok { inners := [inner], pool, runtime := client.runtime })
+      | .error error => do
+        Runtime.BlockingPool.shutdown pool
+        pure (.error error)
+    | some group =>
+      let discovery := uniqueSubjects discoverySubjects
+      let endpoints := uniqueSubjects endpointSubjects
+      match ← runClient client.runtime
+          (Nats.Transport.LeanIn.Service.startMachine serviceHandle ()
+            (bundlesFor discovery) discovery) with
+      | .error error => do
+        Runtime.BlockingPool.shutdown pool
+        pure (.error error)
+      | .ok plain =>
+        match ← runClient client.runtime
+            (Nats.Transport.LeanIn.Service.startMachineQueueGroup serviceHandle ()
+              (bundlesFor endpoints) endpoints group) with
+        | .ok grouped =>
+          pure (.ok { inners := [plain, grouped], pool, runtime := client.runtime })
+        | .error error => do
+          let _ ← runClient client.runtime
+            (Nats.Transport.LeanIn.Service.Responder.drain plain)
+          Runtime.BlockingPool.shutdown pool
+          pure (.error error)
+
+/-- Start serving a core service over a client on one plain route with no queue
+group.  The core handlers are bound to the machine route and each `respond`
+runs on a blocking-pool thread; the pool is wide enough for several handlers to
+be in flight at once, so one held handler does not starve another subject's
+answer.  For a configured queue group and the discovery/endpoint split, use
+`startConfigured`. -/
+def start (client : Client) (service : Nats.Service.Service) (subjects : List String) :
+    IO (Except ClientError Responder) :=
+  startConfigured client service subjects [] none
 
 namespace Responder
 
-/-- Stop admitting requests and wait for accepted work, then release the
-handler pool. -/
+/-- Stop admitting requests on every route and wait for accepted work, then
+release the handler pool.  Every route is drained; when one fails, the first
+failure is returned after the remaining routes have also been drained. -/
 def drain (responder : Responder) : IO (Except ClientError Unit) := do
-  let outcome <- runClient responder.runtime
-    (Nats.Transport.LeanIn.Service.Responder.drain responder.inner)
+  let mut firstFailure : Option ClientError := none
+  for inner in responder.inners do
+    match ← runClient responder.runtime
+        (Nats.Transport.LeanIn.Service.Responder.drain inner) with
+    | .ok () => pure ()
+    | .error error =>
+      if firstFailure.isNone then
+        firstFailure := some error
   Runtime.BlockingPool.shutdown responder.pool
-  pure outcome
+  match firstFailure with
+  | none => pure (.ok ())
+  | some error => pure (.error error)
 
-/-- The next fault a serving loop reported, or `none` once the queue ended. -/
-def nextFault (responder : Responder) : IO (Option String) :=
-  runAsync responder.runtime
-    (Nats.Transport.LeanIn.Service.Responder.nextFault responder.inner)
+/-- The next fault a serving route reported, or `none` once the queue ended.
+For the single-route responder `start` creates, this reads that route's fault
+queue.  A split responder has one fault queue per route and this reads the
+first route's queue, the plain discovery route. -/
+def nextFault (responder : Responder) : IO (Option String) := do
+  match responder.inners with
+  | inner :: _ =>
+    runAsync responder.runtime
+      (Nats.Transport.LeanIn.Service.Responder.nextFault inner)
+  | [] => pure none
 
 end Responder
 
