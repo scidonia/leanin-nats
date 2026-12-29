@@ -8,8 +8,8 @@
 
   The create and update request checks bind the subject's stream to the
   configuration the request encodes and round-trip every modeled member,
-  including mirror, sources, republish, the direct-access flags, metadata,
-  placement and compression; the mismatch refusal is paired with the matching
+  including mirror, sources, republish, subject transforms, the direct-access
+  flags, metadata, placement and compression; the mismatch refusal is paired with the matching
   pair being accepted in the same run.  The info request check asserts the
   exact compressed body for an absent option set and for two different present
   member sets, so an omitted member cannot be written as `null` and a present
@@ -103,16 +103,22 @@ private def ordersConfig : StreamConfig :=
       { name := "ORDERS_UPSTREAM"
         filter_subject := some "orders.mirror"
         opt_start_seq := some 21
-        opt_start_time := some "2026-11-29T10:00:00Z" }
+        opt_start_time := some "2026-11-29T10:00:00Z"
+        subject_transforms :=
+          #[{ src := "orders.mirror.src", dest := "orders.mirror.dest" }] }
     sources :=
       #[{ name := "ORDERS_ARCHIVE"
           filter_subject := some "orders.archived"
           opt_start_seq := some 22
-          opt_start_time := some "2026-11-29T10:00:01Z" }]
+          opt_start_time := some "2026-11-29T10:00:01Z"
+          subject_transforms :=
+            #[{ src := "orders.archive.src", dest := "orders.archive.dest" }] }]
     republish := some
       { src := "orders.>"
         dest := "republished.orders.>"
         headers_only := true }
+    subject_transform := some
+      { src := "orders.raw.>", dest := "orders.cooked.>" }
     metadata := [("owner", "orders-team"), ("tier", "silver")]
     placement := some
       { cluster := "c1"
@@ -327,11 +333,15 @@ private def paymentsConfig : StreamConfig :=
     sources :=
       #[{ name := "PAYMENTS_ARCHIVE"
           filter_subject := some "payments.archived"
-          opt_start_time := some "2026-11-29T09:00:02Z" }]
+          opt_start_time := some "2026-11-29T09:00:02Z"
+          subject_transforms :=
+            #[{ src := "payments.archive.src", dest := "payments.archive.dest" }] }]
     republish := some
       { src := "payments.>"
         dest := "republished.payments.>"
         headers_only := false }
+    subject_transform := some
+      { src := "payments.raw.>", dest := "payments.cooked.>" }
     metadata := [("owner", "payments-team")]
     placement := some
       { tags := #["az-b", "az-c"] }

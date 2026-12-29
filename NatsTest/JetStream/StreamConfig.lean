@@ -6,8 +6,8 @@
   distinct values, so a decoder that bound a value to the wrong key could not
   pass; `-1` sentinels and the `num_replicas` spelling are checked as their own
   members.  The server-shaped JSON also carries the nested mirror, sources,
-  republish, placement and metadata members, and members this module does not
-  model that must be skipped whole.  The subject default is checked for
+  republish, subject-transform, placement and metadata members, and members
+  this module does not model that must be skipped whole.  The subject default is checked for
   ordinary, mirror and source streams: absent or empty `subjects` is the stream
   name only for an ordinary stream and stays empty for a mirror or source
   stream, whose re-encoded JSON writes `subjects: []`.  The encode checks assert
@@ -26,10 +26,11 @@ open NatsTest
 open Lean
 open Nats.JetStream
 
-/-- A stream config object as a server sends it: every modeled member, plus
-`description`, `subject_transform` and `sealed`, and the nested source members
-`subject_transforms` and `external`, which this module does not model and must
-ignore. -/
+/-- A stream config object as a server sends it: every modeled member,
+including the stream's `subject_transform` and the mirror and source
+`subject_transforms`, plus `description` and `sealed`, which this module does
+not model, and the nested source `external` member, which it does not model and
+must ignore. -/
 private def serverShaped : String :=
   "{\"name\":\"orders\"," ++
   "\"subjects\":[\"orders.created\",\"orders.shipped\"]," ++
@@ -53,6 +54,7 @@ private def serverShaped : String :=
   "\"subject_transforms\":[{\"src\":\"orders.src\",\"dest\":\"orders.mirror\"}]}," ++
   "\"sources\":[{\"name\":\"orders_archive\",\"filter_subject\":\"orders.archived\"," ++
   "\"opt_start_seq\":42,\"opt_start_time\":\"2026-11-29T10:00:01Z\"," ++
+  "\"subject_transforms\":[{\"src\":\"orders.archive.src\",\"dest\":\"orders.archive.dest\"}]," ++
   "\"external\":{\"api\":\"$JS.API\"}}," ++
   "{\"name\":\"orders_audit\",\"opt_start_seq\":43}]," ++
   "\"republish\":{\"src\":\"orders.>\",\"dest\":\"republished.>\",\"headers_only\":true}," ++
@@ -60,7 +62,7 @@ private def serverShaped : String :=
   "\"placement\":{\"cluster\":\"c1\",\"tags\":[\"az-a\",\"az-b\"]}," ++
   "\"compression\":\"s2\"," ++
   "\"description\":\"ignored\"," ++
-  "\"subject_transform\":{\"src\":\"orders.src\"}," ++
+  "\"subject_transform\":{\"src\":\"orders.raw.>\",\"dest\":\"orders.cooked.>\"}," ++
   "\"sealed\":true}"
 
 /-- The record `serverShaped` decodes to. -/
@@ -86,18 +88,23 @@ private def expected : StreamConfig :=
       { name := "orders_upstream"
         filter_subject := some "orders.mirror"
         opt_start_seq := some 41
-        opt_start_time := some "2026-11-29T10:00:00Z" }
+        opt_start_time := some "2026-11-29T10:00:00Z"
+        subject_transforms := #[{ src := "orders.src", dest := "orders.mirror" }] }
     sources :=
       #[{ name := "orders_archive"
           filter_subject := some "orders.archived"
           opt_start_seq := some 42
-          opt_start_time := some "2026-11-29T10:00:01Z" },
+          opt_start_time := some "2026-11-29T10:00:01Z"
+          subject_transforms :=
+            #[{ src := "orders.archive.src", dest := "orders.archive.dest" }] },
         { name := "orders_audit"
           opt_start_seq := some 43 }]
     republish := some
       { src := "orders.>"
         dest := "republished.>"
         headers_only := true }
+    subject_transform := some
+      { src := "orders.raw.>", dest := "orders.cooked.>" }
     metadata := [("owner", "team-a"), ("tier", "gold")]
     placement := some
       { cluster := "c1"
@@ -119,7 +126,8 @@ private def expectedText : String :=
   "\"max_msgs_per_subject\":25," ++
   "\"metadata\":{\"owner\":\"team-a\",\"tier\":\"gold\"}," ++
   "\"mirror\":{\"filter_subject\":\"orders.mirror\",\"name\":\"orders_upstream\"," ++
-  "\"opt_start_seq\":41,\"opt_start_time\":\"2026-11-29T10:00:00Z\"}," ++
+  "\"opt_start_seq\":41,\"opt_start_time\":\"2026-11-29T10:00:00Z\"," ++
+  "\"subject_transforms\":[{\"dest\":\"orders.mirror\",\"src\":\"orders.src\"}]}," ++
   "\"mirror_direct\":true," ++
   "\"name\":\"orders\"," ++
   "\"no_ack\":true," ++
@@ -129,9 +137,12 @@ private def expectedText : String :=
   "\"src\":\"orders.>\"}," ++
   "\"retention\":\"workqueue\"," ++
   "\"sources\":[{\"filter_subject\":\"orders.archived\",\"name\":\"orders_archive\"," ++
-  "\"opt_start_seq\":42,\"opt_start_time\":\"2026-11-29T10:00:01Z\"}," ++
+  "\"opt_start_seq\":42,\"opt_start_time\":\"2026-11-29T10:00:01Z\"," ++
+  "\"subject_transforms\":[{\"dest\":\"orders.archive.dest\"," ++
+  "\"src\":\"orders.archive.src\"}]}," ++
   "{\"name\":\"orders_audit\",\"opt_start_seq\":43}]," ++
   "\"storage\":\"memory\"," ++
+  "\"subject_transform\":{\"dest\":\"orders.cooked.>\",\"src\":\"orders.raw.>\"}," ++
   "\"subjects\":[\"orders.created\",\"orders.shipped\"]}"
 
 /-- The record a config carrying only `name` decodes to: every omitted member
@@ -157,6 +168,7 @@ private def allDefaults : StreamConfig :=
     mirror := none
     sources := #[]
     republish := none
+    subject_transform := none
     metadata := []
     placement := none
     compression := .none }
@@ -320,11 +332,156 @@ def defaultMemberEncoding : IO Result :=
         object.get? "allow_msg_ttl" == some (Json.bool false) &&
         object.get? "compression" == some (Json.str "none")
       let absent :=
-        ["mirror", "sources", "republish", "metadata", "placement"].all fun key =>
+        ["mirror", "sources", "republish", "subject_transform", "metadata",
+          "placement"].all fun key =>
           (object.get? key).isNone
       check name (keys == expectedKeys && flags && absent)
         s!"keys match {keys == expectedKeys}, flags {flags}, optional absent {absent}; \
           keys {repr keys}"
+
+/-- `SubjectTransform` decodes and encodes its required `src` and `dest`
+strings, and both stream and source surfaces default to absent/empty, encode
+omitted when absent/empty, round-trip when present, and refuse `null`,
+wrong-typed and missing-field forms naming their member key. -/
+def subjectTransformSurface : IO Result :=
+  let name :=
+    "subject_transform and source subject_transforms decode and encode strictly, default absent and refuse malformed forms"
+  let transform : SubjectTransform :=
+    { src := "in.raw.>", dest := "out.cooked.>" }
+  let transformJson := Json.mkObj
+    [("src", Json.str "in.raw.>"), ("dest", Json.str "out.cooked.>")]
+  let transformDecode : Except String SubjectTransform := Lean.fromJson? transformJson
+  let transformEncode := Json.compress (Lean.toJson transform)
+  let transformBad : List Json :=
+    [ Json.str "in.raw.>", Json.null,
+      Json.mkObj [("src", Json.str "in.raw.>")],
+      Json.mkObj [("dest", Json.str "out.cooked.>")],
+      Json.mkObj [("src", Json.bool true), ("dest", Json.str "out.cooked.>")],
+      Json.mkObj [("src", Json.str "in.raw.>"), ("dest", Json.null)] ]
+  let transformRefused := transformBad.all fun json =>
+    (Lean.fromJson? json : Except String SubjectTransform).toOption.isNone
+  let configText :=
+    "{\"name\":\"orders\",\"subject_transform\":{\"src\":\"in.raw.>\"," ++
+    "\"dest\":\"out.cooked.>\"},\"sources\":[{\"name\":\"archive\"," ++
+    "\"subject_transforms\":[{\"src\":\"out.cooked.>\",\"dest\":\"copy.>\"}]}]}"
+  let expectedConfig : Option StreamConfig :=
+    some
+      { name := "orders"
+        subjects := #[]
+        retention := .limits
+        storage := .file
+        max_consumers := -1
+        max_msgs := -1
+        max_msgs_per_subject := -1
+        max_bytes := -1
+        max_age := 0
+        max_msg_size := -1
+        discard := .old
+        num_replicas := 1
+        no_ack := false
+        duplicate_window := 120000000000
+        allow_direct := false
+        mirror_direct := false
+        allow_msg_ttl := false
+        mirror := none
+        sources :=
+          #[{ name := "archive"
+              subject_transforms :=
+                #[{ src := "out.cooked.>", dest := "copy.>" }] }]
+        republish := none
+        subject_transform := some transform
+        metadata := []
+        placement := none
+        compression := .none }
+  let decoded := StreamConfig.ofJsonString? configText
+  let decodedOk := decoded.toOption == expectedConfig
+  let encodedOk :=
+    match decoded with
+    | .error _ => false
+    | .ok config =>
+      let encoded := Lean.toJson config
+      let transformMember :=
+        (encoded.getObjVal? "subject_transform").toOption.map Json.compress
+      let sourcesMember :=
+        (encoded.getObjVal? "sources").toOption.map Json.compress
+      let roundTrip := (StreamConfig.ofJson? encoded).toOption == some config
+      transformMember == some "{\"dest\":\"out.cooked.>\",\"src\":\"in.raw.>\"}" &&
+        sourcesMember == some
+          "[{\"name\":\"archive\",\"subject_transforms\":[{\"dest\":\"copy.>\",\"src\":\"out.cooked.>\"}]}]" &&
+        roundTrip
+  let defaultText :=
+    "{\"name\":\"orders\",\"sources\":[{\"name\":\"archive\"}]}"
+  let defaultsOk :=
+    match StreamConfig.ofJsonString? defaultText with
+    | .error _ => false
+    | .ok config =>
+      let encoded := Lean.toJson config
+      let transformAbsent :=
+        match encoded.getObjVal? "subject_transform" with
+        | .error _ => true
+        | .ok _ => false
+      let sourceTransformsAbsent :=
+        match encoded.getObjVal? "sources" with
+        | .ok (.arr sources) =>
+          sources.all fun element =>
+            match element with
+            | .obj source =>
+              match source.get? "subject_transforms" with
+              | none => true
+              | some _ => false
+            | _ => false
+        | _ => false
+      config.subject_transform == none &&
+        (config.sources.all fun source => source.subject_transforms.isEmpty) &&
+        transformAbsent && sourceTransformsAbsent
+  let sourceDefaultOk :=
+    let source : StreamSource := { name := "archive" }
+    let roundTrip :=
+      (Lean.fromJson? (Lean.toJson source) : Except String StreamSource).toOption ==
+        some source
+    let encodedSource := Json.compress (Lean.toJson source)
+    roundTrip && encodedSource == "{\"name\":\"archive\"}"
+  let badConfigs : List String :=
+    [ "{\"name\":\"orders\",\"subject_transform\":null}"
+    , "{\"name\":\"orders\",\"subject_transform\":\"in.raw.>\"}"
+    , "{\"name\":\"orders\",\"subject_transform\":[]}"
+    , "{\"name\":\"orders\",\"subject_transform\":{}}"
+    , "{\"name\":\"orders\",\"subject_transform\":{\"src\":\"in.raw.>\"}}"
+    , "{\"name\":\"orders\",\"subject_transform\":{\"dest\":\"out.cooked.>\"}}"
+    , "{\"name\":\"orders\",\"subject_transform\":{\"src\":1,\"dest\":\"out.cooked.>\"}}"
+    , "{\"name\":\"orders\",\"sources\":[{\"name\":\"archive\",\"subject_transforms\":null}]}"
+    , "{\"name\":\"orders\",\"sources\":[{\"name\":\"archive\",\"subject_transforms\":\"copy.>\"}]}"
+    , "{\"name\":\"orders\",\"sources\":[{\"name\":\"archive\",\"subject_transforms\":[42]}]}"
+    , "{\"name\":\"orders\",\"sources\":[{\"name\":\"archive\",\"subject_transforms\":[null]}]}"
+    , "{\"name\":\"orders\",\"sources\":[{\"name\":\"archive\",\"subject_transforms\":[{\"src\":\"a\"}]}]}" ]
+  let badRefused := badConfigs.all fun text =>
+    match StreamConfig.ofJsonString? text with
+    | .error message =>
+      if text.contains "\"subject_transform\"" then
+        message.startsWith "stream config member subject_transform"
+      else
+        message.startsWith "stream config member sources"
+    | .ok _ => false
+  let badSource :=
+    [ "{\"name\":\"archive\",\"subject_transforms\":null}"
+    , "{\"name\":\"archive\",\"subject_transforms\":{\"src\":\"a\",\"dest\":\"b\"}}"
+    , "{\"name\":\"archive\",\"subject_transforms\":[{\"dest\":\"b\"}]}" ]
+  let badSourceRefused := badSource.all fun text =>
+    match Json.parse text with
+    | .error _ => false
+    | .ok json =>
+      match (Lean.fromJson? json : Except String StreamSource) with
+      | .error message => message.startsWith "stream source member subject_transforms"
+      | .ok _ => false
+  check name
+    (transformDecode.toOption == some transform &&
+      transformEncode == "{\"dest\":\"out.cooked.>\",\"src\":\"in.raw.>\"}" &&
+      transformRefused && decodedOk && encodedOk && defaultsOk &&
+      sourceDefaultOk && badRefused && badSourceRefused)
+    s!"transform decode {repr transformDecode}, encode {repr transformEncode}, \
+      transform refused {transformRefused}, decoded {decodedOk}, encoded {encodedOk}, \
+      defaults {defaultsOk}, source default {sourceDefaultOk}, \
+      bad configs {badRefused}, bad sources {badSourceRefused}"
 
 /-- The nested `StreamSource`, `Republish` and `Placement` records encode only
 the present options, write `headers_only` always, and decode back to the same
@@ -637,7 +794,34 @@ def newMemberRefusals : IO Result :=
     , ("{\"name\":\"orders\",\"mirror_direct\":null}",
        validMirrorDirect, "mirror_direct")
     , ("{\"name\":\"orders\",\"allow_msg_ttl\":1}",
-       validAllowMsgTtl, "allow_msg_ttl") ]
+       validAllowMsgTtl, "allow_msg_ttl")
+    , ("{\"name\":\"orders\",\"subject_transform\":null}",
+       "{\"name\":\"orders\",\"subject_transform\":{\"src\":\"a\",\"dest\":\"b\"}}",
+       "subject_transform")
+    , ("{\"name\":\"orders\",\"subject_transform\":\"a\"}",
+       "{\"name\":\"orders\",\"subject_transform\":{\"src\":\"a\",\"dest\":\"b\"}}",
+       "subject_transform")
+    , ("{\"name\":\"orders\",\"subject_transform\":{}}",
+       "{\"name\":\"orders\",\"subject_transform\":{\"src\":\"a\",\"dest\":\"b\"}}",
+       "subject_transform")
+    , ("{\"name\":\"orders\",\"subject_transform\":{\"src\":\"a\"}}",
+       "{\"name\":\"orders\",\"subject_transform\":{\"src\":\"a\",\"dest\":\"b\"}}",
+       "subject_transform")
+    , ("{\"name\":\"orders\",\"subject_transform\":{\"src\":\"a\",\"dest\":42}}",
+       "{\"name\":\"orders\",\"subject_transform\":{\"src\":\"a\",\"dest\":\"b\"}}",
+       "subject_transform")
+    , ("{\"name\":\"orders\",\"sources\":[{\"name\":\"source\",\"subject_transforms\":null}]}",
+       "{\"name\":\"orders\",\"sources\":[{\"name\":\"source\",\"subject_transforms\":[]}]}",
+       "sources")
+    , ("{\"name\":\"orders\",\"sources\":[{\"name\":\"source\",\"subject_transforms\":{}}]}",
+       "{\"name\":\"orders\",\"sources\":[{\"name\":\"source\",\"subject_transforms\":[]}]}",
+       "sources")
+    , ("{\"name\":\"orders\",\"sources\":[{\"name\":\"source\",\"subject_transforms\":[42]}]}",
+       "{\"name\":\"orders\",\"sources\":[{\"name\":\"source\",\"subject_transforms\":[]}]}",
+       "sources")
+    , ("{\"name\":\"orders\",\"sources\":[{\"name\":\"source\",\"subject_transforms\":[{\"src\":\"a\"}]}]}",
+       "{\"name\":\"orders\",\"sources\":[{\"name\":\"source\",\"subject_transforms\":[]}]}",
+       "sources") ]
   let refused := cases.all fun (text, _, key) =>
     match StreamConfig.ofJsonString? text with
     | .error message => message.startsWith s!"stream config member {key}"
@@ -663,6 +847,7 @@ def run : IO (List Result) := do
   let canonical ← canonicalEncode
   let defaultEncoding ← defaultMemberEncoding
   let nested ← nestedRoundTrip
+  let transforms ← subjectTransformSurface
   let metadata ← metadataRoundTrip
   let retention ← retentionWire
   let storage ← storageWire
@@ -676,7 +861,7 @@ def run : IO (List Result) := do
   let refused ← refusals
   let newRefused ← newMemberRefusals
   return [literal, omitted, zero, shortAge, mirrorSubjects, canonical,
-    defaultEncoding, nested, metadata, retention, storage, discard, compression,
-    ack, deliver, replay, policy, policyRefused, refused, newRefused]
+    defaultEncoding, nested, transforms, metadata, retention, storage, discard,
+    compression, ack, deliver, replay, policy, policyRefused, refused, newRefused]
 
 end NatsTest.JetStream.StreamConfig

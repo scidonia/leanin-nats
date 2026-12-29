@@ -28,31 +28,35 @@
   `no_ack` as `false`, and `duplicate_window` as two minutes
   (`StreamDefaultDuplicatesWindow`)
   clamped to a shorter nonzero `max_age`.  `allow_direct`, `mirror_direct` and
-  `allow_msg_ttl` default to `false`; `mirror`, `republish` and `placement` to
-  `none`; `sources` to empty; `metadata` to empty; and `compression` to
-  `"none"`.  The server also normalizes a zero value where zero is not a
-  configuration of its own — a zero limit is `-1`, zero replicas is `1`, a zero
-  duplicate window is that same default — so the decoder applies the same
-  normalization and a decoded record never carries a zero sentinel.  An
-  explicit `duplicate_window` above a nonzero `max_age` is refused, because the
-  server refuses it; the clamp applies only to the default the server installs.
+  `allow_msg_ttl` default to `false`; `mirror`, `republish`, `subject_transform`
+  and `placement` to `none`; `sources` to empty; `metadata` to empty; and
+  `compression` to `"none"`.  The server also normalizes a zero value where zero
+  is not a configuration of its own — a zero limit is `-1`, zero replicas is
+  `1`, a zero duplicate window is that same default — so the decoder applies
+  the same normalization and a decoded record never carries a zero sentinel.
+  An explicit `duplicate_window` above a nonzero `max_age` is refused, because
+  the server refuses it; the clamp applies only to the default the server
+  installs.
 
-  `mirror` and the `sources` entries are `StreamSource` records: `name` is
-  required and `filter_subject`, `opt_start_seq` and `opt_start_time` are
-  optional members whose absence is `none`; the server's `subject_transforms`,
-  `external` and `consumer` source members are not modeled and are skipped
-  whole.  `republish` carries required `src` and `dest` with `headers_only`
-  defaulting to `false`.  `placement` carries an optional `cluster` and a
-  `tags` array.  `metadata` is a JSON object of string values, decoded in the
-  object's deterministic key order.  A caller that wants "the server default"
-  omits the member or sends the zero the server accepts; the record it gets back
-  holds the normalized value, and encoding writes the values the record holds:
-  `subjects` is always written, including the empty array a mirror or source
-  stream carries; `allow_direct`, `mirror_direct`, `allow_msg_ttl` and
-  `compression` are always written, while `mirror`, `republish` and `placement`
-  are omitted when `none`, `sources` when empty, and `metadata` when empty.
-  Members this module does not model — such as `description`,
-  `subject_transform`, `sealed`, `deny_delete`, `deny_purge` and
+  `subject_transform` is the stream's input transform, a `SubjectTransform`
+  with required `src` and `dest` strings; `republish` carries required `src`
+  and `dest` with `headers_only` defaulting to `false`.  `mirror` and the
+  `sources` entries are `StreamSource` records: `name` is required,
+  `filter_subject`, `opt_start_seq` and `opt_start_time` are optional members
+  whose absence is `none`, and `subject_transforms` is an array of
+  `SubjectTransform` records defaulting to empty; the server's `external` and
+  `consumer` source members are not modeled and are skipped whole.  `placement`
+  carries an optional `cluster` and a `tags` array.  `metadata` is a JSON object
+  of string values, decoded in the object's deterministic key order.  A caller
+  that wants "the server default" omits the member or sends the zero the server
+  accepts; the record it gets back holds the normalized value, and encoding
+  writes the values the record holds: `subjects` is always written, including
+  the empty array a mirror or source stream carries; `allow_direct`,
+  `mirror_direct`, `allow_msg_ttl` and `compression` are always written, while
+  `mirror`, `republish`, `subject_transform` and `placement` are omitted when
+  `none`, `sources` and `metadata` when empty, and each source's
+  `subject_transforms` when empty.  Members this module does not model — such
+  as `description`, `sealed`, `deny_delete`, `deny_purge` and
   `allow_rollup_hdrs` — are skipped whole.
 -/
 import Lean.Data.Json
@@ -134,12 +138,65 @@ private def stringsMemberOf (label key : String) (json : Json) (absent : Array S
         | .error _ =>
           throw s!"{label} member {key} elements must be strings, got {element.compress}"
 
+/-- An optional object-of-objects member of a labeled JSON object; absent is
+empty.  A present `null`, a wrong-typed value or a wrong-typed element is
+refused, and an element error is prefixed with the member key. -/
+private def objectArrayMemberOf [FromJson α] (label key : String) (json : Json) :
+    Except String (Array α) :=
+  match json.getObjVal? key with
+  | .error _ => pure #[]
+  | .ok value =>
+    match value.getArr? with
+    | .error _ =>
+      throw s!"{label} member {key} must be an array, got {value.compress}"
+    | .ok elements =>
+      elements.mapM fun element =>
+        match fromJson? element with
+        | .ok decoded => pure decoded
+        | .error message => throw s!"{label} member {key}: {message}"
+
+/-- A subject transform: one source subject pattern mapped to a destination
+pattern.  Both `src` and `dest` are required strings. -/
+structure SubjectTransform where
+  /-- The source subject pattern. -/
+  src : String
+  /-- The destination subject pattern. -/
+  dest : String
+  deriving Repr, DecidableEq, BEq
+
+namespace SubjectTransform
+
+/-- Decode a subject transform from a JSON object.  `src` and `dest` are both
+required and must be strings. -/
+def ofJson? (json : Json) : Except String SubjectTransform := do
+  match json.getObj? with
+  | .ok _ => pure ()
+  | .error _ =>
+    throw s!"stream subject transform must be a JSON object; got {json.compress}"
+  let src ← reqStringMember "stream subject transform" "src" json
+  let dest ← reqStringMember "stream subject transform" "dest" json
+  pure { src, dest }
+
+/-- Encode a subject transform as a JSON object carrying `src` and `dest`. -/
+def toJson (transform : SubjectTransform) : Json :=
+  Json.mkObj [
+    ("src", Lean.toJson transform.src),
+    ("dest", Lean.toJson transform.dest)
+  ]
+
+end SubjectTransform
+
+instance : ToJson SubjectTransform := ⟨SubjectTransform.toJson⟩
+
+instance : FromJson SubjectTransform := ⟨SubjectTransform.ofJson?⟩
+
 /-- A stream's mirror or one of its sources.
 
 `name` is the source stream's name; `filter_subject`, `opt_start_seq` and
 `opt_start_time` are optional source settings that are omitted from the wire
-object when absent.  The server's `subject_transforms`, `external` and
-`consumer` source members are not modeled and are skipped whole. -/
+object when absent.  `subject_transforms` is the array of source subject
+transforms, empty when absent and omitted when empty.  The server's `external`
+and `consumer` source members are not modeled and are skipped whole. -/
 structure StreamSource where
   /-- The source stream's name. -/
   name : String
@@ -149,12 +206,16 @@ structure StreamSource where
   opt_start_seq : Option Nat := none
   /-- The RFC 3339 start timestamp in the source stream, when started by time. -/
   opt_start_time : Option String := none
+  /-- The subject transforms applied to the source stream; empty omits the
+  key. -/
+  subject_transforms : Array SubjectTransform := #[]
   deriving Repr, DecidableEq, BEq
 
 namespace StreamSource
 
 /-- Decode a stream source from a JSON object.  `name` is required; the other
-modeled members are optional, and a member this module does not model is
+modeled members are optional, `subject_transforms` defaults to empty and is
+decoded strictly when present, and a member this module does not model is
 skipped whole. -/
 def ofJson? (json : Json) : Except String StreamSource := do
   match json.getObj? with
@@ -164,20 +225,25 @@ def ofJson? (json : Json) : Except String StreamSource := do
   let filterSubject ← optStringMember "stream source" "filter_subject" json
   let optStartSeq ← optNatMember "stream source" "opt_start_seq" json
   let optStartTime ← optStringMember "stream source" "opt_start_time" json
+  let subjectTransforms ←
+    objectArrayMemberOf "stream source" "subject_transforms" json
   pure
     { name := name
       filter_subject := filterSubject
       opt_start_seq := optStartSeq
-      opt_start_time := optStartTime }
+      opt_start_time := optStartTime
+      subject_transforms := subjectTransforms }
 
-/-- Encode a stream source as a JSON object, writing `name` and each present
-option. -/
+/-- Encode a stream source as a JSON object, writing `name`, each present
+option and `subject_transforms` when nonempty. -/
 def toJson (source : StreamSource) : Json :=
   Json.mkObj <|
     [("name", Lean.toJson source.name)] ++
     field "filter_subject" (source.filter_subject.map Lean.toJson) ++
     field "opt_start_seq" (source.opt_start_seq.map Lean.toJson) ++
-    field "opt_start_time" (source.opt_start_time.map Lean.toJson)
+    field "opt_start_time" (source.opt_start_time.map Lean.toJson) ++
+    (if source.subject_transforms.isEmpty then [] else
+      [("subject_transforms", Lean.toJson source.subject_transforms)])
 
 end StreamSource
 
@@ -310,6 +376,9 @@ structure StreamConfig where
   sources : Array StreamSource := #[]
   /-- The stream's republish configuration, when it republishes. -/
   republish : Option Republish := none
+  /-- The stream's input subject transform, when configured; `none` omits the
+  key. -/
+  subject_transform : Option SubjectTransform := none
   /-- The stream's metadata, as string key-value pairs. -/
   metadata : List (String × String) := []
   /-- Where the stream's replicas are placed, when placement is pinned. -/
@@ -554,6 +623,8 @@ def ofJson? (json : Json) : Except String StreamConfig := do
   let mirror_direct ← boolMember json "mirror_direct" false
   let allow_msg_ttl ← boolMember json "allow_msg_ttl" false
   let republish : Option Republish ← optionalObject json "republish"
+  let subject_transform : Option SubjectTransform ←
+    optionalObject json "subject_transform"
   let metadata ← metadataMember json "metadata"
   let placement : Option Placement ← optionalObject json "placement"
   let compression : CompressionPolicy ← policyMember json "compression" .none
@@ -578,6 +649,7 @@ def ofJson? (json : Json) : Except String StreamConfig := do
     mirror := mirror
     sources := sources
     republish := republish
+    subject_transform := subject_transform
     metadata := metadata
     placement := placement
     compression := compression
@@ -589,8 +661,9 @@ def ofJsonString? (text : String) : Except String StreamConfig :=
 
 /-- Encode a configuration as a JSON object.  `subjects`, `allow_direct`,
 `mirror_direct`, `allow_msg_ttl` and `compression` are always written;
-`mirror`, `republish` and `placement` are omitted when `none`, and `sources`
-and `metadata` are omitted when empty. -/
+`mirror`, `republish`, `subject_transform` and `placement` are omitted when
+`none`, and `sources` and `metadata` are omitted when empty.  Each source's
+`subject_transforms` is omitted when empty. -/
 def toJson (config : StreamConfig) : Json :=
   Json.mkObj <|
     [ ("name", Lean.toJson config.name),
@@ -614,6 +687,7 @@ def toJson (config : StreamConfig) : Json :=
     field "mirror" (config.mirror.map Lean.toJson) ++
     (if config.sources.isEmpty then [] else [("sources", Lean.toJson config.sources)]) ++
     field "republish" (config.republish.map Lean.toJson) ++
+    field "subject_transform" (config.subject_transform.map Lean.toJson) ++
     (if config.metadata.isEmpty then [] else
       [("metadata", Json.mkObj (config.metadata.map fun (name, value) =>
         (name, Json.str value)))]) ++

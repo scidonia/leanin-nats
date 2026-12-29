@@ -277,6 +277,8 @@ live "examples/jetstream-admin: typed consumer priority-group info state (AD16)"
 
 live "examples/jetstream-admin: general publish Nats-TTL expiry, max_age bound and typed refusals (AD17)" bash examples/jetstream-admin/scripts/test.sh AD17
 
+live "examples/jetstream-admin: stream subject transforms config and live transformed storage (AD18)" bash examples/jetstream-admin/scripts/test.sh AD18
+
 step "examples/jetstream-service: build"
 (cd examples/jetstream-service && lake build)
 
