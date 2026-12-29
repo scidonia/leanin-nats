@@ -221,9 +221,9 @@ leave the default gate's selector PASS-row accounting unchanged.
 
 LeanIn v0.36.0 is an additive public API release with no public API change to
 existing run/spawn/spawnAwait signatures, no new classifier, effect-verb or
-awaitability row, and no production Lean source changes: the compile cone kept
-its source spellings, and the package's Lake requirements, manifest and flake
-staging moved to the new revision. #334 adds `Pinned.local`/`Pinned.withLocal`
+awaitability row, and no production source changes in this repository: the
+compile cone kept its source spellings, and the package's Lake requirements,
+manifest and flake staging moved to the new revision. #334 adds `Pinned.local`/`Pinned.withLocal`
 for ambient `Task.Local` in `Pinned` computations with lexical restore, entry
 seeding from firing `Task.Ctx.local`, propagation through `Pinned` ops/derived
 contexts, compiled/hand-written `Task.EAsync` wrappers seeing `ctx.«local»`,
