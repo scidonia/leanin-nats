@@ -29,31 +29,74 @@
   one terminal `+ACK` for the delivered work, and the binding publishes no
   second settlement for it.  A handler's `.working` outcome is forwarded on
   that same address as the runtime's working acknowledgement (`+WPI`): it is
-  not a terminal settlement, so the delivery stays pending and its
-  acknowledgement wait restarts, and the binding does not promise that the
-  broker accepts the working acknowledgement.  The settlements of the
-  remaining outcomes are the promise boundary recorded below.  A consumer that
-  names no group keeps the subject-only subscription, and a transport without
-  a queue-aware route keeps its subject-only behavior, as `Push.Ops` documents.
+  not a terminal settlement, so the delivery stays pending, the server restarts
+  its acknowledgement wait, and the redelivery reaches the handler again.  The
+  settlements of the remaining outcomes are the promise boundary recorded below.
+  A consumer that names no group keeps the subject-only subscription, and a
+  transport without a queue-aware route keeps its subject-only behavior, as
+  `Push.Ops` documents.
 
-  Promise boundary.  The binding promises a settlement only under an
-  explicit-acknowledgement consumer (`ack_policy := .explicit`): `.ack`
-  publishes `+ACK`, a handler that raises is settled `-NAK` by the runtime's
-  existing rule, a refused result publication settles `-NAK`, and `.term`
-  publishes `+TERM`.  `.working` is passed through as `+WPI` and is not
-  promised.  An acknowledgement policy other than `.explicit` (`.all` or
-  `.none`) is passed to the runtime as a whole and is not promised by this
-  module.  A deliver group is supported by the binding only under `.explicit`:
-  grouped `.all` and grouped `.none` are unsupported, so the binding makes no
-  settlement or group-delivery promise for them, adds no refusal for either
-  combination, and does not inspect the policy itself.
+  Promise boundary.  The binding promises a settlement under an
+  explicit-acknowledgement consumer (`ack_policy := .explicit`) and, for an
+  ungrouped push binding with `maxAckPending := none`, under a cumulative
+  `.all` consumer: `.ack` publishes `+ACK`, a handler that raises is settled
+  `-NAK` by the runtime's existing rule, a refused result publication settles
+  `-NAK`, `.working` publishes `+WPI` on the delivery's exact raw
+  acknowledgement reply after the handler returns and after any answered result
+  publication succeeded, and `.term` publishes `+TERM`.  `.working` is a
+  nonterminal settlement: the delivery stays pending, the server restarts its
+  acknowledgement wait, and the redelivery reaches the handler again.  Under
+  `.explicit` other deliveries are unaffected.  Under `.all` the runtime
+  settles cumulatively through its local completion frontier: an
+  acknowledgement is withheld until every accepted delivery at or below its
+  consumer sequence has a terminal handler decision, `.working` and `.nak`
+  leave a delivery nonterminal in that frontier and withhold later
+  acknowledgements until a redelivery decides terminally, and `.term` is
+  terminal and drains withheld acknowledgements.  Under a finite
+  `maxInFlight`, the working acknowledgement publishes in consumer-delivery
+  order with every other settlement; an unbounded push run publishes it in
+  handler-completion order, and a pull binding publishes it on its completion
+  path.  An ungrouped `.none` binding with `maxAckPending := none` is
+  dispatch-only: the runtime hands each delivery to the handler without taking
+  it into the engine, publishing a settlement, or keeping acknowledgement
+  bookkeeping, and a delivery without a parsed address is not a failure.  A
+  handler that asks for `.working` under a `.none` push binding is refused:
+  the binding records the unsupported outcome before publishing any result or
+  handing any settlement to the runtime, stops the push run, and `run` returns
+  `.error (.unsupportedOutcome .working)`; the handler has run once and no
+  result or working acknowledgement is published for that delivery.  The other
+  handler outcomes remain dispatch-only accepted under `.none`.  A raw
+  `Msg.reply` publication or `AckKind.inProgress` remains the documented escape
+  hatch for a caller that needs a working acknowledgement where the binding
+  refuses it; it is not library-managed there.  A `.flowControl` push
+  binding is refused before any transport call as an `invalidConfiguration`
+  failure with the message `flow_control acknowledgement is not supported by
+  the service binding`, because the protocol creates no acknowledgement
+  subscription for that policy and settlement cannot be promised.  A `.none`
+  push binding that declares a finite `maxAckPending` is refused before any
+  transport call as an `invalidConfiguration` failure with the message
+  `an ack_policy none push service cannot declare maxAckPending`, because the
+  server rejects a push consumer whose `ack_policy` is `none` and whose
+  `max_ack_pending` is positive.  A `.all` push binding that declares a finite
+  `maxAckPending` is refused the same way with the message `a cumulative
+  acknowledgement policy requires maxAckPending none`, because a local pending
+  bound can refuse a delivery that a later cumulative acknowledgement would
+  settle server-side.  A deliver group is supported by the binding only under
+  `.explicit`: a grouped binding whose acknowledgement policy is `.all`,
+  `.none` or `.flowControl` is refused before any transport call as an
+  `invalidConfiguration` failure with the message `a grouped service requires
+  explicit acknowledgement`, so the binding makes no settlement or
+  group-delivery promise for those combinations.
 
   Result before settlement.  A `Reply.answer`'s publication is awaited inside
-  the handler wrapper, so a delivery's settlement is never published before its
-  own result.  The promise is per delivery: across deliveries an unbounded push
-  run may publish answers in handler-completion order, while a finite push
-  window orders the explicit acknowledgement and the failure negative
-  acknowledgement by delivery order and answers still follow handler order.
+  the handler wrapper, so a delivery's settlement — a `.working` acknowledgement
+  included — is never published before its own result.  The promise is per
+  delivery: across deliveries an unbounded push
+  run may publish answers and settlements in handler-completion order, while a
+  finite push window publishes every settlement in consumer-delivery order —
+  the explicit acknowledgement, the failure negative acknowledgement, `.term`,
+  `working`, cumulative `.all` acknowledgements once the completion frontier
+  allows them, and deferred retries — and answers still follow handler order.
 
   A refused result publication settles `.nak` whatever outcome the handler
   supplied.  `Binding.onRefused` is called with the inbox and the transport's
@@ -71,8 +114,21 @@
   has one, belongs to the fetch route the transport owns.  A pull binding whose
   spec names a delivery subject is not refused; the field is unread.  Each mode
   refuses its own invalid setting before any transport call: a push binding
-  without a deliver subject, a push window of zero, or a pull window of zero is
-  an `invalidConfiguration` failure.
+  without a deliver subject, a push window of zero, a grouped push binding whose
+  acknowledgement policy is not `.explicit`, a `.flowControl` push binding, a
+  `.none` or `.all` push binding with a finite `maxAckPending`, a pull window of
+  zero, or a pull binding whose acknowledgement policy is not `.explicit` is an
+  `invalidConfiguration` failure.  A grouped push binding is refused before the
+  policy-specific checks, so a grouped non-explicit binding reports the grouped
+  message.
+
+  The pull mode refuses a non-explicit binding (`.all`, `.none` or
+  `.flowControl`) before any pull operation as `invalidConfiguration` with the
+  message `pull mode requires explicit acknowledgement`, because the pull
+  runtime requires a parsed acknowledgement reply for every delivery and always
+  publishes a settlement, while an `AckNone` consumer has no acknowledgement
+  subscription or reply, so `.none` is not dispatch-only under pull, and a
+  cumulative or flow-control consumer has no completion frontier there.
 
   This module is not imported by `Nats.lean` and is outside the core's import
   graph: a caller imports `Nats.JetStream.Service` explicitly and supplies its
@@ -127,7 +183,9 @@ inductive Outcome where
   | ack
   /-- Reject the delivery and request its redelivery now. -/
   | nak
-  /-- Keep the delivery pending and restart its acknowledgement wait. -/
+  /-- Keep the delivery pending and restart its acknowledgement wait.  Settled
+  as `+WPI` under explicit acknowledgement and push `.all`, and refused as
+  `unsupportedOutcome` under push `.none`. -/
   | working
   /-- Stop delivering the message; it is neither acknowledged nor redelivered. -/
   | term
@@ -178,6 +236,12 @@ inductive Failure (Error : Type) where
   /-- The binding's own configuration is invalid and no transport call was
   made. -/
   | invalidConfiguration (message : String)
+  /-- A handler asked for an outcome the binding's acknowledgement policy cannot
+  settle.  Currently a `.working` outcome under a push `.none` binding, where
+  the server auto-acknowledges on delivery and has no acknowledgement
+  subscription or pending wait to extend; the run stops before publishing any
+  result or settlement. -/
+  | unsupportedOutcome (outcome : Outcome)
   /-- The push runtime failed. -/
   | push (failure : Push.Failure Error)
   /-- The pull runtime failed. -/
@@ -197,6 +261,18 @@ private def toPull : Outcome → Pull.Outcome
   | .nak => .nak
   | .working => .working
   | .term => .term
+
+/-- The outcome a reply asks the runtime to settle with. -/
+private def replyOutcome : Reply → Outcome
+  | .settle outcome => outcome
+  | .answer _ _ outcome => outcome
+
+/-- The exception the push handler wrapper raises to stop a run whose handler
+asked for an outcome the binding cannot settle.  The wrapper records the
+outcome before raising, and the binding's push branch reports that outcome
+instead of the runtime's handler-failure rendering. -/
+private def unsupportedOutcomeSignal : IO.Error :=
+  IO.userError "service: the handler chose an outcome this binding cannot settle"
 
 /-- Publish a reply's optional result and return the outcome the runtime
 settles with.
@@ -222,15 +298,22 @@ pull deadline is reached, and report the typed end.
 
 The handler is part of the value, so a caller constructs one `Binding` and runs
 it with the client alone.  The mode decides which runtime runs: the push mode
-refuses a spec without a deliver subject and a zero in-flight window before it
-calls any push operation, and the pull mode refuses a zero window before it
-calls any pull operation.  A clean push end is `.closed`; the pull mode's
+refuses a spec without a deliver subject, a zero in-flight window, a grouped
+binding whose acknowledgement policy is not `.explicit`, a `.flowControl`
+binding, and a `.none` or `.all` binding that declares a finite `maxAckPending`
+before it calls any push operation, and the pull mode refuses a zero window and
+any non-explicit acknowledgement policy before it calls any pull operation.  A
+clean push end is `.closed`; the pull mode's
 deadline is `.deadline`, its clean transport end is `.closed`, and a transport
 end with a cause becomes `.closedWith` that cause.  Every runtime failure is
 reported as the matching `Failure`.
 
 A `Reply.answer`'s result is published before that delivery's settlement is
-handed to the runtime, so the runtime cannot publish the settlement first. -/
+handed to the runtime, so the runtime cannot publish the settlement first.  A
+handler that asks for `.working` under a push `.none` binding is refused before
+any result publication or settlement handoff: the push run stops, the handler
+has run once, and the result is `.error (.unsupportedOutcome .working)`; other
+handler outcomes under `.none` remain dispatch-only accepted. -/
 def run {Client Subscription Error : Type} (binding : Binding Client Subscription Error)
     (client : Client) : IO (Except (Failure Error) End) := do
   match binding.mode with
@@ -242,23 +325,50 @@ def run {Client Subscription Error : Type} (binding : Binding Client Subscriptio
     | some subject =>
       if maxInFlight = some 0 then
         return .error (.invalidConfiguration "maxInFlight must be positive")
+      else if binding.spec.deliverGroup.isSome &&
+          binding.spec.delivery.ackPolicy != .explicit then
+        return .error (.invalidConfiguration
+          "a grouped service requires explicit acknowledgement")
+      else if binding.spec.delivery.ackPolicy == .flowControl then
+        return .error (.invalidConfiguration
+          "flow_control acknowledgement is not supported by the service binding")
+      else if binding.spec.delivery.ackPolicy == .none &&
+          binding.spec.delivery.maxAckPending.isSome then
+        return .error (.invalidConfiguration
+          "an ack_policy none push service cannot declare maxAckPending")
+      else if binding.spec.delivery.ackPolicy == .all &&
+          binding.spec.delivery.maxAckPending.isSome then
+        return .error (.invalidConfiguration
+          "a cumulative acknowledgement policy requires maxAckPending none")
       else
         let config : Push.Config :=
           { delivery := binding.spec.delivery
             subject := subject
             deliverGroup := binding.spec.deliverGroup
             maxInFlight := maxInFlight }
+        let refused ← IO.mkRef (none : Option Outcome)
         let handler : Nats.Msg → Option AckAddress → IO Push.Outcome :=
           fun message address => do
             let reply ← binding.handler message address
+            if binding.spec.delivery.ackPolicy == .none &&
+                replyOutcome reply == .working then
+              refused.set (some .working)
+              throw unsupportedOutcomeSignal
             pure (toPush (← answer binding client reply))
-        match ← Push.run ops client config handler with
-        | .ok () => return .ok .closed
-        | .error failure => return .error (.push failure)
+        let result ← Push.run ops client config handler
+        match ← refused.get with
+        | some outcome => return .error (.unsupportedOutcome outcome)
+        | none =>
+          match result with
+          | .ok () => return .ok .closed
+          | .error failure => return .error (.push failure)
   | .pull ops window deadlineMs =>
     if window = 0 then
       return .error (.invalidConfiguration
         "the pull window must be at least one")
+    else if binding.spec.delivery.ackPolicy != .explicit then
+      return .error (.invalidConfiguration
+        "pull mode requires explicit acknowledgement")
     else
       let config : Pull.Config :=
         { delivery := binding.spec.delivery

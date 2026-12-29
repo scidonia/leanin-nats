@@ -43,21 +43,46 @@
   With an unbounded window a settlement is published when its handler
   completes, so settlements may follow handler-completion order.  With a finite
   window the runtime records each delivery it reads in consumer-delivery order
-  and publishes the explicit acknowledgement and the failure negative
-  acknowledgement from that record in order, so a slow earlier handler does not
-  let a later delivery's explicit acknowledgement or failure NAK settle first.
-  `.all` acknowledgements, `working` decisions and deferred retries remain
-  supported, but they are outside the ordering this contract states.
+  and publishes every settlement from that record in consumer-delivery order:
+  the explicit acknowledgement, the failure negative acknowledgement, `.term`,
+  `working`, a cumulative `.all` acknowledgement (once the completion frontier
+  allows it), and a deferred retry's settlement.  A slow earlier handler
+  therefore does not let a later delivery's settlement publish first.
 
-  Under `.explicit` and `.all` the loop keeps the delivery engine's model: an
-  addressed delivery is taken before it is dispatched, so a sequence the engine
-  ignores — one at or below the acknowledgement floor, one already settled
-  beyond it, or one the pending bound refuses — reaches no handler and has no
-  effects.  A handler that returns has its outcome published as a settlement on
-  the delivery's own reply subject, and the settlement updates the model before
-  the next decision is made.  Under `.none` the engine acknowledges on delivery
-  and keeps no bookkeeping, so the loop dispatches without taking a delivery or
-  publishing a settlement.
+  Under `.explicit`, `.all` and `.flowControl` the loop keeps the delivery
+  engine's model: an addressed delivery is taken before it is dispatched, so a
+  sequence the engine ignores — one at or below the acknowledgement floor, one
+  already settled beyond it, or one the pending bound refuses — reaches no
+  handler and has no effects.  A handler that returns has its outcome published
+  as a settlement on the delivery's own reply subject, and the settlement
+  updates the model before the next decision is made.  Under `.none` the engine
+  acknowledges on delivery and keeps no bookkeeping, so the loop dispatches
+  without taking a delivery or publishing a settlement.
+
+  Under `.explicit`, `.all` and `.flowControl` a `.working` outcome publishes
+  the runtime's working acknowledgement (`+WPI`) on the delivery's exact raw
+  reply subject.  It is nonterminal: the delivery stays pending, the server
+  restarts its acknowledgement wait, and a redelivery reaches the handler
+  again.  Under `.all` and `.flowControl` the sequence stays nonterminal in the
+  completion frontier and withholds later cumulative acknowledgements until a
+  redelivery decides terminally.  Under `.none` raw `Push.run` is dispatch-only
+  and ignores every handler outcome, `.working` included; the service binding
+  refuses `.working` under push `.none` before any result or settlement
+  publication, and a raw `Msg.reply` publication or `AckKind.inProgress`
+  remains the documented escape hatch for a caller that needs a working
+  acknowledgement where the binding refuses it.
+
+  Configuration is validated before any transport call.  A zero
+  `maxInFlight`, a grouped consumer whose acknowledgement policy is not
+  `.explicit`, a `.none` consumer that also declares a finite `maxAckPending`,
+  and a `.all` or `.flowControl` consumer that declares a finite `maxAckPending`
+  are rejected as `.handler` failures whose messages begin
+  `invalid Push config:`.  The server refuses a push consumer whose
+  `ack_policy` is `none` and whose `max_ack_pending` is positive, so the
+  runtime refuses that configuration before subscribing.  A cumulative
+  acknowledgement policy with a finite `maxAckPending` is refused because a
+  local pending bound can refuse a delivery that a later cumulative
+  acknowledgement would settle server-side.
 
   A stream sequence has at most one handler running at a time.  A delivery of a
   sequence whose handler is still running is the server's redelivery of the
@@ -68,13 +93,14 @@
   never settled twice.  A sequence whose handler has already decided terminally
   is ignored when the server delivers it again.
 
-  An `.all` acknowledgement settles every pending delivery at or below its own
-  consumer sequence, so it is published only once an out-of-engine completion
-  frontier allows it: every delivery the runtime accepted with a consumer
-  sequence at or below the acknowledgement's own must already have a terminal
-  handler decision — an accept or a term.  A negative or working decision is
-  not terminal, so a delivery rejected earlier keeps a later acknowledgement
-  withheld until it has been redelivered and its retry has decided terminally,
+  A cumulative `.all` or `.flowControl` acknowledgement settles every pending
+  delivery at or below its own consumer sequence, so it is published only once
+  an out-of-engine completion frontier allows it: every delivery the runtime
+  accepted with a consumer sequence at or below the acknowledgement's own must
+  already have a terminal handler decision — an accept or a term.  A negative
+  or working decision is not terminal, so a delivery rejected earlier keeps a
+  later acknowledgement withheld until it has been redelivered and its retry
+  has decided terminally,
   and an acknowledgement the frontier withholds is published as soon as the
   decisions ahead of it become terminal.  The frontier is the runtime's own
   record of the deliveries it accepted; it is not derived from the engine,
@@ -82,14 +108,14 @@
 
   A settlement-requiring outcome needs a parsed address.  A delivery whose
   reply is absent or not an acknowledgement subject still reaches the handler
-  with `none`, but under `.explicit` and `.all` its outcome cannot be published:
-  the loop returns `.missingAcknowledgementAddress` after the handler has
-  returned and publishes nothing.  Under `.none` nothing is missing, because
-  dispatch alone settles nothing.
+  with `none`, but under `.explicit`, `.all` and `.flowControl` its outcome
+  cannot be published: the loop returns `.missingAcknowledgementAddress` after
+  the handler has returned and publishes nothing.  Under `.none` nothing is
+  missing, because dispatch alone settles nothing.
 
   A handler that raises on an addressed delivery is settled like any other
-  outcome: under `.explicit` and `.all` the runtime publishes a NAK for it,
-  observed at the moment the exception was caught, and returns
+  outcome: under `.explicit`, `.all` and `.flowControl` the runtime publishes a
+  NAK for it, observed at the moment the exception was caught, and returns
   `.error (.handler message)`.  Without a parsed address it publishes nothing,
   as no settlement can be addressed there.
 
@@ -210,11 +236,11 @@ structure Config where
   every accepted delivery is dispatched as soon as it is read, and each
   delivery's settlement is published when its handler completes.  `some n`
   keeps at most `n` handler invocations running, holding a delivery until a
-  slot frees, and publishes the explicit acknowledgement and the failure
-  negative acknowledgement in consumer-delivery order. `.all` acknowledgements,
-  `working` decisions and deferred retries remain supported but are outside that
-  ordering contract. A caller that sets a finite window must pass
-  `n > 0`: a window of zero is rejected before subscribing with a handler
+  slot frees, and publishes every settlement in consumer-delivery order: the
+  explicit acknowledgement, the failure negative acknowledgement, `.term`,
+  `working`, cumulative `.all` acknowledgements once the completion frontier
+  allows them, and deferred retries. A caller that sets a finite window must
+  pass `n > 0`: a window of zero is rejected before subscribing with a handler
   failure identifying the invalid configuration. -/
   maxInFlight : Option Nat := none
   deriving Repr, DecidableEq, BEq
@@ -1581,9 +1607,13 @@ private partial def drive {Client Subscription Error : Type}
 /-- Subscribe to the consumer's delivery subject and dispatch every delivery the
 subscription receives to the caller's handler, until the subscription ends.
 
-Under `.explicit` or `.all` each delivery is taken into the delivery engine's
-model and its handler outcome is published as a settlement on the delivery's own
-reply subject; under `.none` the loop dispatches without taking or settling.
+Under `.explicit`, `.all` or `.flowControl` each delivery is taken into the
+delivery engine's model and its handler outcome is published as a settlement on
+the delivery's own reply subject, with `.working` publishing `+WPI` on the
+delivery's exact raw reply subject and leaving the delivery pending so its
+acknowledgement wait restarts and a redelivery reaches the handler again; under
+`.none` the loop dispatches without taking or settling and ignores every handler
+outcome, `.working` included.
 Handlers run concurrently, one per accepted stream sequence, while the delivery
 engine, the completion frontier, and the published settlements are serialized
 under one coordinator mutex.
@@ -1594,22 +1624,32 @@ completes, which may be in handler-completion order.  `some n`, with `n > 0`,
 takes a handler slot before dispatching and holds the next delivery until a slot
 frees, so no more than `n` handler invocations run at once; a slot is released
 as soon as its handler returns, and a deferred retry takes its own slot before
-invoking.  A bounded run publishes the explicit acknowledgement and the failure
-negative acknowledgement in consumer-delivery order; `.all` acknowledgements,
-`working` decisions and deferred retries remain supported but are outside that
-ordering contract.  A handler that raises in a bounded run is settled at its
-position: settlements due on earlier deliveries publish first, and the mandatory
-negative acknowledgement is attempted once when the queue reaches it, including
-after every handler has returned.
+invoking.  A bounded run publishes every settlement in consumer-delivery order:
+the explicit acknowledgement, the failure negative acknowledgement, `.term`,
+`working`, cumulative `.all` acknowledgements once the completion frontier
+allows them, and deferred retries.  A handler that raises in a bounded run is
+settled at its position: settlements due on earlier deliveries publish first,
+and the mandatory negative acknowledgement is attempted once when the queue
+reaches it, including after every handler has returned.
 
 The zero window is rejected before subscription as `.handler` with the
-diagnostic `invalid Push config: maxInFlight must be positive`; this is the
-existing failure surface's only pre-subscription message-bearing case.
+diagnostic `invalid Push config: maxInFlight must be positive`, and a grouped
+consumer whose acknowledgement policy is `.all`, `.none` or `.flowControl` is
+rejected before subscription as `.handler` with the diagnostic `invalid Push
+config: a grouped push consumer requires explicit acknowledgement`.  A `.none`
+consumer that declares a finite `maxAckPending` is rejected after those checks,
+before subscription, as `.handler` with the diagnostic `invalid Push config:
+ack_policy none cannot declare maxAckPending`, and a `.all` or `.flowControl`
+consumer that declares a finite `maxAckPending` is rejected the same way with
+the diagnostic `invalid Push config: a cumulative acknowledgement policy
+requires maxAckPending none`; these configuration refusals occur before any
+transport call.
 
 The configured `deliverGroup`, when present, is passed to the transport's
 queue-aware subscription, so a consumer that names a group joins it; the
 default operation ignores the group, and a consumer without one passes `none`,
-so both keep the subject-only subscription.
+so both keep the subject-only subscription.  A grouped consumer is accepted
+only with explicit acknowledgement.
 
 The subscription is flushed before the first read, so the server has processed
 the interest and a read cannot race it.  A flush the transport refuses withdraws
@@ -1637,6 +1677,18 @@ def run {Client Subscription Error : Type} (ops : Ops Client Subscription Error)
     IO (Except (Failure Error) Unit) := do
   if config.maxInFlight = some 0 then
     return .error (.handler "invalid Push config: maxInFlight must be positive")
+  if config.deliverGroup.isSome && config.delivery.ackPolicy != .explicit then
+    return .error (.handler
+      "invalid Push config: a grouped push consumer requires explicit acknowledgement")
+  if config.delivery.ackPolicy == .none &&
+      config.delivery.maxAckPending.isSome then
+    return .error (.handler
+      "invalid Push config: ack_policy none cannot declare maxAckPending")
+  if (config.delivery.ackPolicy == .all ||
+      config.delivery.ackPolicy == .flowControl) &&
+      config.delivery.maxAckPending.isSome then
+    return .error (.handler
+      "invalid Push config: a cumulative acknowledgement policy requires maxAckPending none")
 
   match ← ops.subscribeWithQueue client config.subject config.deliverGroup with
   | .error error => return .error (.transport error)

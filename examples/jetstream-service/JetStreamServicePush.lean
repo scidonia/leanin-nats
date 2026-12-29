@@ -109,6 +109,10 @@ def servePush (client : Client) (publishResult : ResultPublish) : IO UInt32 := d
   | .error (.invalidConfiguration message) =>
     IO.eprintln s!"jetstream service (push): {message}"
     return 1
+  | .error (.unsupportedOutcome outcome) =>
+    IO.eprintln
+      s!"jetstream service (push): the handler chose an outcome this binding cannot settle: {repr outcome}"
+    return 1
   | .error (.push failure) =>
     IO.eprintln s!"jetstream service (push): {describeFailure failure}"
     return 1

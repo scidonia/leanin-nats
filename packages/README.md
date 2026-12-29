@@ -47,12 +47,22 @@ concrete transport; `examples/jetstream-service/` supplies the LeanIn operations
 and `Pull` uses `Delivery` and `Fetch`; none imports `Submit`.
 `Push.Config.deliverGroup` hands the consumer's queue group to
 `Push.Ops.subscribeWithQueue`, whose default ignores the group and delegates to
-`subscribe`; `Push.Config.maxInFlight` is `none` for unbounded dispatch with
-settlements in handler-completion order, `some n` for a slot held before dispatch
-with the explicit acknowledgement and failure negative acknowledgement published
-in consumer-delivery order, and `some 0` is refused before subscribing. Their checks drive
-scripted `Ops` and fakes with a check-supplied clock, so they exercise selected
-loop paths but do not prove generic runtime IO completion or settlement.
+`subscribe`, and accepts a group only with explicit acknowledgement;
+`Push.Config.maxInFlight` is `none` for unbounded dispatch with settlements in
+handler-completion order, `some n` for a slot held before dispatch with every
+settlement — explicit acknowledgement, failure negative acknowledgement, `.term`,
+`working`, cumulative `.all` acknowledgements once the completion frontier
+allows them, and deferred retries — published in consumer-delivery order, and
+`some 0` is refused before subscribing. Push refuses a grouped non-explicit
+consumer, a `.none` consumer with a finite `maxAckPending`, and an `.all` or
+`.flowControl` consumer with a finite `maxAckPending` before any transport call
+as `.handler` failures beginning `invalid Push config:`; ungrouped push `.all`
+with `maxAckPending := none` settles cumulatively through the completion
+frontier, `.none` is dispatch-only, and raw `.flowControl` retains its
+`all`-like accounting. Flow inherits those refusals and keeps its flow-control
+reply-header limitation. Their checks drive scripted `Ops` and fakes with a
+check-supplied clock, so they exercise selected loop paths but do not prove
+generic runtime IO completion or settlement.
 `Nats.JetStream.Submit` is a separate pure classification, correlation and retry
 model used by the service caller and the LeanIn submit adapter
 (`packages/transport-leanin/NatsTransport/LeanIn/JetStream.lean`); it has no
@@ -78,7 +88,7 @@ All three exist. A package is added when its work starts, not before.
 contracts from its directory
 (`nix develop -c bash -c 'cd packages/transport-leanin && lake build'`);
 `scripts/check.sh` builds its six contract drivers and runs a partial selector
-list (full list: `scripts/check.sh:86-137,325-357`), leaving its TLS and
+list (full list: `scripts/check.sh:86-137,335-367`), leaving its TLS and
 `wss://` selectors (including `tls-mtls`, `tls-server-name`,
 `tls-insecure-refused`, `tls-facts`, `tls-reload`, `wss-server-name`,
 `wss-mtls`, `tls-required`, `connection-tls-facts`, `client-tls-config` and
@@ -261,25 +271,28 @@ configuration, AD13 domain-configured, AD14 static explicit accounts;
 `examples/jetstream-admin/README.md`);
 `examples/jetstream-service/` supplies the caller and the two workers that run
 the service binding's push and pull modes over the LeanIn transport, with five
-real-broker scenarios (JS1 push completion and acknowledgement, JS2 pull bounded
-window, JS3 failed-handler redelivery, JS4 pull failure exit, JS5
+command-line real-broker scenarios (JS1 push completion and acknowledgement, JS2
+pull bounded window, JS3 failed-handler redelivery, JS4 pull failure exit, JS5
 domain-configured service setup and push/pull fetch route with a default-prefix
-control), each against an
+control) and four binding scenarios (JSB3 grouped non-explicit refusals, JSB4
+ungrouped push `.none` dispatch and pull `.none` refusal, JSB5 ungrouped push
+`.all` cumulative order and refusals, JSB6 `.working` exposure and refusal), each against an
 isolated `nats-server` v2.15.3 with JetStream enabled, and JS4 kills its broker
 with `SIGKILL`;
 `examples/jetstream-queue/` supplies a worker over a grouped explicit-ack push
 consumer and the JQ1 driver, which runs the direct `Push.run` route as a gate
 step and verifies the group in the `SUB` frame and one `+ACK` per delivery, while
-grouped `ack_policy=all`/`.none` and the flow runtime stay unpromised;
+grouped non-explicit policies are refused typed before transport by the Service
+binding and `Push.run` (JSB3) and the flow runtime is outside JQ1;
 `examples/jetstream-push-window/` runs PW1 (gate step) over a broker for capped
 settlement order, the omitted default and a zero window refused, and PW1-CAP
 (gate step) over a fake transport for the finite cap; `examples/service-micro/`
 serves an ADR-32 definition through `Micro.build` and runs SM1–SM7 as gate steps,
 with SM5 and SM6 configuration-only and SM1–SM4 and SM7 against a broker;
 `examples/jetstream-dlq/` runs a worker under `Nats.JetStream.Service.Policy` and
-its JDP1–JDP3 as gate steps under the selectors `duplicate`, `dead-letter` and
-`eviction`; `examples/auth-nkey/` holds the fake-peer client-route
-scenarios and the live NKey/seeded/bearer broker checks.
+its JDP1–JDP4 as gate steps under the selectors `duplicate`, `dead-letter`,
+`eviction` and `policy-boundary`; `examples/auth-nkey/` holds the fake-peer
+client-route scenarios and the live NKey/seeded/bearer broker checks.
 
 The three JetStream clients and the three runtime loops are core modules, and
 their adapters are the examples':
@@ -397,13 +410,16 @@ untouched-prefix control — and its two fake-`Broker` cases —
 unsupported-response refusal and listed-prefix control), the administration
 example's build and fourteen contracts (AD1–AD14, including domain-configured
 AD13 and static explicit-accounts mapped/imported prefix AD14), the service
-example's build and five live scenarios (JS1 push
+example's build and nine live scenarios (JS1 push
 completion and acknowledgement, JS2 pull bounded window, JS3 failed-handler
 redelivery, JS4 pull failure exit, JS5 domain-configured service setup and
-push/pull fetch route), the queue, push-window, service-micro and
-dead-letter examples' builds and their thirteen live steps (JQ1; PW1 and
-PW1-CAP; SM1–SM7; and JDP1–JDP3, selectors `duplicate`, `dead-letter` and
-`eviction`) as separate steps, and the `leanin-nats-transport` contract drivers.
+push/pull fetch route, JSB3 grouped non-explicit refusals, JSB4 ungrouped push
+`.none` dispatch and pull `.none` refusal, JSB5 ungrouped push `.all` cumulative
+order and refusals, JSB6 `.working` exposure and refusal), the queue,
+push-window, service-micro and dead-letter examples' builds and their fourteen
+live steps (JQ1; PW1 and PW1-CAP; SM1–SM7; and JDP1–JDP4, selectors
+`duplicate`, `dead-letter`, `eviction` and `policy-boundary`) as separate
+steps, and the `leanin-nats-transport` contract drivers.
 The domain/prefix scenarios run against `nats-server` v2.15.3, pair configured
 subjects with same-run default-prefix controls, use static explicit accounts
 only for the mapped-prefix case, and claim no operator-plane account

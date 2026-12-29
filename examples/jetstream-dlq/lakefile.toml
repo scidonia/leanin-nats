@@ -82,3 +82,14 @@ moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 name = "jetstream-dlq-eviction-contract"
 root = "JetStreamDlqEvictionContract"
 moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+
+# A test-only executable: the live policy-boundary contract.  It is an
+# in-process library caller that runs the policy over the example's binding
+# with an explicit working delivery and over non-explicit bindings, and
+# observes the broker's protocol trace and its own handler counter.  It is not
+# a default target; `scripts/test.sh` builds it by name before it runs the
+# policy-boundary scenario.
+[[lean_exe]]
+name = "jetstream-dlq-policy-boundary-contract"
+root = "JetStreamDlqPolicyBoundaryContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]

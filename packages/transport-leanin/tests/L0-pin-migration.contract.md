@@ -724,13 +724,13 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   folded_contains AGENTS.md 'M2–M5 retain their selector accounting'
   grep -qF 'Tls.Handshake' AGENTS.md
   grep -q 'ws23' AGENTS.md && grep -q 'ws24' AGENTS.md && grep -q 'ws25' AGENTS.md
-  grep -qF '605' AGENTS.md
+  grep -qF '644' AGENTS.md
   folded_contains README.md 'M2–M5 retain their selector accounting'
   grep -qF '`failure` 25' README.md
   for t in '`ar` 6' '`ha` 5' '`hc` 2' '`hb` 3' '`hw` 4' '`hf` 5' '`hq` 4' '`hd` 3' '`ec` 4'; do grep -qF "$t" README.md; done
   grep -q 'ws23' README.md && grep -q 'ws24' README.md && grep -q 'ws25' README.md
   grep -qF 'Tls.Handshake' README.md
-  grep -qF '272' README.md
+  grep -qF '311' README.md
   grep -qF 'Tls.Handshake' packages/README.md
   grep -qF '(with M2–M5 retained)' packages/README.md
   grep -qF 'Tls.Handshake' packages/transport-leanin/README.md
@@ -750,17 +750,30 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   folded_contains code_map/boundaries.md '(selector counts are PASS rows, relations plus the result row)'
 
   for f in AGENTS.md README.md packages/README.md code_map/overview.md docs/architecture.md; do
-    grep -qF 'scripts/check.sh:85-136,314-345' "$f"
+    grep -qF 'scripts/check.sh:86-137,335-367' "$f"
+    if grep -qF 'scripts/check.sh:85-136,324-351' "$f"; then exit 1; fi
+    if grep -qF 'scripts/check.sh:86-137,325-357' "$f"; then exit 1; fi
+    if grep -qF 'scripts/check.sh:85-136,314-345' "$f"; then exit 1; fi
     if grep -qF 'scripts/check.sh:79-130,307-330' "$f"; then exit 1; fi
   done
-  grep -qF 'scripts/check.sh:186-312' code_map/overview.md
+  grep -qF 'scripts/check.sh:187-333' code_map/overview.md
+  if grep -qF 'scripts/check.sh:186-322' code_map/overview.md; then exit 1; fi
+  if grep -qF 'scripts/check.sh:187-323' code_map/overview.md; then exit 1; fi
+  if grep -qF 'scripts/check.sh:186-312' code_map/overview.md; then exit 1; fi
   if grep -qF 'scripts/check.sh:179-305' code_map/overview.md; then exit 1; fi
-  grep -qF 'scripts/check.sh:212-236' examples/jetstream-object/README.md
-  grep -qF 'scripts/check.sh:186-210' examples/jetstream-object/README.md
+  grep -qF 'scripts/check.sh:215-241' examples/jetstream-object/README.md
+  grep -qF 'scripts/check.sh:187-213' examples/jetstream-object/README.md
+  if grep -qF 'scripts/check.sh:212-236' examples/jetstream-object/README.md; then exit 1; fi
+  if grep -qF 'scripts/check.sh:186-210' examples/jetstream-object/README.md; then exit 1; fi
   if grep -qF 'scripts/check.sh:205-229' examples/jetstream-object/README.md; then exit 1; fi
   if grep -qF 'scripts/check.sh:179-203' examples/jetstream-object/README.md; then exit 1; fi
   for f in code_map/boundaries.md code_map/modules.md packages/transport-leanin/README.md; do
-    grep -qF 'scripts/check.sh:334' "$f"
+    grep -qF 'scripts/check.sh:94' "$f"
+    if grep -qF 'scripts/check.sh:93' "$f"; then exit 1; fi
+    grep -qF 'scripts/check.sh:355' "$f"
+    if grep -qF 'scripts/check.sh:344' "$f"; then exit 1; fi
+    if grep -qF 'scripts/check.sh:345' "$f"; then exit 1; fi
+    if grep -qF 'scripts/check.sh:334' "$f"; then exit 1; fi
     if grep -qF 'scripts/check.sh:331' "$f"; then exit 1; fi
   done
 
@@ -830,10 +843,10 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   `sha256-oKPMT2TZASCy22XdjVZKJT50BmMJaFegE943k+SwqGA=`/`1798128037`) and
   `sc-tls-lean-v09`; the retained selector accounting holds: `AGENTS.md` keeps
   `Tls.Handshake`, `M2–M5 retain their selector accounting`, the focused
-  `ws23`/`ws24`/`ws25` selectors and the `605` check count; `README.md` keeps
+  `ws23`/`ws24`/`ws25` selectors and the `644` check count; `README.md` keeps
   `M2–M5 retain their selector accounting`, `` `failure` 25 ``, the dispatch
   counts `ar` 6 / `ha` 5 / `hc` 2 / `hb` 3 / `hw` 4 / `hf` 5 / `hq` 4 / `hd` 3
-  / `ec` 4, `ws23`/`ws24`/`ws25`, `Tls.Handshake` and the `272` figure;
+  / `ec` 4, `ws23`/`ws24`/`ws25`, `Tls.Handshake` and the `311` figure;
   `packages/README.md` keeps `Tls.Handshake` and `(with M2–M5 retained)`;
   `packages/transport-leanin/README.md` keeps `public import Tls.Server`,
   `M2–M5 remain unchanged` and its W3/adapter tokens; `docs/architecture.md`
@@ -842,14 +855,21 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   `openMailbox` and `RetainedBuffer` tokens; the line-range reconciliation
   assertions hold: `AGENTS.md`, `README.md`, `packages/README.md`,
   `code_map/overview.md` and `docs/architecture.md` carry
-  `scripts/check.sh:85-136,314-345` and not `scripts/check.sh:79-130,307-330`;
-  `code_map/overview.md` carries `scripts/check.sh:186-312` and not
-  `scripts/check.sh:179-305`; `examples/jetstream-object/README.md` carries
-  `scripts/check.sh:212-236` and `scripts/check.sh:186-210` and not
+  `scripts/check.sh:86-137,335-367` and not `scripts/check.sh:85-136,324-351`,
+  `scripts/check.sh:86-137,325-357`, `scripts/check.sh:85-136,314-345` or
+  `scripts/check.sh:79-130,307-330`;
+  `code_map/overview.md` carries `scripts/check.sh:187-333` and not
+  `scripts/check.sh:186-322`, `scripts/check.sh:187-323`,
+  `scripts/check.sh:186-312` or `scripts/check.sh:179-305`;
+  `examples/jetstream-object/README.md` carries
+  `scripts/check.sh:215-241` and `scripts/check.sh:187-213` and not
+  `scripts/check.sh:212-236`, `scripts/check.sh:186-210`,
   `scripts/check.sh:205-229` or `scripts/check.sh:179-203`;
   `code_map/boundaries.md`, `code_map/modules.md` and
-  `packages/transport-leanin/README.md` carry `scripts/check.sh:334` and not
-  `scripts/check.sh:331` (the `:93` build line remains valid); and the three
+  `packages/transport-leanin/README.md` carry `scripts/check.sh:94` and not
+  `scripts/check.sh:93`, and `scripts/check.sh:355` and not
+  `scripts/check.sh:344`, `scripts/check.sh:345`, `scripts/check.sh:334` or
+  `scripts/check.sh:331` (the `:94` build line remains valid); and the three
   source comments carry no stale literal: `Channel.lean` states `sc_tls` v0.9.0
   in its `over` comment, `Tls.lean` states it drives `sc_tls` v0.9.0 directly,
   and `WebSocket.lean` states `WebSocketLeanin` v0.34.2 in its `over` comment.

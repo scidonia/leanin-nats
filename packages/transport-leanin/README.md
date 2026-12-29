@@ -613,7 +613,7 @@ canonical writer. The pure core module `Nats/Headers/Builder.lean` (exported by
 
 The builder module is pure and performs no IO. The core suite carries 19 header
 checks in `NatsTest/Client/Headers.lean`, five of them for the builder and merge
-surface, inside the 627 registered `nats-test` checks.
+surface, inside the 644 registered `nats-test` checks.
 
 ## The connection, Client and Service handles
 
@@ -1595,7 +1595,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 ```
 
 The driver is built in the package build step (`scripts/check.sh:94`) and its
-`cluster` selector runs in the slow block (`scripts/check.sh:345`,
+`cluster` selector runs in the slow block (`scripts/check.sh:355`,
 sandbox-skipped); the default selector loops are unchanged.
 
 The service driver's selectors are `service`, `machine`, `drain`, `failure`,
@@ -1871,7 +1871,7 @@ deadline, not a LeanIn liveness or composition theorem — awaiting a message is
 bounded only when `Config.heartbeatTimeoutMs` is configured, each received
 message refreshes the monotonic deadline, and an elapsed deadline stops the
 reading loop and the run returns the typed `.stalled` failure
-(`:76-84,98,161-168,816-836`).
+(`:105-113,194-197,232,583-608,648-650`).
 
 No theorem in this repository bridges to a LeanIn axiom or states a LeanIn
 model result, so the core gate is not extended for LeanIn. The core package

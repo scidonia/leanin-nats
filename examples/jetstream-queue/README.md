@@ -77,10 +77,16 @@ Only that direct route is the example's grouped claim. The
 [`JetStreamQueueTransport.lean`](JetStreamQueueTransport.lean)
 (`pushConfigOf`, `pushOps`) and the worker's optional second argument, which
 sets the consumer's `deliver_group`, are implemented but are not independently
-supported or verified by JQ1. Grouped `ack_policy=all` and grouped
-`ack_policy=none` are outside JQ1 and are not runtime-verified. The flow
-runtime is not used by this example: its ordered delivery, flow control and
-drain are outside JQ1, and no grouped behavior is claimed for it.
+supported or verified by JQ1. Grouped non-explicit policies are refused typed
+before transport: the Service binding refuses a grouped `.all`, `.none` or
+`.flowControl` binding as `.invalidConfiguration "a grouped service requires
+explicit acknowledgement"`, and `Push.run` refuses a grouped non-explicit
+consumer as `.handler "invalid Push config: a grouped push consumer requires
+explicit acknowledgement"`; JSB3 pins both with a grouped explicit control and
+no refused subscription. The flow runtime is not used by this example: its
+ordered delivery, flow control and drain are outside JQ1, it inherits Push's
+grouped non-explicit refusal, and no grouped behavior is claimed for it beyond
+that refusal.
 
 ## The transport mapping
 

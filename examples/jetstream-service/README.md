@@ -96,7 +96,7 @@ window unset. This consumer names no queue group and configures no window, so
 the binding subscribes to the delivery subject with no queue group and no cap
 on concurrent handlers. A consumer that named a queue group would be
 subscribed as that group, and a mode that set a window would hold at most that
-many handler invocations and publish the explicit acknowledgements in delivery
+many handler invocations and publish every settlement in consumer-delivery
 order; the example's own consumer and mode set neither.
 
 The binding adds no delivery engine of its own: it forwards the delivery
@@ -125,12 +125,25 @@ is that delivery acknowledged. The retry is the consumer's redelivery of an
 unsettled message: the work payload has no retry field, and the push server
 takes only a port and exposes no failure or retry switch.
 
-The binding promises a settlement only under the explicit acknowledgement both
-consumers use: `.ack` publishes `+ACK`, a handler that raises is settled `-NAK`
-by the runtime, a refused result settles `-NAK`, `.term` publishes `+TERM` (a
-delivery that is not work is settled this way), and `.working` is passed
-through as `+WPI` without being promised. Another acknowledgement policy is
-forwarded to the runtime rather than rewritten.
+The binding promises a settlement under explicit acknowledgement, which both
+example consumers use, and under an ungrouped push `.all` binding with
+`maxAckPending := none`: `.ack` publishes `+ACK`, a handler that raises or a
+refused result settles `-NAK`, `.term` publishes `+TERM` (a delivery that is
+not work is settled this way), and `.working` publishes `+WPI` on the delivery's
+exact raw reply after the handler and after any answered result as a
+nonterminal settlement whose redelivery reaches the handler again. Under push
+`.all`, `.working` and `.nak` keep a sequence nonterminal in the completion
+frontier and withhold later cumulative acknowledgements until a redelivery
+decides terminally, while `.term` drains them; a finite push window publishes
+every settlement in consumer-delivery order. An ungrouped push `.none` binding
+with `maxAckPending := none` is dispatch-only, and a handler asking for
+`.working` there returns `.error (.unsupportedOutcome .working)` before any
+result or settlement publication. The binding refuses grouped non-explicit
+policies, `.flowControl` push, a `.none` or `.all` push binding with a finite
+`maxAckPending`, and a non-explicit pull binding before any transport call; a
+grouped explicit binding remains supported. A raw `Msg.reply` publication or
+`AckKind.inProgress` remains the escape hatch where the binding refuses and is
+not library-managed there.
 
 ## The pull service
 
@@ -248,7 +261,7 @@ named is no longer subscribed.
 `scripts/test.sh` runs one scenario without a broker of your own: it builds the
 package, starts `nats-server` on a kernel-chosen loopback port with JetStream
 enabled and a temporary store directory, runs the selected driver, and removes
-the broker, its log and the store on exit. JS1, JS2, JS3, JS5, JSB1 and JSB2 run
+the broker, its log and the store on exit. JS1, JS2, JS3, JS5 and JSB1–JSB6 run
 the broker with its verbose protocol trace enabled and their drivers read
 publications, deliveries and settlements from it, so an acknowledgement is
 checked as a complete body. JS5 additionally runs its broker with
@@ -272,7 +285,7 @@ nix develop -c bash examples/jetstream-service/scripts/test.sh JS4
 nix develop -c bash examples/jetstream-service/scripts/test.sh JS5
 ```
 
-No argument is `JS1`; the selector is one of `JS1`–`JS5`, `JSB1` or `JSB2`, and
+No argument is `JS1`; the selector is one of `JS1`–`JS5` or `JSB1`–`JSB6`, and
 anything else exits `2`. A passing run prints the broker's version line and one
 `PASS` line naming the scenario, and exits `0`; a completed scenario whose
 contract assertion fails prints `FAIL` with the observed values and exits `1`. A
@@ -288,21 +301,29 @@ port, or a missing driver — exits nonzero without that summary.
 | JS5, domain API prefix | a bridge and setup helpers configured with `$JS.JS5DOM.API` ensure `SERVICE` and both durable consumers under configured `STREAM.INFO`/`STREAM.CREATE`/`CONSUMER.INFO`/`CONSUMER.CREATE` subjects; the push binding subscribes the unchanged `service.deliver.push`, answers on the payload inbox and settles on the delivery's exact raw reply; the pull binding's `CONSUMER.MSG.NEXT.SERVICE.pull-worker` request is traced under `$JS.JS5DOM.API.` and mapped to `$JS.API...`, and both bindings settle `+ACK` after the result; a same-run default-prefix control fetches `$JS.API.CONSUMER.MSG.NEXT.SERVICE.pull-worker` with an equal request body; data and delivery subjects stay unprefixed and acknowledgement parsing binds only stream, consumer and positive sequence with no domain-token form claim |
 | JSB1, binding order | for each answered delivery, push and pull alike, exactly one result arrives on the inbox its payload named, before exactly one `+ACK` on that delivery's raw reply on the service connection; the `.settle .term` item receives exactly one `+TERM` and no result; and both runs end `.ok .closed` |
 | JSB2, grouped and bounded push | the grouped consumer's traced `SUB` carries its queue group and six deliveries settle once each; the ungrouped consumer's `SUB` carries no group and its slow-handler burst peaks at exactly the configured two concurrent handlers |
+| JSB3, grouped non-explicit refusal | for `.all`, `.none` and `.flowControl`, `Service.run` and direct `Push.run` return the exact typed refusal before any transport call, the refused subject has no traced `SUB`, and the handler is never invoked; a grouped explicit control's `SUB` carries its group and its delivery settles `+ACK` on its exact raw reply |
+| JSB4, ungrouped push `none` | a Service push `.none` run and a direct `Push.run` `.none` run invoke the handler once with no settlement publication and end cleanly, while an explicit push control's delivery receives `+ACK` on its raw reply; push `.none` with a finite `maxAckPending` is refused by both routes with no `SUB`, and Service pull `.none` is refused before any `$JS.API.CONSUMER.MSG.NEXT` fetch while an explicit pull control fetches batch 1 and settles `+ACK` |
+| JSB5, ungrouped push `all` | a finite-window push `.all` phase holds the first handler while the second returns `.ack`; the trace shows the first delivery's `+ACK` before the second and the consumer's acknowledgement floor at the higher sequence; Service `.flowControl`, Service and Push `.all` with finite `maxAckPending`, Push `.flowControl` with finite `maxAckPending`, and Service pull `.all`/`.flowControl` all return the exact refusal with no `SUB` or fetch, beside explicit push and pull controls |
+| JSB6, working settlements | explicit push, push `.all` and explicit pull `.working` publishes exactly one `+WPI` and no `+ACK` on the first raw reply, the redelivery of the same stream sequence reaches the handler and settles `+ACK`, a bounded window places the first work's `+WPI` before the later `+ACK`, and push `.all` withholds the later cumulative `+ACK` until the working sequence settles; push `.none` refuses `.working` through both `.settle` and `.answer` as `.unsupportedOutcome .working` with one handler invocation, no result publication and no settlement |
 
 ### The binding scenarios
 
-JSB1 and JSB2 are library-caller scenarios rather than command-line server
-scenarios: each driver binds a `Nats.JetStream.Service` value itself and runs it
-against the harness broker. Both drivers import the binding module, which no
-default target builds, so each is a non-default `lean_exe` target in
-`lakefile.toml`; the harness builds `jetstream-service-binding-contract` or
-`jetstream-service-push-window-contract` by name and runs that built executable
-instead of the driver source. Both drivers parse the broker's trace, so their
-broker runs with `-DV`, which adds the trace and changes no broker behaviour:
+JSB1–JSB6 are library-caller scenarios rather than command-line server
+scenarios: each driver binds a `Nats.JetStream.Service` value itself (JSB3–JSB5
+also invoke `Runtime.Push` directly) and runs it against the harness broker. All
+six drivers import the binding module, which no default target builds, so each
+is a non-default `lean_exe` target in `lakefile.toml`; the harness builds the
+selected executable by name and runs that built executable instead of the driver
+source. All six parse the broker's trace, so their broker runs with `-DV`, which
+adds the trace and changes no broker behaviour:
 
 ```bash
 nix develop -c bash examples/jetstream-service/scripts/test.sh JSB1
 nix develop -c bash examples/jetstream-service/scripts/test.sh JSB2
+nix develop -c bash examples/jetstream-service/scripts/test.sh JSB3
+nix develop -c bash examples/jetstream-service/scripts/test.sh JSB4
+nix develop -c bash examples/jetstream-service/scripts/test.sh JSB5
+nix develop -c bash examples/jetstream-service/scripts/test.sh JSB6
 ```
 
 JSB1 checks the binding's result-before-`+ACK` order for a push delivery and a
@@ -311,9 +332,13 @@ named inbox, and each run's `.ok .closed` end. JSB2 checks two push phases
 through the example's own `pushOps`: a grouped consumer's traced `SUB` carries
 its queue group with six deliveries settled once each, and an ungrouped
 consumer bound with a window of two peaks at exactly two concurrent handler
-invocations. Neither selector is registered in the workspace gate yet —
-`scripts/check.sh` runs only JS1–JS5 — so a focused run is how they are
-exercised.
+invocations. JSB3 pins the grouped non-explicit refusals and the grouped
+explicit control; JSB4 pins ungrouped push `.none` dispatch-only behavior, the
+finite-`maxAckPending` push refusals and the pull `.none` refusal; JSB5 pins the
+ungrouped push `.all` cumulative order and the unsafe-policy refusals; and JSB6
+pins `.working` exposure, redelivery, order and the push `.none` refusal. JSB1
+and JSB2 are focused selectors outside the workspace gate; JSB3–JSB6 are
+registered gate steps in `scripts/check.sh` alongside JS1–JS5.
 
 ## Scope of the broker evidence
 
@@ -321,7 +346,7 @@ The runtime loops' own evidence is separate: `NatsTest/JetStream/RuntimePush.lea
 `RuntimeFlow.lean` and `RuntimePull.lean` drive scripted fake operations and a
 check-supplied clock. They exercise selected loop paths but do not prove generic
 runtime IO completion or settlement, a broker acknowledgement or a delivery
-guarantee. JS1–JS5 and JSB1–JSB2 remain separate `nats-server` v2.15.3 broker
+guarantee. JS1–JS5 and JSB1–JSB6 remain separate `nats-server` v2.15.3 broker
 observations. JS5's domain-configured server also accepts `$JS.API` on its
 default account, so the contract binds the configured connections' traced
 `$JS.JS5DOM.API...` setup and fetch subjects and pairs them with a same-run
@@ -333,7 +358,7 @@ route; JS1–JS3 exercise its `submit` path through `JetStreamServiceCaller` und
 this service's local `nats-server` v2.15.3 scenarios — service-composition
 coverage, not a dedicated adapter-package broker contract.
 
-The seven scenarios' broker evidence is limited to a local `nats-server` v2.15.3
+The eleven scenarios' broker evidence is limited to a local `nats-server` v2.15.3
 started with JetStream enabled, one replica, a loopback listener and a temporary
 store directory; JS5 runs with `jetstream { domain: JS5DOM }` and `-DV`, and JS4
 additionally ends that broker with `SIGKILL` while the pull
@@ -362,7 +387,7 @@ redelivery, breach, or hang rates are measured.
   selects, and the settlement bodies they publish.
 - `JetStreamServiceCaller.lean` for the submit, the two answers it requires and
   the inbox it holds.
-- `examples/jetstream-service/tests/` for the six scenarios described above.
+- `examples/jetstream-service/tests/` for the eleven scenarios described above.
 - `Nats/JetStream/Runtime/Push.lean` and `Nats/JetStream/Runtime/Pull.lean` for
   the unbounded and bounded push dispatch and the completion-paced pull loop,
   and `Nats/JetStream/Submit.lean` with

@@ -38,7 +38,16 @@
   A handler the check holds on a latch runs beside the reading loop, and the
   run's own record marks a settlement published while its delivery, or an
   earlier one, had not decided, so the withholding is observed rather than
-  inferred from timing.
+  inferred from timing.  A grouped consumer whose acknowledgement policy is not
+  `.explicit` is refused before subscribing as the exact handler configuration
+  failure, with no subscription, flush, read, handler or settlement.  An
+  ungrouped `.none` consumer that declares a finite `maxAckPending`, and an
+  ungrouped `.all` or `.flowControl` consumer that declares a finite
+  `maxAckPending`, are refused the same way before any transport call, while a
+  valid `.none` consumer dispatches without taking or settling.  A bounded
+  `.all` run holds an earlier handler while a later handler completes, observes
+  the later acknowledgement withheld, and publishes both in consumer-delivery
+  order once the earlier handler accepts.
 -/
 import Nats.JetStream.Runtime.Push
 import NatsTest.Harness
@@ -1492,11 +1501,253 @@ def flowControlSettlesLikeAll : IO Result := do
     let retried ← retryRun .flowControl
     pure [refused, missing, withheld, retried]
 
+/-- The configuration for a grouped consumer with `ackPolicy`, over the
+controlled delivery subject. -/
+private def groupedConfig (ackPolicy : AckPolicy) : Push.Config :=
+  { delivery :=
+      { ackPolicy := ackPolicy
+        ackWait := 30
+        maxDeliver := some 3
+        maxAckPending := none }
+    subject := deliverySubject
+    deliverGroup := some "workers" }
+
+/-- Run one grouped consumer whose acknowledgement policy is not `.explicit`.
+
+The operations record a subscription, flush, read or settlement in the effect
+log, and the handler records an invocation.  A run must report the exact
+handler configuration failure with an empty effect log and no handler call, so
+no transport operation and no settlement happened. -/
+private def groupedRefusalRun (ackPolicy : AckPolicy) : IO Observation := do
+  let client ← IO.mkRef ([] : List Effect)
+  let handled ← IO.mkRef ([] : List (Nats.Msg × Option AckAddress))
+  let ops : Push.Ops RecordingClient ScriptedSubscription String :=
+    { scriptedOps (.ok ()) (.ok ()) with
+      settle := fun client reply settlement => do
+        client.modify (fun effects => effects ++ [.settle reply settlement])
+        pure (.ok ()) }
+  let outcome ←
+    Push.run ops client (groupedConfig ackPolicy) (recordingHandler client handled)
+  let effects ← client.get
+  let pairs ← handled.get
+  let expected : Push.Failure String :=
+    .handler
+      "invalid Push config: a grouped push consumer requires explicit acknowledgement"
+  let reported : Bool :=
+    match outcome with
+    | .error failure => failure == expected
+    | .ok () => false
+  pure
+    { ok := effects.isEmpty && pairs.isEmpty && reported
+      detail :=
+        s!"effects {repr effects}, handled {repr pairs}, outcome {repr outcome}" }
+
+/-- A grouped push consumer whose acknowledgement policy is `.all`, `.none` or
+`.flowControl` is refused before subscribing as the exact handler
+configuration failure, with no subscription, flush, read, handler or
+settlement. -/
+def refusesGroupedNonExplicit : IO Result := do
+  let name :=
+    "a grouped push consumer with a non-explicit acknowledgement policy is \
+     refused before any transport call"
+  attempt name do
+    let all ← groupedRefusalRun .all
+    let none ← groupedRefusalRun .none
+    let flowControl ← groupedRefusalRun .flowControl
+    pure [all, none, flowControl]
+
+/-- The configuration for an ungrouped consumer with `ackPolicy` and
+`maxAckPending`, over the controlled delivery subject. -/
+private def pendingConfig (ackPolicy : AckPolicy) (maxAckPending : Option Nat) :
+    Push.Config :=
+  { delivery :=
+      { ackPolicy := ackPolicy
+        ackWait := 30
+        maxDeliver := some 3
+        maxAckPending := maxAckPending }
+    subject := deliverySubject }
+
+/-- Run an ungrouped `.none` consumer that declares a finite `maxAckPending`.
+
+The operations record a subscription, flush, read or settlement in the effect
+log, and the handler records an invocation.  A run must report the exact
+handler configuration failure with an empty effect log and no handler call, so
+no transport operation and no settlement happened. -/
+private def noneMaxAckPendingRefusalRun : IO Observation := do
+  let client ← IO.mkRef ([] : List Effect)
+  let handled ← IO.mkRef ([] : List (Nats.Msg × Option AckAddress))
+  let outcome ←
+    Push.run (scriptedOps (.ok ()) (.ok ())) client
+      (pendingConfig .none (some 10)) (recordingHandler client handled)
+  let effects ← client.get
+  let pairs ← handled.get
+  let expected : Push.Failure String :=
+    .handler "invalid Push config: ack_policy none cannot declare maxAckPending"
+  let reported : Bool :=
+    match outcome with
+    | .error failure => failure == expected
+    | .ok () => false
+  pure
+    { ok := effects.isEmpty && pairs.isEmpty && reported
+      detail :=
+        s!"effects {repr effects}, handled {repr pairs}, outcome {repr outcome}" }
+
+/-- An ungrouped push consumer whose acknowledgement policy is `.none` and
+whose `maxAckPending` is finite is refused before any transport call as the
+exact handler configuration failure, with no subscription, flush, read, handler
+or settlement. -/
+def refusesNoneWithMaxAckPending : IO Result := do
+  let name :=
+    "an ungrouped none push consumer that declares maxAckPending is refused \
+     before any transport call"
+  attempt name do
+    pure [← noneMaxAckPendingRefusalRun]
+
+/-- Run an ungrouped cumulative-policy consumer that declares a finite
+`maxAckPending`.
+
+The operations record a subscription, flush, read or settlement in the effect
+log, and the handler records an invocation.  A run must report the exact
+handler configuration failure with an empty effect log and no handler call, so
+no transport operation and no settlement happened. -/
+private def cumulativeMaxAckPendingRefusalRun (ackPolicy : AckPolicy) :
+    IO Observation := do
+  let client ← IO.mkRef ([] : List Effect)
+  let handled ← IO.mkRef ([] : List (Nats.Msg × Option AckAddress))
+  let outcome ←
+    Push.run (scriptedOps (.ok ()) (.ok ())) client
+      (pendingConfig ackPolicy (some 10)) (recordingHandler client handled)
+  let effects ← client.get
+  let pairs ← handled.get
+  let expected : Push.Failure String :=
+    .handler
+      "invalid Push config: a cumulative acknowledgement policy requires maxAckPending none"
+  let reported : Bool :=
+    match outcome with
+    | .error failure => failure == expected
+    | .ok () => false
+  pure
+    { ok := effects.isEmpty && pairs.isEmpty && reported
+      detail :=
+        s!"effects {repr effects}, handled {repr pairs}, outcome {repr outcome}" }
+
+/-- An ungrouped push consumer whose acknowledgement policy is `.all` or
+`.flowControl` and whose `maxAckPending` is finite is refused before any
+transport call as the exact handler configuration failure, with no
+subscription, flush, read, handler or settlement. -/
+def refusesCumulativeWithMaxAckPending : IO Result := do
+  let name :=
+    "an ungrouped cumulative push consumer that declares maxAckPending is \
+     refused before any transport call"
+  attempt name do
+    let all ← cumulativeMaxAckPendingRefusalRun .all
+    let flowControl ← cumulativeMaxAckPendingRefusalRun .flowControl
+    pure [all, flowControl]
+
+/-- Under `.all` with a finite window, a later delivery's acknowledgement is
+withheld while an earlier handler is still running, even though the later
+handler completes first, and both acknowledgements publish in
+consumer-delivery order once the earlier handler accepts.
+
+The window is two so the later handler runs while the earlier one is held; a
+runtime that merely serialized dispatch would let the later handler start only
+after the earlier decision and would not exercise the ordered publication
+queue.  The record marks a settlement premature when it arrives above a held
+earlier consumer sequence, and a fresh control script sets that same hold and
+publishes the later acknowledgement so the detector is shown firing. -/
+private def boundedCumulativeOrderingRun : IO Observation := do
+  let earlier := scriptedAddress 1 7 1
+  let later := scriptedAddress 1 9 2
+  let earlierMessage := addressedMessage earlier "orders.created:7"
+  let laterMessage := addressedMessage later "orders.created:9"
+  let earlierReply := acknowledgementSubject earlier
+  let laterReply := acknowledgementSubject later
+  let script ← newScript [earlierMessage, laterMessage]
+  let release ← Std.CloseableChannel.Sync.new (α := Unit)
+  let earlierHeldSignal ← Std.CloseableChannel.Sync.new (α := Unit)
+  let laterRanSignal ← Std.CloseableChannel.Sync.new (α := Unit)
+  let laterRanWhileHeld ← IO.mkRef false
+  let earlierSeen ← newSeen
+  let laterSeen ← newSeen
+  let handler : Nats.Msg → Option AckAddress → IO Push.Outcome :=
+    fun message address => do
+      if message == earlierMessage then
+        earlierSeen.set (some (message, address))
+        script.heldConsumerSeq.set (some earlier.consumerSeq)
+        let _ ← Std.CloseableChannel.Sync.trySend earlierHeldSignal ()
+        awaitRelease release gateDeadlineMs
+        script.heldConsumerSeq.set none
+      else do
+        laterSeen.set (some (message, address))
+        let _ ← awaitSignal earlierHeldSignal eventDeadlineMs
+        laterRanWhileHeld.set
+          ((← script.heldConsumerSeq.get) == some earlier.consumerSeq)
+        let _ ← Std.CloseableChannel.Sync.trySend laterRanSignal ()
+      pure .ack
+  let config : Push.Config := { configWith .all with maxInFlight := some 2 }
+  let task ← start script config handler
+  let laterRan ← awaitSignal laterRanSignal eventDeadlineMs
+  let ranWhileHeld ← laterRanWhileHeld.get
+  let earlierStillHeld :=
+    (← script.heldConsumerSeq.get) == some earlier.consumerSeq
+  sleepMillis withholdWindowMs
+  let premature ← script.premature.get
+  let settlementsWhileHeld ← script.settlements.get
+  let _ ← Std.CloseableChannel.Sync.trySend release ()
+  let outcome? ← awaitRun task
+  let settlements ← script.settlements.get
+  let earlierPair ← seenPair earlierSeen
+  let laterPair ← seenPair laterSeen
+  let ordered :=
+    settlements ==
+      [ (earlierReply, Delivery.Settlement.ack)
+      , (laterReply, Delivery.Settlement.ack) ]
+  let controlScript ← newScript []
+  controlScript.heldConsumerSeq.set (some earlier.consumerSeq)
+  let _ ←
+    (scriptOps controlScript).settle () laterReply Delivery.Settlement.ack
+  let controlPremature ← controlScript.premature.get
+  controlScript.heldConsumerSeq.set none
+  let detectorFires :=
+    controlPremature == [(laterReply, Delivery.Settlement.ack)]
+  let completedRun :=
+    match outcome? with
+    | some (.ok ()) => true
+    | _ => false
+  pure
+    { ok :=
+        laterRan && ranWhileHeld && earlierStillHeld &&
+          premature.isEmpty && settlementsWhileHeld.isEmpty && ordered &&
+          detectorFires &&
+          earlierPair == some (earlierMessage, some earlier) &&
+          laterPair == some (laterMessage, some later) && completedRun
+      detail :=
+        s!"later handler ran while earlier held {ranWhileHeld}, later ran \
+           {laterRan}, earlier still held {earlierStillHeld}, premature \
+           {repr premature}, settlements while held \
+           {repr settlementsWhileHeld}, settlements {repr settlements}, \
+           detector recorded {repr controlPremature}, outcome \
+           {repr outcome?}" }
+
+/-- Under `.all` with a finite window, a later acknowledgement is withheld
+behind an earlier unfinished delivery and both publish in consumer-delivery
+order. -/
+def boundedCumulativeWithholdsLaterAck : IO Result := do
+  let name :=
+    "under a finite window, a cumulative later acknowledgement is withheld \
+     behind an earlier unfinished delivery and publishes in consumer-delivery \
+     order"
+  attempt name do
+    let bounded ← boundedCumulativeOrderingRun
+    pure [bounded]
+
 /-- Every check of the push runtime: its subscription and interest flush, the
 settlement each handler outcome publishes at the time it was decided, the
-failures a delivery without an address and a refused settlement report, and the
+failures a delivery without an address and a refused settlement report, the
 acknowledgement-policy semantics that decide when a settlement may be
-published. -/
+published, the bounded-window cumulative publication order, and the grouped
+non-explicit, none/maxAckPending and cumulative/maxAckPending configuration
+refusals. -/
 def run : IO (List Result) := do
   let subscription ← subscribesFlushesAndDispatches
   let settlement ← acknowledgesAfterHandler
@@ -1508,9 +1759,14 @@ def run : IO (List Result) := do
   let cumulative ← cumulativeAcknowledgementWithholdsLaterAck
   let retry ← retriedDeliveryPrecedesLaterAck
   let flowControl ← flowControlSettlesLikeAll
+  let groupedRefusal ← refusesGroupedNonExplicit
+  let nonePendingRefusal ← refusesNoneWithMaxAckPending
+  let cumulativePendingRefusal ← refusesCumulativeWithMaxAckPending
+  let boundedCumulative ← boundedCumulativeWithholdsLaterAck
   let results : List Result :=
     [ subscription, settlement, negative, refusal, exception, redelivery
-    , dispatchOnly, cumulative, retry, flowControl ]
+    , dispatchOnly, cumulative, retry, flowControl, groupedRefusal
+    , nonePendingRefusal, cumulativePendingRefusal, boundedCumulative ]
   return results
 
 end NatsTest.JetStream.RuntimePush

@@ -29,14 +29,17 @@ control, and the untouched-prefix control — and its two fake-`Broker` cases �
 unsupported-response refusal and listed-prefix control), the administration
 example's build and fourteen contracts (AD1–AD14, including the
 domain-configured AD13 and the static explicit-accounts mapped/imported prefix
-AD14), the service example's build and
-five live scenarios
-(JS1 push completion and acknowledgement, JS2 pull bounded window, JS3
-failed-handler redelivery, JS4 pull failure exit, JS5 domain-configured service
-setup and push/pull fetch route), the queue, push-window,
-service-micro and dead-letter examples' builds, and their thirteen live steps —
-JQ1; PW1 and PW1-CAP; SM1–SM7; and JDP1–JDP3, whose selectors are `duplicate`,
-`dead-letter` and `eviction`. `nix flake check` sets `NATS_LEAN_SANDBOX=1`, so
+AD14), the service example's build and nine live scenarios (JS1 push completion
+and acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4
+pull failure exit, JS5 domain-configured service setup and push/pull fetch
+route, JSB3 grouped non-explicit refusals, JSB4 ungrouped push `.none` dispatch
+and pull `.none` refusal, JSB5 ungrouped push `.all` cumulative order and
+refusals, JSB6 `.working` exposure and refusal), the queue, push-window,
+service-micro and dead-letter examples' builds, and their fourteen live steps —
+JQ1; PW1 and PW1-CAP; SM1–SM7; and JDP1–JDP4, whose selectors are `duplicate`,
+`dead-letter`, `eviction` and `policy-boundary`; JSB1 and JSB2 remain focused
+library-caller scenarios, not gate steps. `nix flake check` sets
+`NATS_LEAN_SANDBOX=1`, so
 its sandboxed run performs the gate's explicit build steps and the pure checks,
 and prints `skipped` for each live step; a live step whose script builds its
 example is skipped whole, and the workspace gate runs those steps. The
@@ -243,7 +246,7 @@ into. When a package adds a dependency, that dependency belongs in the flake's
 check inputs and in that package's manifest, never in the core.
 
 `packages/transport-leanin` runs in that gate: `scripts/check.sh` builds its six contract drivers and runs a partial selector
-list (full list: `scripts/check.sh:86-137,325-357`); its TLS and `wss://`
+list (full list: `scripts/check.sh:86-137,335-367`); its TLS and `wss://`
 selectors (including `tls-mtls`, `tls-server-name`, `tls-insecure-refused`,
 `tls-facts`, `tls-reload`, `wss-server-name`, `wss-mtls`, `tls-required`,
 `connection-tls-facts`, `client-tls-config` and `client-wss-config`), the client
@@ -359,9 +362,10 @@ says which instrument produced it.
   and a transport would carry out.
 - `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure checks,
   flow contract and live script, the echo and JetStream example builds and their
-  contract steps — including the service example's JS1–JS5 and the queue,
-  push-window, service-micro and dead-letter examples' JQ1, PW1/PW1-CAP, SM1–SM7
-  and JDP1–JDP3 — are run by `scripts/check.sh`, as is the `leanin-nats-transport`
+  contract steps — including the service example's JS1–JS5 and JSB3–JSB6 and the
+  queue, push-window, service-micro and dead-letter examples' JQ1, PW1/PW1-CAP,
+  SM1–SM7 and JDP1–JDP4 — are run by `scripts/check.sh`, as is the
+  `leanin-nats-transport`
   package: its six contract drivers are explicit in the script rather than
   derived, and its plain TCP/WebSocket channel and client selectors, fetch run,
   service selectors, dispatch selectors (`ar`, `ha`, `hc`, `hb`, `hw`, `hf`,
@@ -426,8 +430,9 @@ says which instrument produced it.
   `nats-test`. `scripts/check.sh` runs the core suite, the auth package checks,
   the auth-nkey pure checks, flow contract and live script, the echo and
   JetStream echo builds and the JetStream examples' contract steps (the service
-  example's build and JS1–JS5, and the queue, push-window, service-micro and
-  dead-letter examples' builds and JQ1, PW1/PW1-CAP, SM1–SM7 and JDP1–JDP3), and
+  example's build and JS1–JS5 and JSB3–JSB6, and the queue, push-window,
+  service-micro and dead-letter examples' builds and JQ1, PW1/PW1-CAP, SM1–SM7
+  and JDP1–JDP4), and
   the LeanIn package's explicit contract drivers and default selectors; LeanIn's
   channel and client TLS/`wss://` selectors (including the mTLS, server-name,
   insecure-refusal, facts, reload, `tls_required` and TLS/WSS configuration
@@ -452,7 +457,7 @@ says which instrument produced it.
   explicit accounts only (no operator-plane/JWT/resolver management), and
   observed domain ACK replies parsed as the 9-token v1 form so no domain-token
   ACK shape is claimed.
-- The core suite has 627 checks, including the 19 header checks
+- The core suite has 644 checks, including the 19 header checks
   (`NatsTest/Client/Headers.lean`) covering `HeaderBlock.fromPairs`, the
   exact-byte merge helpers and canonical encoding. The transport package's
   `connection-handle`, `client-handle` and `service-handle` selectors run in
