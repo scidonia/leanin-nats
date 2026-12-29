@@ -32,6 +32,7 @@
 set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../../scripts/lib/broker-harness.sh"
 cd "$package"
 
 selector="${1:-}"
@@ -84,27 +85,10 @@ broker_pid=""
 responder_pid=""
 
 cleanup() {
-  if [[ -n "$responder_pid" ]] && kill -0 "$responder_pid" 2>/dev/null; then
-    kill "$responder_pid" 2>/dev/null || true
-    for _ in {1..50}; do
-      kill -0 "$responder_pid" 2>/dev/null || break
-      sleep 0.1
-    done
-    kill -KILL "$responder_pid" 2>/dev/null || true
-    wait "$responder_pid" 2>/dev/null || true
-  fi
-  if [[ -n "$broker_pid" ]] && kill -0 "$broker_pid" 2>/dev/null; then
-    kill "$broker_pid" 2>/dev/null || true
-    for _ in {1..50}; do
-      kill -0 "$broker_pid" 2>/dev/null || break
-      sleep 0.1
-    done
-    kill -KILL "$broker_pid" 2>/dev/null || true
-    wait "$broker_pid" 2>/dev/null || true
-  fi
+  harness_stop_children
   rm -rf "$tmp"
 }
-trap cleanup EXIT INT TERM
+harness_trap cleanup
 
 lake build
 
@@ -112,58 +96,18 @@ port=""
 driver_env=()
 if (( live )); then
   echo "== $(nats-server --version)"
-  nats-server -a 127.0.0.1 -p -1 > "$tmp/broker.log" 2>&1 &
-  broker_pid=$!
+  harness_start_nats "$tmp/broker.log"
+  broker_pid="$HARNESS_NATS_PID"
 
   # `-p -1` lets the kernel choose a free port; the broker reports it on its
-  # readiness line, which is what this loop reads.
-  for _ in {1..200}; do
-    if ! kill -0 "$broker_pid" 2>/dev/null; then
-      echo "nats-server exited before it was ready:" >&2
-      cat "$tmp/broker.log" >&2
-      exit 1
-    fi
-    text=""
-    if [[ -f "$tmp/broker.log" ]]; then
-      text="$(< "$tmp/broker.log")"
-    fi
-    if [[ "$text" == *"Server is ready"* ]]; then
-      rest="${text##*Listening for client connections on }"
-      rest="${rest%%$'\n'*}"
-      candidate="${rest##*:}"
-      if [[ "$candidate" =~ ^[0-9]+$ ]]; then
-        port="$candidate"
-        break
-      fi
-    fi
-    sleep 0.05
-  done
-
-  if [[ -z "$port" ]]; then
-    echo "nats-server did not report a client port:" >&2
-    cat "$tmp/broker.log" >&2
-    exit 1
-  fi
+  # readiness line, which the shared harness reads.
+  port="$(harness_await_nats "$broker_pid" "$tmp/broker.log")"
 
   if [[ "$mode" = red ]]; then
     "$MICRO_SERVICE_EXTERNAL_RESPONDER" "$port" > "$tmp/responder.log" 2>&1 &
     responder_pid=$!
-    for _ in {1..200}; do
-      if ! kill -0 "$responder_pid" 2>/dev/null; then
-        echo "the external responder exited before it was ready:" >&2
-        cat "$tmp/responder.log" >&2
-        exit 1
-      fi
-      if [[ -f "$tmp/responder.log" ]] && grep -q "serving" "$tmp/responder.log"; then
-        break
-      fi
-      sleep 0.05
-    done
-    if ! grep -q "serving" "$tmp/responder.log" 2>/dev/null; then
-      echo "the external responder did not report readiness:" >&2
-      cat "$tmp/responder.log" >&2
-      exit 1
-    fi
+    harness_register_child "$responder_pid"
+    harness_await_log "$responder_pid" "$tmp/responder.log" serving "" "the external responder"
     driver_env+=("MICRO_SERVICE_RESPONDER=external")
   fi
 
@@ -184,10 +128,9 @@ lake build "$target"
 
 if [[ "$driver" = escaping ]]; then
   # The escaping check serves its own definition and takes only the broker port.
-  timeout 120 ".lake/build/bin/$target" "$port"
+  harness_run_bounded 120 ".lake/build/bin/$target" "$port"
 elif (( live )); then
-  env "${driver_env[@]}" \
-    timeout 120 ".lake/build/bin/$target" "$selector" "$port"
+  harness_run_bounded 120 env "${driver_env[@]}" ".lake/build/bin/$target" "$selector" "$port"
 else
-  timeout 120 ".lake/build/bin/$target" "$selector"
+  harness_run_bounded 120 ".lake/build/bin/$target" "$selector"
 fi

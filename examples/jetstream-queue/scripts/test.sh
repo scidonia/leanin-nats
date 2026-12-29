@@ -25,6 +25,7 @@ set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 root="$(cd "$package/../.." && pwd)"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../../scripts/lib/broker-harness.sh"
 cd "$package"
 
 selector="${1:-JQ1}"
@@ -41,67 +42,28 @@ esac
 
 echo "== $(nats-server --version)"
 
+lake build "$target"
+
 tmp="$(mktemp -d)"
 mkdir -p "$tmp/grouped-store" "$tmp/control-store"
 grouped_pid=""
 control_pid=""
 
 cleanup() {
-  for pid in "$grouped_pid" "$control_pid"; do
-    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-      kill "$pid" 2>/dev/null || true
-      for _ in {1..50}; do
-        kill -0 "$pid" 2>/dev/null || break
-        sleep 0.1
-      done
-      kill -KILL "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
-    fi
-  done
+  harness_stop_children
   rm -rf "$tmp"
 }
-trap cleanup EXIT INT TERM
+harness_trap cleanup
 
 # `-p -1` lets the kernel choose a free port; the server reports it on its
 # readiness line.  `-DV` adds the protocol trace the driver parses and changes
 # no broker behavior.
-start_broker() { # store-dir log-path
-  nats-server -a 127.0.0.1 -p -1 -js -DV -sd "$1" > "$2" 2>&1 &
-  echo $!
-}
-
-await_broker() { # pid log-path -> client port
-  local pid="$1" log="$2" text rest candidate
-  for _ in {1..200}; do
-    if ! kill -0 "$pid" 2>/dev/null; then
-      echo "nats-server exited before it was ready:" >&2
-      cat "$log" >&2
-      return 1
-    fi
-    text=""
-    if [[ -f "$log" ]]; then
-      text="$(< "$log")"
-    fi
-    if [[ "$text" == *"Server is ready"* ]]; then
-      rest="${text##*Listening for client connections on }"
-      rest="${rest%%$'\n'*}"
-      candidate="${rest##*:}"
-      if [[ "$candidate" =~ ^[0-9]+$ ]]; then
-        echo "$candidate"
-        return 0
-      fi
-    fi
-    sleep 0.05
-  done
-  echo "nats-server did not report a client port:" >&2
-  cat "$log" >&2
-  return 1
-}
-
-grouped_pid="$(start_broker "$tmp/grouped-store" "$tmp/grouped.log")"
-control_pid="$(start_broker "$tmp/control-store" "$tmp/control.log")"
-grouped_port="$(await_broker "$grouped_pid" "$tmp/grouped.log")"
-control_port="$(await_broker "$control_pid" "$tmp/control.log")"
+harness_start_nats "$tmp/grouped.log" -js -DV -sd "$tmp/grouped-store"
+grouped_pid="$HARNESS_NATS_PID"
+harness_start_nats "$tmp/control.log" -js -DV -sd "$tmp/control-store"
+control_pid="$HARNESS_NATS_PID"
+grouped_port="$(harness_await_nats "$grouped_pid" "$tmp/grouped.log")"
+control_port="$(harness_await_nats "$control_pid" "$tmp/control.log")"
 
 if [[ ! -f "$driver" ]]; then
   echo "$driver is absent: the $selector driver is required," >&2
@@ -110,6 +72,5 @@ if [[ ! -f "$driver" ]]; then
   exit 1
 fi
 
-lake build "$target"
-timeout 180 ".lake/build/bin/$target" \
+harness_run_bounded 180 ".lake/build/bin/$target" \
   "$grouped_port" "$tmp/grouped.log" "$control_port" "$tmp/control.log"

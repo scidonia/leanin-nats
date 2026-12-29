@@ -14,28 +14,17 @@
 set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../../scripts/lib/broker-harness.sh"
 cd "$package"
 
 tmp="$(mktemp -d)"
-pids=()
 port=""
 
 cleanup() {
-  local pid attempt
-  for pid in "${pids[@]:-}"; do
-    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-      kill "$pid" 2>/dev/null || true
-      for attempt in {1..50}; do
-        kill -0 "$pid" 2>/dev/null || break
-        sleep 0.1
-      done
-      kill -KILL "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
-    fi
-  done
+  harness_stop_children
   rm -rf "$tmp"
 }
-trap cleanup EXIT INT TERM
+harness_trap cleanup
 
 cat > "$tmp/user-pass.conf" <<'CONF'
 authorization {
@@ -59,41 +48,8 @@ CONF
 start_broker() {
   local name="$1" config="$2"
   local log="$tmp/$name.log"
-  local pid attempt text rest candidate
-
-  : > "$log"
-  nats-server -a 127.0.0.1 -p -1 -c "$config" > "$log" 2>&1 &
-  pid=$!
-  pids+=("$pid")
-
-  port=""
-  for attempt in {1..200}; do
-    if ! kill -0 "$pid" 2>/dev/null; then
-      echo "nats-server ($name) exited before it was ready:" >&2
-      cat "$log" >&2
-      return 1
-    fi
-    text=""
-    if [[ -f "$log" ]]; then
-      text="$(< "$log")"
-    fi
-    if [[ "$text" == *"Server is ready"* ]]; then
-      rest="${text##*Listening for client connections on }"
-      rest="${rest%%$'\n'*}"
-      candidate="${rest##*:}"
-      if [[ "$candidate" =~ ^[0-9]+$ ]]; then
-        port="$candidate"
-        break
-      fi
-    fi
-    sleep 0.05
-  done
-
-  if [[ -z "$port" ]]; then
-    echo "nats-server ($name) did not report a client port:" >&2
-    cat "$log" >&2
-    return 1
-  fi
+  harness_start_nats "$log" -c "$config"
+  port="$(harness_await_nats "$HARNESS_NATS_PID" "$log" "" "$name")"
 }
 
 echo "== building nats-auth-test"
@@ -109,6 +65,6 @@ echo "== token broker on 127.0.0.1:$token_port"
 
 # A scenario that never receives its expected frame would otherwise sit in a
 # blocking read; a bounded wall clock turns that into a failure.
-timeout 120 ./.lake/build/bin/nats-auth-test \
+harness_run_bounded 120 ./.lake/build/bin/nats-auth-test \
   --user-pass-port "$user_pass_port" \
   --token-port "$token_port"
