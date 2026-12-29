@@ -335,7 +335,7 @@ seed endpoints (`:1862`), known endpoints (`:1869`) and one endpoint per address
 `NatsTransportLeanInTest/ContractCluster.lean` (`runClusterAll`, `:2068`;
 selectors at `:2097-2101`) and its contract
 `packages/transport-leanin/tests/L8-client-cluster-failover.contract.md` carry
-CD1–CD5; `scripts/check.sh:94` builds the driver and `scripts/check.sh:355` runs
+CD1–CD5; `scripts/check.sh:94` builds the driver and `scripts/check.sh:375` runs
 the `cluster` selector in the slow block (sandbox-skipped).
 
 ## `Nats.Headers` — the `HMSG` header block, as views
@@ -1620,30 +1620,43 @@ broker or a run.
 
 ## `Nats.Service.Micro` — the micro discovery surface
 
-`Nats/Service/Micro.lean` holds the ADR-32 discovery surface. `Endpoint` (`:60`)
+`Nats/Service/Micro.lean` holds the ADR-32 discovery surface. `Endpoint` (`:78`)
 carries a name, metadata and the exact-key handler whose subject it reports;
-`Definition` (`:75`) is the service's name, version, description, metadata and
-ordered endpoints; `Clock` (`:94`) is the injectable wall clock for `started` and
-monotonic clock for handler durations; `EndpointStats` (`:123`) holds the
-counters and timings; `BuildError` (`:146`) names a reserved or duplicated
-endpoint subject; and `Micro` (`:163`) is the built routing, subject list,
-generated id and start time. `encodePing` (`:218`), `encodeInfo` (`:239`) and
-`encodeStats` (`:269`) render the three ADR-32 responses; `build` (`:458`)
-generates the id from the monotonic clock and eight random bytes, refuses a
-discovery subject first and a duplicate subject second, then reads the start time
-once.
+`Definition` (`:93`) is the service's name, version, description, metadata and
+ordered endpoints, with `discoveryPrefix : String := "$SRV"` and
+`queueGroup : Option String := none`; `Clock` (`:116`) is the injectable wall
+clock for `started` and monotonic clock for handler durations; `EndpointStats`
+(`:147`) holds the counters and timings; `BuildError` (`:172`) has six
+constructors — `invalidName`, `invalidVersion`, `invalidDiscoveryPrefix`,
+`invalidQueueGroup`, `reservedSubject` and `duplicateSubject`; and `Micro`
+(`:205`) is the built routing, subject list, configured queue group, generated
+id and start time. `encodePing` (`:262`), `encodeInfo` (`:284`) and `encodeStats`
+(`:316`) render the three ADR-32 responses; `build` (`:660`) validates in order
+the service name, version, discovery prefix, queue group, reserved endpoint
+subject and duplicate endpoint subject and refuses before reading the start time
+or creating a responder, with the four configuration refusals returning before
+the id is generated from the monotonic clock and eight random bytes.
 
-The three verbs are answered at `$SRV.PING`, `$SRV.INFO` and `$SRV.STATS`, with
-exact-key subscriptions only. All three report `type`, `name`, `id`, `version`
-and `metadata`; `INFO` adds `description` and an endpoint array; `STATS` adds
-`started` and an endpoint array with `num_requests`, `num_errors`, `last_error`,
-`processing_time`, `average_processing_time` and `data.in_flight`. The counters
-are fed in the endpoint handler the responder calls, around the runtime's handler
-invocation, under each endpoint's own lock. An endpoint reports `queue_group` as
-`""` because the exact-key responder exposes no queue-group argument, and the
-in-flight count lives in `data` because ADR-32 defines no standard member. The
-module imports `Nats.Service.Session`, `Std.Sync.Mutex` and `Std.Time`, is not
-imported by `Nats.lean`, and states no gated result.
+The three verbs are answered under the configured discovery prefix (default
+`$SRV`, honored verbatim including case), `<prefix>.PING`, `<prefix>.INFO` and
+`<prefix>.STATS`, with exact-key subscriptions only; `build` subscribes the nine
+prefixed discovery keys and the endpoint subjects, and refuses a reserved
+endpoint subject using the configured keys. All three report `type`, `name`,
+`id`, `version` and `metadata`; `INFO` adds `description` and an endpoint array;
+`STATS` adds `started` and an endpoint array with `num_requests`, `num_errors`,
+`last_error`, `processing_time`, `average_processing_time` and `data.in_flight`.
+`INFO` and `STATS` report the configured `queueGroup` for every endpoint and
+`""` when unset; the example serving layer joins the configured group on
+endpoint subjects while discovery subscriptions stay plain. The counters are fed
+in the instrumented endpoint handler the responder calls, at handler-return
+timing under each endpoint's own lock: only `in_flight` rises while the handler
+runs, `num_requests` and `processing_time` update on return, and `num_errors`
+and `last_error` update on an error return. A raising handler answers with
+`serviceErrorResponse` (code `500`, empty payload) under the error-tolerant
+contract instead of propagating, and the in-flight count lives in `data` because
+ADR-32 defines no standard member. The module imports `Nats.Service.Session`,
+`Std.Sync.Mutex` and `Std.Time`, is not imported by `Nats.lean`, and states no
+gated result.
 
 ## `Nats.Service.Handler` — the handler and its typed answer
 
@@ -1651,42 +1664,51 @@ imported by `Nats.lean`, and states no gated result.
 service promises about its answers, and the responder that keeps the promise. It
 imports `Nats.Wire`, `Nats.Subject` and `Nats.Headers`.
 
-**Values.** `Response` (`:52`) is an optional `Headers.HeaderBlock` and the
+**Values.** `Response` (`:58`) is an optional `Headers.HeaderBlock` and the
 payload bytes; `headers := none` is a response without a block, which is not the
 same as a present empty block, because the two follow `PUB` and `HPUB`.
-`formatErrorHeaders` (`:69`) builds an error header block from the supplied
+`formatErrorHeaders` (`:76`) builds an error header block from the supplied
 description and signed decimal code: `Nats-Service-Error` bound to the
 description and `Nats-Service-Error-Code` to the code, in that order, with no
-status line and no other field. `Contract`
-(`:83`) is `accepts : Wire.Bytes → Bool` and
+status line and no other field. `ServiceError` (`:85`) pairs a parsed code and
+description; `ServiceErrorParseError` (`:99`) is the typed refusal —
+`notServiceError`, `missingCode`, `missingDescription`, `duplicateCode`,
+`duplicateDescription`, `invalidCode` and `invalidDescription`; and
+`parseServiceError` (`:159`) parses a header block into an
+`Except ServiceErrorParseError ServiceError`, accepting positive, negative and
+zero signed decimal codes and ignoring unrelated fields.
+`serviceErrorResponse` (`:182`) wraps `formatErrorHeaders` in a response with an
+empty payload, and `errorResponse` (`:188`) builds that response from a parsed
+`ServiceError`. `Contract`
+(`:198`) is `accepts : Wire.Bytes → Bool` and
 `relates : Wire.Bytes → Option Headers.HeaderBlock → Wire.Bytes → Prop`: whether
 a request payload is taken at all, and which response block and bytes satisfy the
 contract for a request payload. The two are separate so a refusal and a wrong
 answer stay different failures, and the response's block is part of what the
-relation constrains. `Answer` (`:97`) is the `Response` to publish for one payload
+relation constrains. `Answer` (`:212`) is the `Response` to publish for one payload
 together with
 `satisfies : contract.relates payload response.headers response.bytes`, so the
-correctness proof travels in the value. `Handler` (`:110`) is an exact subject key,
+correctness proof travels in the value. `Handler` (`:225`) is an exact subject key,
 a `Contract`, and
 `respond : (payload : Wire.Bytes) → (requestHeaders : Option Headers.HeaderBlock) →
 contract.accepts payload = true → IO (Answer contract payload)`: concrete `IO`
 work that receives the inbound request's optional block — inspectable metadata,
 not a contract operand — and returns its typed answer and proof, so a handler can
 do whatever work the answer needs while the session that emits the publish effect
-for it stays pure. `respondWithPublish` (`:125`), defaulting to `respond`, is that
+for it stays pure. `respondWithPublish` (`:240`), defaulting to `respond`, is that
 same work with a `publish : String → Wire.Bytes → IO Unit` beside it.
 
-**The contract surface.** `Handler.answer_satisfies_contract` (`:134`) surfaces an
+**The contract surface.** `Handler.answer_satisfies_contract` (`:249`) surfaces an
 answer's own proof for one payload: its response block and bytes stand in the
-handler's contract relation to that payload. `echoContract` (`:142`) takes every
+handler's contract relation to that payload. `echoContract` (`:257`) takes every
 payload and requires the response to equal the request, leaving the block
-unconstrained; `echoHandler` (`:149`) answers the key `"echo"` with the request's
+unconstrained; `echoHandler` (`:264`) answers the key `"echo"` with the request's
 own bytes in a headerless response from
 `pure ⟨{ headers := none, bytes := payload }, rfl⟩`, and the witnesses instantiate
-the theorem at a literal payload (`:157`, `:163`). The same file's wildcard model
+the theorem at a literal payload (`:272`, `:278`). The same file's wildcard model
 (`Nats.Service.Wildcard`) relates a request to a `List Response`;
-`Handler.fulfill` (`:248`) packages a handler's response list with its proof, and
-`Handler.responses_satisfy_contract` (`:262`) surfaces it.
+`Handler.fulfill` (`:363`) packages a handler's response list with its proof, and
+`Handler.responses_satisfy_contract` (`:377`) surfaces it.
 
 **Left to other layers.** Nothing here routes, accepts or emits: the subject key is
 held so a handler carries the key it answers, and matching a request to a handler
@@ -1849,7 +1871,7 @@ the handler's answer result, then the session's acceptance, completion projectio
 exactly-once completion, `completeWith` contract, no-answer completion, no-reply,
 interleaving, drain, drain-completion, close-refusal, close-completion and
 phase-fence results. Fifteen are the
-wildcard-routing model's (`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:196-604` and
+wildcard-routing model's (`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:311-719` and
 `Nats/Service/Session.lean:1439-2619`), including the header-aware
 `completionPublishes` (`Nats/Service/Session.lean:1940`); six are the subject results —
 `Nats.subjectPatternsOverlap_iff`, the three `moreSpecific` properties,
@@ -1866,12 +1888,17 @@ by the subject model and its proofs. The core runtime serves the exact-key model
 which the LeanIn `start` route keeps.
 
 The service model has its own group in `NatsTest`: `NatsTest/Service.lean`
-(`:369`) runs nine checks over the pure `Nats.Service.Session` from the public
-side — literal header blocks and payloads through acceptance and completion,
+(`:961`) runs twenty-two checks — over the pure `Nats.Service.Session` from the
+public side: literal header blocks and payloads through acceptance and completion,
 the response relation's positive and negative controls, wildcard fulfillment
-and completion, and the service error formatter — inside the ten-group,
-644-check `nats-test` tally. The LeanIn package's `service` checks exercise its
-own service routes over that model against a broker or a loopback peer (see
+and completion, and the service error formatter; and over the build, encoding,
+parser and error path: name/SemVer/prefix/queue-group validation and refusal
+order, default and configured `queue_group` encoding, `parseServiceError`
+positive and negative controls, `formatErrorHeaders`/`serviceErrorResponse`/
+`errorResponse` binding, and error-tolerant counters at handler return including
+the `respondWithPublish` path — inside the ten-group, 657-check `nats-test`
+tally. The LeanIn package's `service` checks exercise its own service routes
+over that model against a broker or a loopback peer (see
 [boundaries](boundaries.md)).
 
 ## `Nats.Client.Invariants` — the client axiom gate
@@ -2065,9 +2092,9 @@ check passed.
 | `NatsTest/JetStream/RuntimeFlow.lean` | 11 | `:1325` | flow-control and idle-heartbeat replies, the control reply withheld until accepted work finishes, the deferred retry's ticket, the liveness stall, ordered mode's gap refusal, a reply batch not overlapped by a later one, and the `flow_control` acknowledgement policy withholding the reply |
 | `NatsTest/JetStream/RuntimePull.lean` | 19 | `:1287` | the bounded window's fill and free-capacity fetch, the window slot held through the settlement, deadline and transport-end draining, a raising handler's negative acknowledgement, a redelivery after a negative acknowledgement starting a fresh handler, and an in-flight redelivery republished on its refreshed subject |
 | `NatsTest/JetStream/Service.lean` | 16 | `:1011` | grouped explicit-ack push binding subscriptions and settlements, the no-group control, forwarding a `.working` outcome as one working settlement without a terminal ack or term, grouped non-explicit refusals, ungrouped `.none` dispatch and refusal, `.flowControl` and `.all` finite-`maxAckPending` refusals, ungrouped `.all` cumulative settlement, pull non-explicit refusal before fetch, `.working` exposure and withholding under `.all` and refusal under `.none`, and the delivery policy's explicit-binding validation before transport |
-| `NatsTest/Service.lean` | 9 | `:369` | exact and wildcard requests copying inbound headers into their pending entries, the handler callback receiving them, `completeWith` projecting the answer's response, no-answer completion, a response relation's positive and negative controls, wildcard fulfillment and completion preserving every typed response, and the service error formatter binding exactly its two fields with no status line and no other field |
+| `NatsTest/Service.lean` | 22 | `:961` | exact and wildcard requests copying inbound headers into their pending entries, the handler callback receiving them, `completeWith` projecting the answer's response, no-answer completion, a response relation's positive and negative controls, wildcard fulfillment and completion preserving every typed response, the service error formatter binding exactly its two fields with no status line and no other field, name/SemVer/prefix/queue-group build validation and refusal order, default and configured `queue_group` encoding, `parseServiceError` positive and negative controls, `formatErrorHeaders`/`serviceErrorResponse`/`errorResponse` binding, and error-tolerant counters at handler return including the `respondWithPublish` path |
 
-644 checks are registered in total, 311 of them in the JetStream group's
+657 checks are registered in total, 311 of them in the JetStream group's
 twenty-two check modules (twenty-three imports including the compile-only
 `Umbrellas`) — 20 stream config, 15 consumer config, 19 API prefix, 14 acknowledgement, 23
 stream administration, 16 consumer administration, 12 consumer transitions, 13
@@ -2076,7 +2103,7 @@ pull request and status, 7 fetch receive, 6 message get, 7 stream message delete
 delivery, 6 submit, 14 runtime push, 11 runtime flow, 19 runtime pull and 16
 service binding. The per-group entries in the table above are their registered
 counts: 31 wire, 32 `INFO`, 66 auth, 87 machine, 13 cluster, 65 client-model,
-28 recovery, 311 JetStream, 2 JWT handshake and 9 service, totaling 644 in ten
+28 recovery, 311 JetStream, 2 JWT handshake and 22 service, totaling 657 in ten
 groups, including the `NatsTest.Recovery` group's 28 checks. The live
 domain/prefix evidence is scoped to `nats-server` v2.15.3: the mapped-prefix
 case uses static explicit accounts only (no operator/JWT/resolver plane), a

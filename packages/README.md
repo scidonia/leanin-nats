@@ -17,7 +17,11 @@ Beside them the core carries the push/pull service binding
 `Nats.JetStream.Service`, its delivery policy `Nats.JetStream.Service.Policy`
 with the pure `Model` and the by-name `Invariants` (three log results registered
 at `Service/Policy/Invariants.lean:165-168`, outside the default build), and the
-ADR-32 discovery surface `Nats.Service.Micro`; none of the three is imported by
+ADR-32 discovery surface `Nats.Service.Micro` (name/SemVer/discovery-prefix/
+queue-group build validation with typed `BuildError` refusals, configurable
+discovery prefix and queue group reported in `INFO`/`STATS`, error responses and
+handler-return counters, and typed `parseServiceError` with the error-response
+helpers in `Nats.Service.Handler`); none of the three is imported by
 `Nats.lean`, and `Micro` states no gated result. It has
 **no Lake dependencies** — it elaborates from Lean's own library — and it never
 imports anything from this directory.
@@ -88,7 +92,7 @@ All three exist. A package is added when its work starts, not before.
 contracts from its directory
 (`nix develop -c bash -c 'cd packages/transport-leanin && lake build'`);
 `scripts/check.sh` builds its six contract drivers and runs a partial selector
-list (full list: `scripts/check.sh:86-137,335-367`), leaving its TLS and
+list (full list: `scripts/check.sh:86-137,355-387`), leaving its TLS and
 `wss://` selectors (including `tls-mtls`, `tls-server-name`,
 `tls-insecure-refused`, `tls-facts`, `tls-reload`, `wss-server-name`,
 `wss-mtls`, `tls-required`, `connection-tls-facts`, `client-tls-config` and
@@ -287,8 +291,9 @@ binding and `Push.run` (JSB3) and the flow runtime is outside JQ1;
 `examples/jetstream-push-window/` runs PW1 (gate step) over a broker for capped
 settlement order, the omitted default and a zero window refused, and PW1-CAP
 (gate step) over a fake transport for the finite cap; `examples/service-micro/`
-serves an ADR-32 definition through `Micro.build` and runs SM1–SM7 as gate steps,
-with SM5 and SM6 configuration-only and SM1–SM4 and SM7 against a broker;
+serves an ADR-32 definition through `Micro.build` and runs SM1–SM17 as gate
+steps, with SM5, SM6, SM8, SM9 and SM17 configuration-only and SM1–SM4, SM7 and
+SM10–SM16 against a broker;
 `examples/jetstream-dlq/` runs a worker under `Nats.JetStream.Service.Policy` and
 its JDP1–JDP4 as gate steps under the selectors `duplicate`, `dead-letter`,
 `eviction` and `policy-boundary`; `examples/auth-nkey/` holds the fake-peer
@@ -416,8 +421,8 @@ redelivery, JS4 pull failure exit, JS5 domain-configured service setup and
 push/pull fetch route, JSB3 grouped non-explicit refusals, JSB4 ungrouped push
 `.none` dispatch and pull `.none` refusal, JSB5 ungrouped push `.all` cumulative
 order and refusals, JSB6 `.working` exposure and refusal), the queue,
-push-window, service-micro and dead-letter examples' builds and their fourteen
-live steps (JQ1; PW1 and PW1-CAP; SM1–SM7; and JDP1–JDP4, selectors
+push-window, service-micro and dead-letter examples' builds and their twenty-four
+live steps (JQ1; PW1 and PW1-CAP; SM1–SM17; and JDP1–JDP4, selectors
 `duplicate`, `dead-letter`, `eviction` and `policy-boundary`) as separate
 steps, and the `leanin-nats-transport` contract drivers.
 The domain/prefix scenarios run against `nats-server` v2.15.3, pair configured
