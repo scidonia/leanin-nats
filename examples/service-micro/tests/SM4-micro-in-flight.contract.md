@@ -3,47 +3,65 @@
 ### SM4 — STATS observes accepted work while it is in flight
 
 - **Actor:** a discovering NATS client using the public
-  `TransportBridge.Client.request`, on its own LeanIn connection, distinct from
-  the connection that serves the service.
-- **Boundary:** the discovering client's request on the exact root discovery
-  subject `$SRV.STATS` and the response the broker delivers to it, while one
-  endpoint handler is held.
-- **Given:** a service built from one definition with one endpoint whose handler
-  signals its entry and then waits for a fixture-controlled gate; the fixture has
-  fed one endpoint request through the responder, the handler has signalled
-  entry, and the gate is still closed; the instance id the build reported.
-- **When:** the discovering client makes this one STATS request on the root
-  subject `$SRV.STATS`, while the held handler is still waiting at the closed
-  gate.
-- **Then:** the response parses as JSON; its `type` is
-  `io.nats.micro.v1.stats_response`; its `name`, `version` and `metadata` are the
-  configured values and its `id` is the instance id the same service reported
-  at build; its one endpoint entry binds the configured endpoint's subject, its
-  `num_requests` is 1, its `num_errors` is 0, and its parsed `data.in_flight` is
-  the number 1. The gate is opened only after this assertion, and the fixture
-  then releases and joins the held handler during cleanup.
+  `TransportBridge.Client.request` on its own LeanIn connection, distinct from
+  the connection that serves the service, and a caller on another connection
+  that feeds the held endpoint.
+- **Boundary:** the discoverer's two requests on the exact root discovery
+  subject `$SRV.STATS` and the delivered responses — one while the handler is
+  held and one after it returns — plus the held caller's request on
+  `contract.held` and the response delivered to it.
+- **Given:** a service built from one definition with one endpoint named `held`
+  whose handler signals its entry, waits for a fixture-controlled gate and
+  then echoes the request payload; a scripted monotonic clock with readings
+  `1000` and `1500`, so the completed handler's processing time is `500`
+  nanoseconds; a caller request on `contract.held` with payload
+  `"held".toUTF8` and a bounded 5000 ms timeout; the fixture waits for the
+  handler's entry signal while the gate is still closed; and the instance id
+  the build reported.
+- **When:** the discoverer first makes one STATS request on `$SRV.STATS` while
+  the held handler is still waiting at the closed gate; the gate is opened
+  only after that first observation completes; the handler returns and the
+  caller's request is joined; then the discoverer makes its second STATS
+  request on `$SRV.STATS`.
+- **Then:** the first response parses as JSON with `type`
+  `io.nats.micro.v1.stats_response`, `name`, `version` and `metadata` equal to
+  the configured values, and `id` equal to the built instance id; its one
+  endpoint entry, found by name `held`, binds subject `contract.held`,
+  `num_requests` 0, `num_errors` 0, `last_error` `""`, `processing_time` 0,
+  `average_processing_time` 0, and parsed `data.in_flight` 1. After the gate is
+  opened, the caller's request delivers a response whose payload equals
+  `"held".toUTF8` and which carries no header block. The second STATS response
+  binds the same identity and one endpoint entry `held` with subject
+  `contract.held`, `num_requests` 1, `num_errors` 0, `last_error` `""`,
+  `processing_time` 500, `average_processing_time` 500, and
+  `data.in_flight` 0.
 
-**Why:** a counter that only ever reports work after it finished cannot show
-concurrency; the in-flight value has to be observed while the accepted work is
-still running. `$SRV.STATS` reaches every service and names no instance, so the
-response must report the answering instance's `Micro.id` itself. The handler
-signals entry before it waits, and the instrumented wrapper raises the in-flight
-count before it calls the handler, so the discoverer's observation is of
-accepted work rather than of a timing race. The gate is opened only after the
-assertion, so no completion can precede the observation. Reading
-`data.in_flight` as a parsed number rather than as text makes the observation a
-numeric one, and reading it from the endpoint's `data` member keeps the standard
-response shape.
+**Why:** counters update at ADR-32's handler-return timing, so while the
+handler runs only `data.in_flight` rises and `num_requests` stays 0; the
+request count and processing time appear only after the handler returns. The
+held `num_requests` 0 versus the post-return `num_requests` 1 distinguishes
+return-time counting from invocation-time counting, and the in-flight value has
+to be observed while the accepted work is still running. `$SRV.STATS` reaches
+every service and names no instance, so the response must report the answering
+instance's `Micro.id` itself. The handler signals entry before it waits and
+the gate is opened only after the first assertion, so no completion can
+precede that observation. Joining the caller and checking its echoed payload
+and absent header block establishes that the held work actually completed
+before the second observation, and the scripted clock binds the post-return
+processing and average values exactly. Reading `data.in_flight` as a parsed
+number from the endpoint's `data` member keeps the observation numeric and the
+response shape standard.
 
 ## Fixture
 
 `examples/service-micro/tests/MicroServiceContract.lean` — the configured
-definition with the gated handler, the scripted clocks, the promise pair that is
-the gate, the discovering client, and the parsed relations. The request subject
-is `$SRV.STATS` whether the fixture serves its definition or the harness names
-an external responder in `MICRO_SERVICE_EXTERNAL_RESPONDER`; in the latter case
-the fixture starts no service, so only the discovering client acts and the same
-assertion observes that responder.
+definition with the gated handler, the scripted clocks with readings `1000` and
+`1500`, the promise pair that is the gate, the caller and discovering client
+connections, the two STATS observations, and the parsed relations. The request
+subject is `$SRV.STATS` whether the fixture serves its definition or the
+harness names an external responder in `MICRO_SERVICE_EXTERNAL_RESPONDER`; in
+the latter case the fixture starts no service, so only the requesting clients
+act and the same assertions observe that responder.
 
 ## Running
 

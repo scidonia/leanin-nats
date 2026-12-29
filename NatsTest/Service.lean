@@ -4,10 +4,12 @@
   The checks are pure: they drive the exact and wildcard request transitions,
   the handler callback, `completeWith`, a concrete response relation, the
   wildcard fulfillment/completion projection, the service error header
-  formatter with literal header blocks and payloads, and the micro definition's
-  name, SemVer version, discovery prefix and queue-group validation and
-  configuration encoding.  They need no broker and no transport; the on-the-wire
-  header path is exercised by the transport packages' service header scenarios.
+  formatter and typed service-error parser with literal header blocks and
+  payloads, the ADR-32 error-response helper, the micro definition's name,
+  SemVer version, discovery prefix and queue-group validation and configuration
+  encoding, and the instrumented endpoint handler's return-time counters and
+  error answers.  They need no broker and no transport; the on-the-wire header
+  path is exercised by the transport packages' service header scenarios.
 -/
 import Nats.Service.Session
 import Nats.Service.Micro
@@ -199,6 +201,115 @@ def formatErrorHeadersBindsFields : IO Result :=
       binds negative "no such endpoint" "-7" &&
       binds zero "zero" "0")
     s!"positive {repr positive.fields}, negative {repr negative.fields}, zero {repr zero.fields}"
+
+/-! ## The typed service-error parser and error response helper -/
+
+/-- A header block built from literal string field pairs. -/
+def blockOf (fields : List (String × String)) : Nats.Headers.HeaderBlock :=
+  { status := none
+    fields := fields.map fun field => (viewOfString field.1, viewOfString field.2) }
+
+/-- Whether parsing `headers` yields the expected service error. -/
+def parseServiceErrorOk (headers : Option Nats.Headers.HeaderBlock)
+    (expected : Nats.Service.ServiceError) : Bool :=
+  match Nats.Service.parseServiceError headers with
+  | .ok parsed => parsed == expected
+  | .error _ => false
+
+/-- Whether parsing `headers` yields exactly the expected typed error. -/
+def parseServiceErrorRefused (headers : Option Nats.Headers.HeaderBlock)
+    (expected : Nats.Service.ServiceErrorParseError) : Bool :=
+  match Nats.Service.parseServiceError headers with
+  | .error error => decide (error = expected)
+  | .ok _ => false
+
+/-- The parser recovers the formatted positive, negative and zero codes with
+plain, JSON-bearing and UTF-8 descriptions, and ignores an unrelated field. -/
+def parseServiceErrorBindsFields : IO Result :=
+  let cases : List (Int × String) :=
+    [ (400, "bad request")
+    , (-7, "{\"kind\":\"invalid\",\"field\":\"name\"}")
+    , (0, "invalid café — name")
+    , (500, "handler failed") ]
+  let formattedOk := cases.all fun entry =>
+    parseServiceErrorOk (some (Nats.Service.formatErrorHeaders entry.1 entry.2))
+      { code := entry.1, description := entry.2 }
+  let extraField := blockOf
+    [ ("X-Trace", "trace-1")
+    , ("Nats-Service-Error", "handler failed")
+    , ("Nats-Service-Error-Code", "500") ]
+  let extraOk := parseServiceErrorOk (some extraField)
+    { code := 500, description := "handler failed" }
+  check
+    "service: parseServiceError binds positive, negative and zero codes with JSON and UTF-8 descriptions"
+    (formattedOk && extraOk)
+    s!"formatted cases {repr cases}, formatted ok {formattedOk}, extra field ok {extraOk}"
+
+/-- Absent, unrelated, partial, duplicated, non-decimal, plus-signed, empty,
+spaced and non-UTF-8 headers each yield their distinct typed refusal. -/
+def parseServiceErrorRefusesMalformed : IO Result :=
+  let invalidDescription : Nats.Headers.HeaderBlock :=
+    { status := none
+      fields :=
+        [ (viewOfString "Nats-Service-Error",
+            viewOfBytes (ByteArray.mk #[0xFF]))
+        , (viewOfString "Nats-Service-Error-Code", viewOfString "500") ] }
+  let cases : List (Option Nats.Headers.HeaderBlock ×
+      Nats.Service.ServiceErrorParseError) :=
+    [ (none, .notServiceError)
+    , (some requestBlock, .notServiceError)
+    , (some (blockOf [("Nats-Service-Error", "boom")]), .missingCode)
+    , (some (blockOf [("Nats-Service-Error-Code", "500")]), .missingDescription)
+    , (some (blockOf
+        [ ("Nats-Service-Error", "one")
+        , ("Nats-Service-Error", "two")
+        , ("Nats-Service-Error-Code", "500") ]), .duplicateDescription)
+    , (some (blockOf
+        [ ("Nats-Service-Error", "boom")
+        , ("Nats-Service-Error-Code", "500")
+        , ("Nats-Service-Error-Code", "501") ]), .duplicateCode)
+    , (some (blockOf
+        [ ("Nats-Service-Error", "boom")
+        , ("Nats-Service-Error-Code", "abc") ]), .invalidCode)
+    , (some (blockOf
+        [ ("Nats-Service-Error", "boom")
+        , ("Nats-Service-Error-Code", "+400") ]), .invalidCode)
+    , (some (blockOf
+        [ ("Nats-Service-Error", "boom")
+        , ("Nats-Service-Error-Code", "") ]), .invalidCode)
+    , (some (blockOf
+        [ ("Nats-Service-Error", "boom")
+        , ("Nats-Service-Error-Code", " 400") ]), .invalidCode)
+    , (some (blockOf
+        [ ("Nats-Service-Error", "boom")
+        , ("Nats-Service-Error-Code", "-") ]), .invalidCode)
+    , (some (blockOf
+        [ ("Nats-Service-Error", "boom")
+        , ("Nats-Service-Error-Code", "1.5") ]), .invalidCode)
+    , (some invalidDescription, .invalidDescription)
+    ]
+  let results := cases.map fun entry => parseServiceErrorRefused entry.1 entry.2
+  check
+    "service: parseServiceError refuses absent, partial, duplicate, malformed and non-UTF-8 headers with distinct typed errors"
+    (results.all id)
+    s!"results {repr results}, cases {repr (cases.map fun entry => entry.2)}"
+
+/-- Both error-response helpers pair `formatErrorHeaders`'s block with an empty
+payload, including a parsed service error's own code and description. -/
+def errorResponseCarriesFormattedHeaders : IO Result :=
+  let direct := Nats.Service.serviceErrorResponse 500 "handler failed"
+  let parsed := Nats.Service.errorResponse
+    { code := -7, description := "no such endpoint" }
+  let directOk :=
+    direct.headers == some (Nats.Service.formatErrorHeaders 500 "handler failed") &&
+      direct.bytes == ByteArray.empty
+  let parsedOk :=
+    parsed.headers == some (Nats.Service.formatErrorHeaders (-7) "no such endpoint") &&
+      parsed.bytes == ByteArray.empty
+  check
+    "service: serviceErrorResponse and errorResponse use formatErrorHeaders with an empty payload"
+    (directOk && parsedOk)
+    s!"direct {repr direct.headers}, parsed {repr parsed.headers}, empty {directOk && parsedOk}"
 
 /-! ## `completeWith` projects the answer's exact response -/
 
@@ -659,6 +770,193 @@ def configuredQueueGroupEncoding : IO Result :=
     (info == expectedInfo && stats == expectedStats)
     s!"info {repr info}, stats {repr stats}"
 
+/-- A clock yielding a fixed wall instant and the supplied monotonic readings in
+order, so a check can pin a handler's measured duration. -/
+def scriptedMonotonicClock (readings : List Nat) :
+    IO (Nats.Service.Micro.Clock × IO.Ref (List Nat)) := do
+  let remaining ← IO.mkRef readings
+  let clock : Nats.Service.Micro.Clock :=
+    { wallNow := pure 1764892800
+      monotonicNanos := do
+        let current ← remaining.get
+        match current with
+        | next :: rest =>
+          remaining.set rest
+          pure next
+        | [] => pure 0 }
+  pure (clock, remaining)
+
+/-- Ask the built micro service's own `$SRV.STATS` handler for a fresh STATS
+response through its exact-key session. -/
+def serviceStatsBytes (service : Nats.Service.Service) : IO ByteArray := do
+  let request : Nats.Service.Request :=
+    { id := 9001
+      subject := "$SRV.STATS"
+      reply := some "_INBOX.stats"
+      payload := ByteArray.empty
+      headers := none }
+  match (Nats.Service.Session.step service {} (.request request)).scheduled with
+  | none => throw (IO.userError "the $SRV.STATS request was not scheduled")
+  | some pending =>
+    let answer ← pending.handler.respond pending.payload pending.headers pending.accepted
+    pure answer.response.bytes
+
+/-- The encoded STATS response bytes for one endpoint entry and a built micro
+service. -/
+def expectedStatsBytes (definition : Nats.Service.Micro.Definition)
+    (micro : Nats.Service.Micro.Micro)
+    (entry : Nats.Service.Micro.EndpointStats) : ByteArray :=
+  (Nats.Service.Micro.encodeStats definition micro.id micro.started [entry]).toUTF8
+
+/-- Schedule one exact endpoint request against a built micro service and give
+back the pending entry carrying its acceptance proof. -/
+def invokeEndpoint (service : Nats.Service.Service) (subject : String)
+    (payload : ByteArray) : IO Nats.Service.Pending := do
+  let request : Nats.Service.Request :=
+    { id := 1
+      subject := subject
+      reply := some "_INBOX.endpoint"
+      payload := payload
+      headers := none }
+  match (Nats.Service.Session.step service {} (.request request)).scheduled with
+  | none => throw (IO.userError s!"the request on {subject} was not scheduled")
+  | some pending => pure pending
+
+/-- While an endpoint handler runs, only `in_flight` is raised; on its return
+`num_requests`, `processing_time` and the in-flight decrement are recorded, and
+the normal answer keeps the handler's response relation. -/
+def instrumentedCountersAtHandlerReturn : IO Result := do
+  let microRef ← IO.mkRef (none : Option Nats.Service.Micro.Micro)
+  let heldStats ← IO.mkRef (none : Option ByteArray)
+  let (clock, _) ← scriptedMonotonicClock [100, 125]
+  let probeHandler : Nats.Service.Handler :=
+    { subject := "probe"
+      contract :=
+        { accepts := fun _ => true
+          relates := fun request _ response => request = response }
+      respond := fun payload _ _ => do
+        match ← microRef.get with
+        | none => throw (IO.userError "the micro service was not published")
+        | some micro =>
+          let during ← serviceStatsBytes micro.service
+          heldStats.set (some during)
+          pure ⟨{ headers := none, bytes := payload }, rfl⟩ }
+  let definition : Nats.Service.Micro.Definition :=
+    { name := "svc"
+      version := "1.0.0"
+      endpoints := [{ name := "probe", handler := probeHandler }] }
+  match ← Nats.Service.Micro.build clock definition with
+  | .error error =>
+    check
+      "service: endpoint counters update at handler return and only in_flight is raised while it runs"
+      false s!"the definition was refused: {error.message}"
+  | .ok micro =>
+    microRef.set (some micro)
+    let pending ← invokeEndpoint micro.service "probe" pingPayload
+    let answer ←
+      pending.handler.respond pending.payload pending.headers pending.accepted
+    let during ← heldStats.get
+    let after ← serviceStatsBytes micro.service
+    let duringOk :=
+      during == some (expectedStatsBytes definition micro { inFlight := 1 })
+    let afterOk :=
+      after == expectedStatsBytes definition micro
+        { numRequests := 1, processingNanos := 25, inFlight := 0 }
+    check
+      "service: endpoint counters update at handler return and only in_flight is raised while it runs"
+      (duringOk && afterOk &&
+        answer.response.headers == (none : Option Nats.Headers.HeaderBlock) &&
+        answer.response.bytes == pingPayload)
+      s!"during ok {duringOk}, after ok {afterOk}, answer headers {repr answer.response.headers}, answer bytes {repr answer.response.bytes}"
+
+/-- A raising endpoint handler is counted once as a request and once as an
+error with its message and measured duration at return, and its answer is the
+formatted ADR-32 error response with code 500 and an empty payload. -/
+def instrumentedErrorAnswerAndCounters : IO Result := do
+  let (clock, _) ← scriptedMonotonicClock [100, 125]
+  let failingHandler : Nats.Service.Handler :=
+    { subject := "fail"
+      contract :=
+        { accepts := fun _ => true
+          relates := fun _ _ response => response = "ok".toUTF8 }
+      respond := fun _ _ _ => throw (IO.userError "contract boom") }
+  let definition : Nats.Service.Micro.Definition :=
+    { name := "svc"
+      version := "1.0.0"
+      endpoints := [{ name := "fail", handler := failingHandler }] }
+  match ← Nats.Service.Micro.build clock definition with
+  | .error error =>
+    check
+      "service: a raising endpoint answers with the formatted ADR-32 error and records error counters at return"
+      false s!"the definition was refused: {error.message}"
+  | .ok micro =>
+    let pending ← invokeEndpoint micro.service "fail" pingPayload
+    let answer ←
+      pending.handler.respond pending.payload pending.headers pending.accepted
+    let after ← serviceStatsBytes micro.service
+    let expectedEntry : Nats.Service.Micro.EndpointStats :=
+      { numRequests := 1
+        numErrors := 1
+        lastError := some "contract boom"
+        processingNanos := 25
+        inFlight := 0 }
+    let countersOk := after == expectedStatsBytes definition micro expectedEntry
+    check
+      "service: a raising endpoint answers with the formatted ADR-32 error and records error counters at return"
+      (answer.response.headers ==
+          some (Nats.Service.formatErrorHeaders 500 "contract boom") &&
+        answer.response.bytes == ByteArray.empty && countersOk)
+      s!"headers {repr answer.response.headers}, bytes {answer.response.bytes.size}, counters ok {countersOk}"
+
+/-- The transport calls `respondWithPublish`; the wrapper passes the caller's
+publisher through, accounts the call at return, and converts an exception from
+a handler overriding that path into the formatted error answer. -/
+def instrumentedRespondWithPublishPath : IO Result := do
+  let (clock, _) ← scriptedMonotonicClock [200, 240]
+  let published ← IO.mkRef ([] : List (String × ByteArray))
+  let publishingHandler : Nats.Service.Handler :=
+    { subject := "publish"
+      contract :=
+        { accepts := fun _ => true
+          relates := fun _ _ response => response = "published".toUTF8 }
+      respond := fun _ _ _ =>
+        pure ⟨{ headers := none, bytes := "published".toUTF8 }, rfl⟩
+      respondWithPublish := fun publish _ _ _ => do
+        publish "side.subject" "side".toUTF8
+        throw (IO.userError "publish boom") }
+  let definition : Nats.Service.Micro.Definition :=
+    { name := "svc"
+      version := "1.0.0"
+      endpoints := [{ name := "publish", handler := publishingHandler }] }
+  match ← Nats.Service.Micro.build clock definition with
+  | .error error =>
+    check
+      "service: the respondWithPublish wrapper passes the publisher through and converts failures"
+      false s!"the definition was refused: {error.message}"
+  | .ok micro =>
+    let pending ← invokeEndpoint micro.service "publish" pingPayload
+    let answer ← pending.handler.respondWithPublish
+      (fun subject payload => do
+        let entries ← published.get
+        published.set (entries ++ [(subject, payload)]))
+      pending.payload pending.headers pending.accepted
+    let recorded ← published.get
+    let after ← serviceStatsBytes micro.service
+    let expectedEntry : Nats.Service.Micro.EndpointStats :=
+      { numRequests := 1
+        numErrors := 1
+        lastError := some "publish boom"
+        processingNanos := 40
+        inFlight := 0 }
+    let countersOk := after == expectedStatsBytes definition micro expectedEntry
+    check
+      "service: the respondWithPublish wrapper passes the publisher through and converts failures"
+      (recorded == [("side.subject", "side".toUTF8)] &&
+        answer.response.headers ==
+          some (Nats.Service.formatErrorHeaders 500 "publish boom") &&
+        answer.response.bytes == ByteArray.empty && countersOk)
+      s!"published {repr recorded}, headers {repr answer.response.headers}, counters ok {countersOk}"
+
 /-- Every check, in order. -/
 def run : IO (List Result) := do
   let copiesExact ← copiesHeadersIntoPending
@@ -670,6 +968,9 @@ def run : IO (List Result) := do
   let wildcardFulfillment ← wildcardFulfillmentPreservesResponses
   let wildcardReplyless ← wildcardReplylessStaysHandled
   let formatter ← formatErrorHeadersBindsFields
+  let parserBinds ← parseServiceErrorBindsFields
+  let parserRefuses ← parseServiceErrorRefusesMalformed
+  let errorResponse ← errorResponseCarriesFormattedHeaders
   let names ← buildRefusesInvalidNames
   let versions ← buildValidatesSemVer
   let prefixQueue ← buildValidatesPrefixAndQueueGroup
@@ -677,8 +978,12 @@ def run : IO (List Result) := do
   let prefixes ← configuredDiscoveryPrefix
   let defaultEncoding ← defaultEncodingUnchanged
   let configuredEncoding ← configuredQueueGroupEncoding
+  let countersAtReturn ← instrumentedCountersAtHandlerReturn
+  let errorAnswer ← instrumentedErrorAnswerAndCounters
+  let publishPath ← instrumentedRespondWithPublishPath
   return [copiesExact, copiesWildcard, handlerHeaders, completeWith, noAnswer, relation,
-    wildcardFulfillment, wildcardReplyless, formatter, names, versions, prefixQueue, order,
-    prefixes, defaultEncoding, configuredEncoding]
+    wildcardFulfillment, wildcardReplyless, formatter, parserBinds, parserRefuses,
+    errorResponse, names, versions, prefixQueue, order, prefixes, defaultEncoding,
+    configuredEncoding, countersAtReturn, errorAnswer, publishPath]
 
 end NatsTest.Service

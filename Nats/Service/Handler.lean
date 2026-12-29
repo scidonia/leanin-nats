@@ -31,6 +31,12 @@
   core sends nothing itself, and the field defaults to `respond`, so a handler
   that needs no publisher is written exactly as before.
 
+  This module also declares the ADR-32 service error: `formatErrorHeaders`
+  formats the two standard error headers, `serviceErrorResponse` pairs those
+  headers with an empty payload, and `parseServiceError` reads the headers back
+  into a typed `ServiceError` or a typed parse failure.  The micro service's
+  endpoint wrapper emits a `serviceErrorResponse` when a handler raises.
+
   This module also states the relation-surfacing theorem and carries an echo
   handler as its concrete instance.  The responder session that accepts requests
   and emits response effects is a separate layer.
@@ -64,14 +70,123 @@ can use to produce the properly formatted response headers.”
 The block binds `Nats-Service-Error` to the error description and
 `Nats-Service-Error-Code` to its signed decimal code, in that order. It contains
 only those fields and has no status line. Negative codes keep their sign.
-This helper formats headers only; it does not convert handler exceptions into
-service errors. -/
+This helper formats headers only; `serviceErrorResponse` and `errorResponse`
+pair its block with an empty payload, and the micro endpoint wrapper formats a
+handler exception's error response through it. -/
 def formatErrorHeaders (code : Int) (description : String) : Headers.HeaderBlock :=
   { status := none
     fields :=
       [ (Nats.Wire.viewOfString "Nats-Service-Error", Nats.Wire.viewOfString description)
       , (Nats.Wire.viewOfString "Nats-Service-Error-Code",
           Nats.Wire.viewOfString (toString code)) ] }
+
+/-- An ADR-32 service error as a consumer reads it from response headers: the
+signed decimal error code and its description decoded as UTF-8 text. -/
+structure ServiceError where
+  /-- The error code, an integer as ADR-32 permits negative, zero and positive
+  codes. -/
+  code : Int
+  /-- The error description, decoded as UTF-8 text. -/
+  description : String
+  deriving Repr, DecidableEq
+
+/-- Why a header block did not carry exactly one ADR-32 service error.
+
+The constructors name the failure condition so a consumer can branch on it
+without matching text: headers absent or unrelated to service errors, a missing
+or duplicated field, a code that is not a strict signed decimal integer, and a
+description that is not valid UTF-8. -/
+inductive ServiceErrorParseError where
+  /-- The headers were absent, or carried neither `Nats-Service-Error` nor
+  `Nats-Service-Error-Code`. -/
+  | notServiceError
+  /-- The block has no `Nats-Service-Error-Code` field. -/
+  | missingCode
+  /-- The block has no `Nats-Service-Error` field. -/
+  | missingDescription
+  /-- The block binds `Nats-Service-Error-Code` more than once. -/
+  | duplicateCode
+  /-- The block binds `Nats-Service-Error` more than once. -/
+  | duplicateDescription
+  /-- The `Nats-Service-Error-Code` value is not a strict signed decimal
+  integer. -/
+  | invalidCode
+  /-- The `Nats-Service-Error` value is not valid UTF-8 text. -/
+  | invalidDescription
+  deriving Repr, DecidableEq
+
+/-- The values bound to `key` in a header block, in wire order. -/
+private def errorHeaderValues (key : String) (block : Headers.HeaderBlock) :
+    List Nats.Wire.View :=
+  (block.fields.filter fun field => Nats.Wire.viewEqString field.1 key).map
+    fun field => field.2
+
+/-- Whether every character is an ASCII decimal digit. -/
+private def allAsciiDigits (chars : List Char) : Bool :=
+  chars.all fun char =>
+    let code := char.toNat
+    decide (48 ≤ code ∧ code ≤ 57)
+
+/-- The natural value of an all-ASCII-digit character list. -/
+private def digitsToNat (chars : List Char) : Nat :=
+  chars.foldl (fun acc char => acc * 10 + (char.toNat - 48)) 0
+
+/-- Parse a strict signed decimal integer: an optional `-` followed by one or
+more ASCII digits.  A plus sign, whitespace, an empty value or any other
+character is refused; leading zeros, negative values and zero are accepted as
+decimal integers. -/
+private def parseSignedDecimal? (text : String) : Option Int :=
+  let chars := text.toList
+  match chars with
+  | '-' :: rest =>
+    if rest.isEmpty || !allAsciiDigits rest then none
+    else some (-(Int.ofNat (digitsToNat rest)))
+  | _ =>
+    if chars.isEmpty || !allAsciiDigits chars then none
+    else some (Int.ofNat (digitsToNat chars))
+
+/-- Parse the ADR-32 service-error headers from a response's optional header
+block.
+
+The block must carry exactly one `Nats-Service-Error` field, decoded as UTF-8
+text, and exactly one `Nats-Service-Error-Code` field whose value is a strict
+signed decimal integer; negative, zero and positive codes are preserved.  Other
+header fields are ignored.  Absent or unrelated headers, missing fields,
+duplicated either field, a non-decimal or malformed code and an invalid UTF-8
+description each yield a distinct typed `ServiceErrorParseError`.  Duplicate
+fields are reported before a missing field, and an invalid code before an
+invalid description. -/
+def parseServiceError : Option Headers.HeaderBlock →
+    Except ServiceErrorParseError ServiceError
+  | none => .error .notServiceError
+  | some block =>
+    let descriptions := errorHeaderValues "Nats-Service-Error" block
+    let codes := errorHeaderValues "Nats-Service-Error-Code" block
+    match descriptions, codes with
+    | [], [] => .error .notServiceError
+    | _ :: _ :: _, _ => .error .duplicateDescription
+    | _, _ :: _ :: _ => .error .duplicateCode
+    | [], [_] => .error .missingDescription
+    | [_], [] => .error .missingCode
+    | [descriptionView], [codeView] =>
+      match Nats.Wire.viewText? codeView, Nats.Wire.viewText? descriptionView with
+      | some codeText, some description =>
+        match parseSignedDecimal? codeText with
+        | some code => .ok { code, description }
+        | none => .error .invalidCode
+      | none, _ => .error .invalidCode
+      | _, none => .error .invalidDescription
+
+/-- An ADR-32 error response for `code` and `description`: the header block
+`formatErrorHeaders` produces and an empty payload. -/
+def serviceErrorResponse (code : Int) (description : String) : Response :=
+  { headers := some (formatErrorHeaders code description)
+    bytes := ByteArray.empty }
+
+/-- An ADR-32 error response for a parsed `ServiceError`: its code and
+description formatted by `formatErrorHeaders` with an empty payload. -/
+def errorResponse (error : ServiceError) : Response :=
+  serviceErrorResponse error.code error.description
 
 /-- The request-to-response relation a service subject upholds, together with
 the payloads it takes.

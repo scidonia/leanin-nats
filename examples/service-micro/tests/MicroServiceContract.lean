@@ -1,23 +1,26 @@
 /-
   The service-micro contract fixture: one definition, one discovering client, and
-  the parsed relations the six scenarios state.
+  the parsed relations the scenarios state.
 
-  SM1–SM4 act as a discovering NATS client on a LeanIn connection of its own,
-  distinct from the connection that serves the service, against a local
-  `nats-server`.  Each requests the exact root discovery subject `$SRV.<verb>`,
-  and the response's instance `id` is bound to the built service's `Micro.id`,
-  which the root subject does not carry.  The service is built from the
-  fixture's definition with an injected clock: the wall clock is a fixed
-  instant and the monotonic clock
-  yields the fixture's readings, so `STATS.started` and processing time are
-  values this file decides rather than ones the machine reports.  SM3 feeds one
-  failing endpoint invocation and SM4 holds one endpoint handler at a gate while
-  the discoverer asks for the counters.
+  SM1–SM4, SM10 and SM16 act against a local `nats-server`.  SM1–SM4 and SM10
+  act as a discovering NATS client on a LeanIn connection of its own, distinct
+  from the connection that serves the service.  Each requests the exact root
+  discovery subject `$SRV.<verb>`, and the response's instance `id` is bound to
+  the built service's `Micro.id`, which the root subject does not carry.  The
+  service is built from the fixture's definition with an injected clock: the
+  wall clock is a fixed instant and the monotonic clock yields the fixture's
+  readings, so `STATS.started` and processing time are values this file decides
+  rather than ones the machine reports.  SM3 feeds one failing endpoint
+  invocation and observes its delivered error response and counters; SM4 holds
+  one endpoint handler at a gate while the discoverer asks for the counters
+  before and after release; SM16 requests a raising endpoint and checks the
+  delivered ADR-32 error response.
 
   SM5, SM6, SM8 and SM9 act as a service integrator at the public
-  `Micro.build` call; they need no broker and no connection.  SM10 acts as a
-  discovering client on a service built with a configured discovery prefix and
-  requests the configured, default and case-mismatched discovery subjects.
+  `Micro.build` call, and SM17 acts as a service consumer at the public
+  `parseServiceError` call; they need no broker and no connection.  SM10 acts
+  as a discovering client on a service built with a configured discovery prefix
+  and requests the configured, default and case-mismatched discovery subjects.
 
   The `MICRO_SERVICE_RESPONDER` environment variable names the responder the
   scenario runs against.  When it is `external`, the fixture starts no service
@@ -189,7 +192,7 @@ responder's own subscription; a fixture-fed invocation therefore travels on a
 connection separate from both the responder and the discoverer, as a caller's
 does. -/
 def openClient (port : UInt16) : IO (Except String Client) := do
-  match ← start { host := "127.0.0.1", port } with
+  match ← start { host := "127.0.0.1", port, inboxId := "contract-caller" } with
   | .error error => return .error s!"a client could not connect to the broker: {error.message}"
   | .ok client => return .ok client
 
@@ -198,7 +201,7 @@ parse the answer as JSON.  A request that settles without an answer, or an
 answer that is not text or not JSON, is reported as no valid response. -/
 def requestJson (port : UInt16) (subject : String) (timeoutMs : Nat) :
     IO (Except String Lean.Json) := do
-  match ← start { host := "127.0.0.1", port } with
+  match ← start { host := "127.0.0.1", port, inboxId := "contract-discoverer" } with
   | .error error =>
     return .error s!"the discovering client could not connect: {error.message}"
   | .ok client => do
@@ -372,22 +375,55 @@ def inFlight (label : String) (entry : Lean.Json) : Except String Nat := do
   let data ← member label entry "data"
   natMember label data "in_flight"
 
-/-- Wait up to `deadlineMs` for the responder's fault channel to report a
-handler failure.  A runtime that reports nothing is a setup failure, not a
-scenario assertion, and is reported as such rather than blocking a run. -/
-def nextFaultWithin (responder : TransportBridge.Service.Responder)
-    (deadlineMs : Nat) : IO (Except String Unit) := do
-  let task ← IO.asTask (TransportBridge.Service.Responder.nextFault responder)
-  let mut waited := 0
-  while waited < deadlineMs do
-    if ← IO.hasFinished task then
-      match ← IO.wait task with
-      | .error error => return .error s!"reading the responder fault channel failed: {error}"
-      | .ok none => return .error "the responder ended without reporting the failing handler"
-      | .ok (some _) => return .ok ()
-    IO.sleep 10
-    waited := waited + 10
-  return .error s!"the responder reported no fault within {deadlineMs}ms"
+/-- The values a header block binds to `key`, in wire order. -/
+def headerValuesOfKey (block : Nats.Headers.HeaderBlock) (key : String) :
+    List Nats.Wire.View :=
+  (block.fields.filter fun field => Nats.Wire.viewEqString field.1 key).map
+    fun field => field.2
+
+/-- A delivered response's two ADR-32 error header fields bind `description`
+and the decimal text of `code`, each key carrying exactly one value. -/
+def expectErrorHeaders (label : String) (message : Nats.Msg) (code : Int)
+    (description : String) : Except String Unit := do
+  let block ← match message.headers with
+    | none =>
+      .error s!"{label}: expected a response carrying the ADR-32 error headers, got no header block"
+    | some block => pure block
+  let descriptions := headerValuesOfKey block "Nats-Service-Error"
+  let codes := headerValuesOfKey block "Nats-Service-Error-Code"
+  match descriptions, codes with
+  | [descriptionView], [codeView] =>
+    match Nats.Wire.viewText? descriptionView, Nats.Wire.viewText? codeView with
+    | some descriptionText, some codeText => do
+      let _ ← expectString s!"{label} Nats-Service-Error" description descriptionText
+      let _ ← expectString s!"{label} Nats-Service-Error-Code" (toString code) codeText
+      return ()
+    | none, _ => .error s!"{label}: the Nats-Service-Error value is not valid UTF-8"
+    | _, none => .error s!"{label}: the Nats-Service-Error-Code value is not valid UTF-8"
+  | _, _ =>
+    .error s!"{label}: expected exactly one Nats-Service-Error and one Nats-Service-Error-Code field, got {descriptions.length} description and {codes.length} code field(s)"
+
+/-- A delivered response carries exactly the ADR-32 error response for `code`
+and `description`: a header block with no status line, exactly the two bound
+error fields and no other field, and an empty payload. -/
+def expectErrorResponse (label : String) (message : Nats.Msg) (code : Int)
+    (description : String) : Except String Unit := do
+  let block ← match message.headers with
+    | none =>
+      .error s!"{label}: expected a response carrying the ADR-32 error headers, got no header block"
+    | some block => pure block
+  let _ ← ensure (block.status == (none : Option Nats.Headers.HeaderStatus))
+    s!"{label}: expected no status line, got {repr block.status}"
+  let _ ← ensure (block.fields.length == 2)
+    s!"{label}: expected exactly two header fields, got {block.fields.length}: {repr block.fields}"
+  let descriptions := headerValuesOfKey block "Nats-Service-Error"
+  let codes := headerValuesOfKey block "Nats-Service-Error-Code"
+  let _ ← ensure (descriptions.length == 1 && codes.length == 1)
+    s!"{label}: expected exactly one Nats-Service-Error and one Nats-Service-Error-Code field, got {descriptions.length} description and {codes.length} code field(s)"
+  let _ ← expectErrorHeaders label message code description
+  let _ ← ensure (message.payload.size == 0)
+    s!"{label}: expected an empty payload, got {message.payload.size} bytes"
+  return ()
 
 /-- Wait up to `deadlineMs` for a promise the fixture's handler resolves. -/
 def awaitPromise (promise : IO.Promise Unit) (what : String)
@@ -452,20 +488,20 @@ def scenarioSM3 (external : Bool) (port : UInt16) : IO (Except String Unit) := d
   let definition := definitionOf
     [{ name := "failing", metadata := [("kind", "fail")], handler := failingHandler "contract.fail" }]
   withService external clock definition port fun served => do
-    let fed : Except String Unit ← match served.responder with
-      | none => pure (.ok ())
-      | some responder => do
-        match ← openClient port with
-        | .error message => pure (.error message)
-        | .ok caller => do
-          let task ← IO.asTask (caller.request "contract.fail" "trigger".toUTF8 1000)
-          let fed ← nextFaultWithin responder 5000
-          -- The failed handler publishes no answer, so its caller settles as the
-          -- bounded timeout; the fault is what says the runtime already ran it.
-          let _ ← IO.wait task
-          let _ ← caller.close
-          pure fed
-    match fed with
+    let delivered : Except String Unit ← do
+      match ← openClient port with
+      | .error message => pure (.error message)
+      | .ok caller => do
+        let result ← caller.request "contract.fail" "trigger".toUTF8 3000
+        let _ ← caller.close
+        match result with
+        | .error error =>
+          pure (.error s!"the call on contract.fail ended with an IO error: {error.message}")
+        | .ok (.error reason) =>
+          pure (.error s!"the call on contract.fail expected a delivered error response binding {repr failingMessage} and \"500\", got no answer: {repr reason}")
+        | .ok (.ok message) =>
+          pure (expectErrorHeaders "contract.fail" message 500 failingMessage)
+    match delivered with
     | .error message => return .error message
     | .ok () =>
       let subject := rootDiscoverySubject "STATS"
@@ -506,22 +542,64 @@ def checkInFlight (served : ServedService) (port : UInt16) :
     let id ← builtId served
     let _ ← expectIdentity "STATS" "io.nats.micro.v1.stats_response" json id
     let entries ← arrayMember "STATS" json "endpoints"
-    let _ ← expectNat "STATS endpoint count" 1 entries.size
+    let _ ← expectNat "STATS held endpoint count" 1 entries.size
     let entry ← findEndpoint "STATS" entries "held"
     let _ ← expectString "STATS held subject" "contract.held"
       (← stringMember "STATS held" entry "subject")
-    let _ ← expectNat "STATS held num_requests" 1
+    let _ ← expectNat "STATS held num_requests" 0
       (← natMember "STATS held" entry "num_requests")
     let _ ← expectNat "STATS held num_errors" 0
       (← natMember "STATS held" entry "num_errors")
+    let _ ← expectString "STATS held last_error" ""
+      (← stringMember "STATS held" entry "last_error")
+    let _ ← expectNat "STATS held processing_time" 0
+      (← natMember "STATS held" entry "processing_time")
+    let _ ← expectNat "STATS held average_processing_time" 0
+      (← natMember "STATS held" entry "average_processing_time")
     let _ ← expectNat "STATS held data.in_flight" 1
       (← inFlight "STATS held" entry)
     return ()
 
+def checkReturnedStats (served : ServedService) (port : UInt16) :
+    IO (Except String Unit) := do
+  let subject := rootDiscoverySubject "STATS"
+  match ← requestJson port subject 3000 with
+  | .error message => return .error message
+  | .ok json => return do
+    let id ← builtId served
+    let _ ← expectIdentity "STATS after return" "io.nats.micro.v1.stats_response" json id
+    let entries ← arrayMember "STATS after return" json "endpoints"
+    let _ ← expectNat "STATS after return endpoint count" 1 entries.size
+    let entry ← findEndpoint "STATS after return" entries "held"
+    let _ ← expectString "STATS after return subject" "contract.held"
+      (← stringMember "STATS after return" entry "subject")
+    let _ ← expectNat "STATS after return num_requests" 1
+      (← natMember "STATS after return" entry "num_requests")
+    let _ ← expectNat "STATS after return num_errors" 0
+      (← natMember "STATS after return" entry "num_errors")
+    let _ ← expectString "STATS after return last_error" ""
+      (← stringMember "STATS after return" entry "last_error")
+    let _ ← expectNat "STATS after return processing_time" 500
+      (← natMember "STATS after return" entry "processing_time")
+    let _ ← expectNat "STATS after return average_processing_time" 500
+      (← natMember "STATS after return" entry "average_processing_time")
+    let _ ← expectNat "STATS after return data.in_flight" 0
+      (← inFlight "STATS after return" entry)
+    return ()
+
+/-- The held caller's answer echoes its request payload and carries no header
+block. -/
+def expectHeldResponse (message : Nats.Msg) : Except String Unit := do
+  let _ ← ensure (Nats.Wire.viewEqString message.payload "held")
+    s!"the held response payload: expected {repr "held"}, got {repr message.payload}"
+  let _ ← ensure (message.headers == (none : Option Nats.Headers.HeaderBlock))
+    s!"the held response: expected no header block, got {repr message.headers}"
+  return ()
+
 def scenarioSM4 (external : Bool) (port : UInt16) : IO (Except String Unit) := do
   let entered ← IO.Promise.new
   let released ← IO.Promise.new
-  let clock ← scriptedClock #[0, 0]
+  let clock ← scriptedClock #[1000, 1500]
   let definition := definitionOf
     [{ name := "held", metadata := [("kind", "gate")],
        handler := gatedHandler "contract.held" entered released }]
@@ -533,9 +611,8 @@ def scenarioSM4 (external : Bool) (port : UInt16) : IO (Except String Unit) := d
       | .error message => pure (.error message)
       | .ok caller => do
         let task ← IO.asTask (caller.request "contract.held" "held".toUTF8 5000)
-        -- The handler signals entry only after the instrumented wrapper counted
-        -- the request and raised in-flight, so the discoverer observes accepted
-        -- work rather than a race.
+        -- The handler signals entry only after the instrumented wrapper raised
+        -- in-flight, so the discoverer observes running work rather than a race.
         match ← awaitPromise entered "the held endpoint handler" 5000 with
         | .error message => do
           IO.Promise.resolve () released
@@ -543,20 +620,27 @@ def scenarioSM4 (external : Bool) (port : UInt16) : IO (Except String Unit) := d
           let _ ← caller.close
           pure (.error message)
         | .ok () => do
-          let result ← checkInFlight served port
-          IO.Promise.resolve () released
-          let joined ← IO.wait task
-          let _ ← caller.close
-          match result with
-          | .error message => pure (.error message)
-          | .ok () =>
-            match joined with
-            | .error error => pure (.error s!"the held request ended with an IO error: {error}")
-            | .ok (.error refusal) =>
-              pure (.error s!"the held request was refused: {refusal.message}")
-            | .ok (.ok (.error reason)) =>
-              pure (.error s!"the held request did not receive its answer: {repr reason}")
-            | .ok (.ok (.ok _)) => pure (.ok ())
+          let heldResult ← checkInFlight served port
+          match heldResult with
+          | .error message => do
+            IO.Promise.resolve () released
+            let _ ← IO.wait task
+            let _ ← caller.close
+            pure (.error message)
+          | .ok () => do
+            IO.Promise.resolve () released
+            let joined ← IO.wait task
+            let _ ← caller.close
+            let responseResult : Except String Unit ← match joined with
+              | .error error => pure (.error s!"the held request ended with an IO error: {error}")
+              | .ok (.error refusal) =>
+                pure (.error s!"the held request was refused: {refusal.message}")
+              | .ok (.ok (.error reason)) =>
+                pure (.error s!"the held request did not receive its answer: {repr reason}")
+              | .ok (.ok (.ok message)) => pure (expectHeldResponse message)
+            match responseResult with
+            | .error message => pure (.error message)
+            | .ok () => checkReturnedStats served port
 
 /-! ## SM5 — duplicate endpoint subjects -/
 
@@ -759,6 +843,186 @@ def scenarioSM10 (external : Bool) (port : UInt16) : IO (Except String Unit) := 
             | .error message => return .error message
             | .ok () => return .ok ()
 
+/-! ## SM16 — the raising endpoint's delivered error response -/
+
+def scenarioSM16 (external : Bool) (port : UInt16) : IO (Except String Unit) := do
+  let clock ← scriptedClock #[1000, 1500]
+  let definition := definitionOf
+    [{ name := "failing", metadata := [("kind", "fail")],
+       handler := failingHandler "contract.fail" }]
+  withService external clock definition port fun _ => do
+    match ← openClient port with
+    | .error message => return .error message
+    | .ok caller => do
+      let result ← caller.request "contract.fail" "trigger".toUTF8 1000
+      let _ ← caller.close
+      match result with
+      | .error error =>
+        return .error s!"the call on contract.fail ended with an IO error: {error.message}"
+      | .ok (.error reason) =>
+        return .error s!"the call on contract.fail expected a delivered error response binding {repr failingMessage} and \"500\", got no answer: {repr reason}"
+      | .ok (.ok message) =>
+        return expectErrorResponse "contract.fail" message 500 failingMessage
+
+/-! ## SM17 — the typed service-error parser -/
+
+/-- A header block built from literal string field pairs, with no status line. -/
+def headerBlockOf (fields : List (String × String)) : Nats.Headers.HeaderBlock :=
+  { status := none
+    fields := fields.map fun field =>
+      (Nats.Wire.viewOfString field.1, Nats.Wire.viewOfString field.2) }
+
+/-- A header block whose description bytes are not valid UTF-8. -/
+def invalidDescriptionBlock : Nats.Headers.HeaderBlock :=
+  { status := none
+    fields :=
+      [ (Nats.Wire.viewOfString "Nats-Service-Error",
+          Nats.Wire.viewOfBytes (ByteArray.mk #[0xFF]))
+      , (Nats.Wire.viewOfString "Nats-Service-Error-Code",
+          Nats.Wire.viewOfString "500") ] }
+
+/-- One positive parser case: the block and the code and description it binds. -/
+structure ParseCase where
+  label : String
+  headers : Option Nats.Headers.HeaderBlock
+  code : Int
+  description : String
+
+/-- One refusal parser case: the block and the exact typed error it returns. -/
+structure ParseRefusalCase where
+  label : String
+  headers : Option Nats.Headers.HeaderBlock
+  expected : ServiceErrorParseError
+
+/-- The parser returns `.ok` binding exactly `expectedCode` and
+`expectedDescription`. -/
+def expectParsedError (label : String) (headers : Option Nats.Headers.HeaderBlock)
+    (expectedCode : Int) (expectedDescription : String) : Except String Unit := do
+  let parsed ← match parseServiceError headers with
+    | .ok parsed => pure parsed
+    | .error error =>
+      .error s!"{label}: expected parsed error code {expectedCode} and description {repr expectedDescription}, got parse error {repr error}"
+  let _ ← ensure (parsed.code == expectedCode)
+    s!"{label}: expected code {expectedCode}, got {parsed.code}"
+  let _ ← ensure (parsed.description == expectedDescription)
+    s!"{label}: expected description {repr expectedDescription}, got {repr parsed.description}"
+  return ()
+
+/-- The parser returns `.error` equal to `expected`, not merely some refusal. -/
+def expectParseRefusal (label : String) (headers : Option Nats.Headers.HeaderBlock)
+    (expected : ServiceErrorParseError) : Except String Unit := do
+  match parseServiceError headers with
+  | .error error =>
+    ensure (decide (error = expected))
+      s!"{label}: expected parse error {repr expected}, got {repr error}"
+  | .ok parsed =>
+    .error s!"{label}: expected parse error {repr expected}, got parsed {repr parsed}"
+
+def scenarioSM17 (_port : UInt16) : IO (Except String Unit) := do
+  let positiveCases : List ParseCase :=
+    [ { label := "formatted 400"
+        headers := some (formatErrorHeaders 400 "bad request")
+        code := 400
+        description := "bad request" }
+    , { label := "formatted 500 failing handler"
+        headers := some (formatErrorHeaders 500 failingMessage)
+        code := 500
+        description := failingMessage }
+    , { label := "formatted -7"
+        headers := some (formatErrorHeaders (-7) "no such endpoint")
+        code := -7
+        description := "no such endpoint" }
+    , { label := "formatted 0"
+        headers := some (formatErrorHeaders 0 "zero")
+        code := 0
+        description := "zero" }
+    , { label := "literal empty description"
+        headers := some (headerBlockOf
+          [("Nats-Service-Error", ""), ("Nats-Service-Error-Code", "400")])
+        code := 400
+        description := "" }
+    , { label := "literal JSON description"
+        headers := some (headerBlockOf
+          [ ("Nats-Service-Error", "{\"kind\":\"invalid\"}")
+          , ("Nats-Service-Error-Code", "400") ])
+        code := 400
+        description := "{\"kind\":\"invalid\"}" }
+    , { label := "literal UTF-8 description"
+        headers := some (headerBlockOf
+          [ ("Nats-Service-Error", "invalid café — name")
+          , ("Nats-Service-Error-Code", "500") ])
+        code := 500
+        description := "invalid café — name" }
+    , { label := "literal extra field ignored"
+        headers := some (headerBlockOf
+          [ ("X-Trace", "trace-1")
+          , ("Nats-Service-Error", "handler failed")
+          , ("Nats-Service-Error-Code", "500") ])
+        code := 500
+        description := "handler failed" }
+    ]
+  let invalidCodeCases : List ParseRefusalCase :=
+    [ "abc", "+400", "", " 400", "400 ", "-", "1.5", "4e2" ].map fun text =>
+      { label := s!"invalid code {repr text}"
+        headers := some (headerBlockOf
+          [ ("Nats-Service-Error", "boom")
+          , ("Nats-Service-Error-Code", text) ])
+        expected := ServiceErrorParseError.invalidCode }
+  let negativeCases : List ParseRefusalCase :=
+    [ { label := "absent headers"
+        headers := none
+        expected := ServiceErrorParseError.notServiceError }
+    , { label := "empty header block"
+        headers := some (headerBlockOf [])
+        expected := ServiceErrorParseError.notServiceError }
+    , { label := "unrelated field only"
+        headers := some (headerBlockOf [("X-Trace", "trace-1")])
+        expected := ServiceErrorParseError.notServiceError }
+    , { label := "description only"
+        headers := some (headerBlockOf [("Nats-Service-Error", "boom")])
+        expected := ServiceErrorParseError.missingCode }
+    , { label := "code only"
+        headers := some (headerBlockOf [("Nats-Service-Error-Code", "500")])
+        expected := ServiceErrorParseError.missingDescription }
+    , { label := "duplicate description"
+        headers := some (headerBlockOf
+          [ ("Nats-Service-Error", "one")
+          , ("Nats-Service-Error", "two")
+          , ("Nats-Service-Error-Code", "500") ])
+        expected := ServiceErrorParseError.duplicateDescription }
+    , { label := "duplicate description before missing code"
+        headers := some (headerBlockOf
+          [ ("Nats-Service-Error", "one")
+          , ("Nats-Service-Error", "two") ])
+        expected := ServiceErrorParseError.duplicateDescription }
+    , { label := "duplicate code"
+        headers := some (headerBlockOf
+          [ ("Nats-Service-Error", "boom")
+          , ("Nats-Service-Error-Code", "500")
+          , ("Nats-Service-Error-Code", "501") ])
+        expected := ServiceErrorParseError.duplicateCode }
+    , { label := "duplicate code before missing description"
+        headers := some (headerBlockOf
+          [ ("Nats-Service-Error-Code", "500")
+          , ("Nats-Service-Error-Code", "501") ])
+        expected := ServiceErrorParseError.duplicateCode }
+    , { label := "non-UTF-8 description"
+        headers := some invalidDescriptionBlock
+        expected := ServiceErrorParseError.invalidDescription }
+    ] ++ invalidCodeCases
+  let mut outcome : Except String Unit := .ok ()
+  for entry in positiveCases do
+    match outcome with
+    | .error _ => pure ()
+    | .ok () =>
+      outcome := expectParsedError entry.label entry.headers entry.code entry.description
+  for entry in negativeCases do
+    match outcome with
+    | .error _ => pure ()
+    | .ok () =>
+      outcome := expectParseRefusal entry.label entry.headers entry.expected
+  return outcome
+
 /-! ## Entry point -/
 
 def scenarioTitle : String → String
@@ -771,6 +1035,8 @@ def scenarioTitle : String → String
   | "SM8" => "invalid service names are refused with their rule message"
   | "SM9" => "invalid semantic versions are refused with their rule message"
   | "SM10" => "a configured discovery prefix serves the configured subjects"
+  | "SM16" => "a raising endpoint answers with the ADR-32 error response"
+  | "SM17" => "the typed service-error parser binds ADR-32 error headers"
   | _ => "the requested service-micro scenario"
 
 def run (args : List String) : IO UInt32 := do
@@ -805,8 +1071,13 @@ def run (args : List String) : IO UInt32 := do
       match port? with
       | some port => scenarioSM10 external port
       | none => pure (.error "SM10 needs the broker port as its first argument")
+    | "SM16" =>
+      match port? with
+      | some port => scenarioSM16 external port
+      | none => pure (.error "SM16 needs the broker port as its first argument")
+    | "SM17" => scenarioSM17 0
     | other =>
-      pure (.error s!"unknown scenario selector '{other}': expected SM1, SM2, SM3, SM4, SM5, SM6, SM7, SM8, SM9 or SM10")
+      pure (.error s!"unknown scenario selector '{other}': expected SM1, SM2, SM3, SM4, SM5, SM6, SM7, SM8, SM9, SM10, SM16 or SM17")
   match run with
   | .ok () => do
     IO.println s!"PASS {selector} {scenarioTitle selector}"

@@ -4,14 +4,15 @@
 #   nix develop -c bash examples/service-micro/scripts/test.sh SM1
 #   nix develop -c bash examples/service-micro/scripts/test.sh SM1 red
 #
-# SM1–SM4 and SM10 build the example, start an isolated `nats-server` 2.15.3 on
-# a kernel-chosen loopback port, and run `tests/MicroServiceContract.lean` as a
-# discovering client on a connection distinct from the responder's.  SM5, SM6,
-# SM8 and SM9 call the configuration API and start no broker.  SM7 also starts
-# an isolated broker and runs `tests/MicroJsonEscaping.lean`, which serves its
-# own definition and checks that a `$SRV.INFO` response carrying a control
-# character parses as JSON.  The broker and its temporary state are removed by
-# the exit trap, so a run leaves no process and no state behind.
+# SM1–SM4, SM10 and SM16 build the example, start an isolated `nats-server`
+# 2.15.3 on a kernel-chosen loopback port, and run
+# `tests/MicroServiceContract.lean` as a discovering client on a connection
+# distinct from the responder's.  SM5, SM6, SM8 and SM9 call the configuration
+# API, and SM17 calls the service-error parser; they start no broker.  SM7 also
+# starts an isolated broker and runs `tests/MicroJsonEscaping.lean`, which
+# serves its own definition and checks that a `$SRV.INFO` response carrying a
+# control character parses as JSON.  The broker and its temporary state are
+# removed by the exit trap, so a run leaves no process and no state behind.
 #
 # The scenario driver serves the fixture's own definition in-process by default.
 # `MICRO_SERVICE_EXTERNAL_RESPONDER` names a responder executable to start on
@@ -23,9 +24,10 @@
 # The mode is explicit.  `fixed` (the default) serves the fixture's own
 # definition in-process.  `red` requires MICRO_SERVICE_EXTERNAL_RESPONDER and
 # never serves the fixture's own definition, so a red run that forgot its
-# responder cannot silently pass in-process.  Only the SM1–SM4 and SM10 live
-# contract scenarios take a mode: SM5, SM6, SM8 and SM9 configure a definition,
-# and SM7 serves the definition it builds.
+# responder cannot silently pass in-process.  Only the SM1–SM4, SM10 and SM16
+# live contract scenarios take a mode: SM5, SM6, SM8 and SM9 configure a
+# definition, SM17 parses error headers, and SM7 serves the definition it
+# builds.
 #
 # The driver is required: a run without it fails, because an absent scenario
 # must not become a build-only success.
@@ -36,12 +38,12 @@ cd "$package"
 
 selector="${1:-}"
 case "$selector" in
-  SM1|SM2|SM3|SM4) live=1; driver=contract ;;
-  SM5|SM6|SM8|SM9) live=0; driver=contract ;;
+  SM1|SM2|SM3|SM4|SM16) live=1; driver=contract ;;
+  SM5|SM6|SM8|SM9|SM17) live=0; driver=contract ;;
   SM7) live=1; driver=escaping ;;
   SM10) live=1; driver=contract ;;
   *)
-    echo "unknown scenario selector '${selector}': expected SM1, SM2, SM3, SM4, SM5, SM6, SM7, SM8, SM9 or SM10" >&2
+    echo "unknown scenario selector '${selector}': expected SM1, SM2, SM3, SM4, SM5, SM6, SM7, SM8, SM9, SM10, SM16 or SM17" >&2
     exit 2
     ;;
 esac
@@ -64,8 +66,8 @@ case "$mode" in
       exit 2
     fi
     if (( ! live )); then
-      echo "red mode runs a live contract scenario; $selector configures a definition and" >&2
-      echo "starts no broker, so it has no external responder to observe." >&2
+      echo "red mode runs a live contract scenario; $selector is a config-only contract" >&2
+      echo "scenario and starts no broker, so it has no external responder to observe." >&2
       exit 2
     fi
     if [[ -z "${MICRO_SERVICE_EXTERNAL_RESPONDER:-}" ]]; then

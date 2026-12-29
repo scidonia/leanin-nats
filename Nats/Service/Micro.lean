@@ -41,11 +41,18 @@
   `queueGroup` is a single NATS token. Each refusal names the offending value
   in a typed `BuildError`.
 
-  Counting happens in the endpoint handler the responder calls.  The runtime
-  invokes `Handler.respond` only after the pure session accepted the request
-  and scheduled its pending entry, so a counted request is accepted work, and
-  the handler's exception is the runtime's own error path.  Discovery requests
-  are answered by separate handlers and never enter an endpoint's counters.
+  Counting follows ADR-32's handler-return timing in the endpoint handler the
+  responder calls.  The runtime invokes the handler only after the pure session
+  accepted the request and scheduled its pending entry, so a counted request is
+  accepted work.  While a handler runs only `inFlight` is raised; when it
+  returns, `num_requests`, `processing_time` and the in-flight decrement are
+  recorded; when it raises, those return updates also record `num_errors` and
+  `last_error` and the endpoint answers with an ADR-32 service-error response
+  (`formatErrorHeaders` with code `500` and an empty payload) instead of
+  propagating the exception.  The wrapped handler's contract keeps the original
+  relation for normal answers and additionally admits exactly those formatted
+  error responses.  Discovery requests are answered by separate handlers and
+  never enter an endpoint's counters.
 
   The clock is injectable: a caller supplies both a wall clock, read once for
   `STATS.started`, and a monotonic clock, read around each endpoint handler to
@@ -131,18 +138,22 @@ def formatUtc (timestamp : Std.Time.Timestamp) : String :=
 
 /-- One endpoint's counters and timing, as `STATS` reports them.
 
-`lastError` is the last handler exception's message; `STATS` renders it as an
-empty string when there has been none, as ADR-32 specifies.  `processingNanos`
-is the total time spent inside the handler, in nanoseconds, including the time
-a failed handler spent before it raised. -/
+`lastError` is the last handler exception's message, recorded when the handler
+returned with an error; `STATS` renders it as an empty string when there has
+been none, as ADR-32 specifies.  `processingNanos` is the total time spent
+inside the handler, in nanoseconds, including the time a failed handler spent
+before it raised; counters and timing update when the handler returns or
+raises. -/
 structure EndpointStats where
-  /-- Accepted requests the handler was invoked for. -/
+  /-- Accepted requests whose handler returned or raised. -/
   numRequests : Nat := 0
-  /-- Handler invocations that raised. -/
+  /-- Handler invocations that raised, recorded on the handler's error return. -/
   numErrors : Nat := 0
-  /-- The last handler exception's message, when one raised. -/
+  /-- The last handler exception's message, recorded on the handler's error
+  return, when one raised. -/
   lastError : Option String := none
-  /-- Total handler time, in nanoseconds. -/
+  /-- Total handler time, in nanoseconds, recorded when the handler returns or
+  raises. -/
   processingNanos : Nat := 0
   /-- Handlers currently running. -/
   inFlight : Nat := 0
@@ -535,39 +546,78 @@ private structure EndpointRuntime where
   endpoint : Endpoint
   stats : Std.Mutex EndpointStats
 
-/-- Wrap an endpoint handler so its accepted work updates that endpoint's
-counters.
+/-- The relation an instrumented endpoint handler's contract admits beyond its
+original contract: an ADR-32 service-error response, whose header block is
+`formatErrorHeaders`'s output for some code and description and whose payload
+is empty. -/
+private def relatesErrorResponse (headers : Option Headers.HeaderBlock)
+    (bytes : Wire.Bytes) : Prop :=
+  bytes = ByteArray.empty ∧
+    ∃ code description, headers = some (formatErrorHeaders code description)
 
-The request count and the in-flight increment happen before the handler is
-invoked; the in-flight decrement and the duration happen after it returns or
-raises.  A handler that raises is counted as an error with its message, and the
-exception is re-raised so the responder's own fault path still reports it and
-releases the pending entry.  The handler's contract and subject are unchanged:
-the wrapper measures the work, it does not alter what the answer promises. -/
+/-- The error-tolerant contract an endpoint wrapper carries: it accepts what
+the original contract accepts, relates normal answers exactly as the original
+contract does, and additionally admits exactly the formatted ADR-32 error
+responses. -/
+private def errorTolerantContract (contract : Contract) : Contract where
+  accepts := contract.accepts
+  relates := fun payload headers bytes =>
+    contract.relates payload headers bytes ∨ relatesErrorResponse headers bytes
+
+/-- Run one handler invocation under the endpoint's ADR-32 accounting and error
+conversion.
+
+While the work runs only `inFlight` is raised.  On return or failure the
+in-flight decrement, the request count and the duration are recorded; a failure
+additionally records the error count and last-error message, and its answer is
+the formatted ADR-32 error response with code `500` and an empty payload under
+the error-tolerant contract.  A normal answer keeps the original relation's
+proof. -/
+private def account {contract : Contract} {payload : Wire.Bytes}
+    (clock : Clock) (stats : Std.Mutex EndpointStats)
+    (work : IO (Answer contract payload)) :
+    IO (Answer (errorTolerantContract contract) payload) := do
+  let start ← clock.monotonicNanos
+  stats.atomically (modify fun current => { current with
+    inFlight := current.inFlight + 1 })
+  try
+    let answer ← work
+    let stop ← clock.monotonicNanos
+    stats.atomically (modify fun current => { current with
+      inFlight := current.inFlight - 1
+      numRequests := current.numRequests + 1
+      processingNanos := current.processingNanos + (stop - start) })
+    return ⟨answer.response, Or.inl answer.satisfies⟩
+  catch error =>
+    let stop ← clock.monotonicNanos
+    let message := toString error
+    stats.atomically (modify fun current => { current with
+      inFlight := current.inFlight - 1
+      numRequests := current.numRequests + 1
+      numErrors := current.numErrors + 1
+      lastError := some message
+      processingNanos := current.processingNanos + (stop - start) })
+    return ⟨serviceErrorResponse 500 message,
+      Or.inr ⟨rfl, 500, message, rfl⟩⟩
+
+/-- Wrap an endpoint handler so its accepted work updates that endpoint's
+counters and its failures answer with an ADR-32 service error.
+
+Both `respond` and `respondWithPublish` are wrapped through the same accounting
+and error conversion; `respondWithPublish` passes the caller's publish action
+through to the wrapped handler, so a handler overriding either entry point is
+covered.  The handler's subject is unchanged, and its contract is the
+error-tolerant wrapper contract: normal answers uphold the original relation
+and failures answer with the formatted service-error response. -/
 private def instrument (clock : Clock) (stats : Std.Mutex EndpointStats)
     (handler : Handler) : Handler where
   subject := handler.subject
-  contract := handler.contract
-  respond := fun payload headers accepted => do
-    let start ← clock.monotonicNanos
-    stats.atomically (modify fun current => { current with
-      numRequests := current.numRequests + 1
-      inFlight := current.inFlight + 1 })
-    try
-      let answer ← handler.respond payload headers accepted
-      let stop ← clock.monotonicNanos
-      stats.atomically (modify fun current => { current with
-        inFlight := current.inFlight - 1
-        processingNanos := current.processingNanos + (stop - start) })
-      return answer
-    catch error =>
-      let stop ← clock.monotonicNanos
-      stats.atomically (modify fun current => { current with
-        inFlight := current.inFlight - 1
-        numErrors := current.numErrors + 1
-        lastError := some (toString error)
-        processingNanos := current.processingNanos + (stop - start) })
-      throw error
+  contract := errorTolerantContract handler.contract
+  respond := fun payload headers accepted =>
+    account clock stats (handler.respond payload headers accepted)
+  respondWithPublish := fun publish payload headers accepted =>
+    account clock stats
+      (handler.respondWithPublish publish payload headers accepted)
 
 /-- A handler returned for a key owns that key: the lookup compares the
 handler's own subject with the requested key. -/
