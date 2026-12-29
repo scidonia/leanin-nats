@@ -2,7 +2,7 @@
 
 A transport-neutral client for JetStream stream, consumer, message and account
 administration, the direct-get request/response model, one adapter that runs
-the administration client over the LeanIn transport, and fourteen live scenarios
+the administration client over the LeanIn transport, and eighteen live scenarios
 that state what the administration and direct-get operations do, including a
 domain-configured round trip and an account-local mapped/imported prefix.
 
@@ -40,7 +40,8 @@ this directory run it against a local broker that `scripts/test.sh` starts.
   `success: false` is `notDeleted`, never a successful deletion or purge.
 - **Streams.** Under the client's `apiPrefix`, `createStream` sends the complete
   `StreamConfig` — including the modeled mirror and sources, republish,
-  direct-access flags (`allow_direct`,
+  subject transforms (`subject_transform` on the stream and `subject_transforms`
+  on its mirror and sources), direct-access flags (`allow_direct`,
   `mirror_direct`, `allow_msg_ttl`), metadata, placement and compression — and
   returns `Api.Stream.StreamCreateResponse`, whose `did_create` records whether
   the request created the stream. `infoStream` takes an optional
@@ -58,12 +59,14 @@ this directory run it against a local broker that `scripts/test.sh` starts.
 - **Consumers.** `createConsumer stream consumer config` sends one
   `$JS.API.CONSUMER.CREATE.{stream}.{consumer}` request with the complete
   `ConsumerConfig` — including backoff, filter subjects, `max_batch`,
-  `flow_control` and `idle_heartbeat`, and the `flow_control` and
-  `last_per_subject` policy spellings — and returns `ConsumerInfo`;
-  `infoConsumer` returns the same structured description, extended with
-  `paused` and optional `pause_remaining` nanoseconds (absent on the wire
-  decodes to `false` and `none`; the configuration's own `pause_until` stays
-  unmodeled), and `deleteConsumer` returns `ConsumerDeleteResponse`.
+  `flow_control` and `idle_heartbeat`, `pause_until`, `priority_groups`,
+  `priority_policy` (`none`, `overflow`, `pinned_client`, `prioritized`) and
+  `priority_timeout`, and the `flow_control` and `last_per_subject` policy
+  spellings — and returns `ConsumerInfo`; `infoConsumer` returns the same
+  structured description, extended with `paused`, optional `pause_remaining`
+  nanoseconds (absent on the wire decodes to `false` and `none`) and typed
+  `priority_groups` (`PriorityGroupState` entries, absent as empty), and
+  `deleteConsumer` returns `ConsumerDeleteResponse`.
   `pauseConsumer stream consumer pauseUntil` sends one
   `$JS.API.CONSUMER.PAUSE.{stream}.{consumer}` request carrying
   `{"pause_until": pauseUntil}`; `resumeConsumer` sends the same subject with
@@ -134,8 +137,9 @@ this directory run it against a local broker that `scripts/test.sh` starts.
   port must be in `0..65535`.
 - `TransportBridge.JetStream.publishWithAck` is a small facade over
   `Nats.Transport.LeanIn.JetStream.publishWithAck` that returns the stream
-  acknowledgement outcome; AD6–AD10 and AD12–AD14 use it for acknowledged,
-  stored-message setup and fixture seeding and it adds no core model.
+  acknowledgement outcome and forwards an optional trailing per-message TTL;
+  AD6–AD10, AD12–AD14, AD17 and AD18 use it for acknowledged, stored-message
+  setup and fixture seeding, and it adds no core model.
 
 The adapter is example-only. Nothing in `Nats/JetStream/Admin/Client.lean`
 imports it or depends on the transport.
@@ -144,7 +148,7 @@ imports it or depends on the transport.
 
 The example is its own Lake package. It requires the core package at `../..`
 and the LeanIn transport at `../../packages/transport-leanin`; its library
-`JetStreamAdmin` has the adapter as its only root, and its fourteen scenario
+`JetStreamAdmin` has the adapter as its only root, and its eighteen scenario
 drivers are native non-default targets built by the scenario script. From the
 repository root:
 
@@ -169,7 +173,7 @@ The broker, its log and the store are removed on exit; the broker listens on
 loopback only, and the driver has a 120 s timeout. The script prints the broker
 version it observed; the development shell provides `nats-server`, and the runs
 verified for this page printed `nats-server: v2.15.3`. No argument runs AD1;
-`AD2`–`AD14` select the other thirteen, and any other selector exits `2`. From the
+`AD2`–`AD18` select the other seventeen, and any other selector exits `2`. From the
 repository root:
 
 ```bash
@@ -187,6 +191,10 @@ nix develop -c bash examples/jetstream-admin/scripts/test.sh AD11   # AD11
 nix develop -c bash examples/jetstream-admin/scripts/test.sh AD12   # AD12
 nix develop -c bash examples/jetstream-admin/scripts/test.sh AD13   # AD13
 nix develop -c bash examples/jetstream-admin/scripts/test.sh AD14   # AD14
+nix develop -c bash examples/jetstream-admin/scripts/test.sh AD15   # AD15
+nix develop -c bash examples/jetstream-admin/scripts/test.sh AD16   # AD16
+nix develop -c bash examples/jetstream-admin/scripts/test.sh AD17   # AD17
+nix develop -c bash examples/jetstream-admin/scripts/test.sh AD18   # AD18
 ```
 
 A passing run prints one `PASS` line and exits `0`; a failed relation prints
@@ -194,7 +202,7 @@ A passing run prints one `PASS` line and exits `0`; a failed relation prints
 when the selected driver is absent, so an advertised route cannot pass as a
 build-only success.
 
-## The fourteen scenarios
+## The eighteen scenarios
 
 Each administration scenario's actor is a Lean application using the public
 `Nats.JetStream.Admin.Client`; AD4 and AD5 also exercise the public
@@ -207,13 +215,19 @@ domain-configured client with a same-run default-prefix control on a second
 connection, and AD14 uses two authenticated bridge clients on a static
 explicit-accounts broker — account A at `$JS.MINE.API` mapped/imported to
 account B's JetStream API at `$JS.API`, plus an unmapped `$JS.OTHER.API`
-control — with no operator, JWT or resolver plane. The boundary is the
+control — with no operator, JWT or resolver plane. AD15 and AD16 exercise the
+public `ConsumerConfig`/`ConsumerInfo` JSON boundary and live consumer
+operations; AD17 exercises the public `Nats.JetStream.Ttl`/`Submit` publish
+header boundary, the LeanIn acknowledged publish path and live stream expiry;
+AD18 exercises the public `StreamConfig` JSON boundary and live transformed
+storage. The boundary is the
 loopback broker. For AD1–AD5 the broker's own leaf `STREAM.INFO` or
 `CONSUMER.INFO` answer, read through the leaf request builder on the same
 connection, is the state observer; the lifecycle and listing actions are the
-public administration client's. For AD7–AD12 the state observers are the public
-client's own reads — `getMessage`, `infoStream`, `infoConsumer` — and, for
-AD11, a raw `$JS.API.INFO` exchange through the bridge. AD13 and AD14 parse the
+public administration client's. For AD7–AD12 and AD15–AD18 the state observers
+are the public client's own reads — `getMessage`, `infoStream`, `infoConsumer`
+— and, for AD11, a raw `$JS.API.INFO` exchange through the bridge. AD13 and
+AD14 parse the
 broker's `-DV` trace and bind each connection's publications, reply inboxes,
 bodies, data-subject publications and `MAPPING` lines to the typed outcomes;
 because a domain-configured server also accepts `$JS.API` on its default
@@ -227,7 +241,7 @@ error is a setup failure rather than an assertion.
 | AD1, stream lifecycle | `JetStreamAdminAD1Contract.lean` | `createStream` creates `AD1_STREAM` with `max_msgs` 100; the broker's leaf `STREAM.INFO` reports that name and limit before the create response is inspected; `infoStream` reports the same name and limit; `updateStream` submits the complete configuration with `max_msgs` 50, and its response keeps the name and reports the new limit; the post-update info reports 50; `deleteStream` reports success |
 | AD2, consumer lifecycle | `JetStreamAdminAD2Contract.lean` | `createConsumer` creates `AD2_CONSUMER` on `AD2_STREAM`; the broker's leaf `CONSUMER.INFO` reports both names before the create response is inspected; `infoConsumer` reports the same binding; `deleteConsumer` reports success. The consumer has no delivery subject, so the scenario exercises administration only |
 | AD3, list and names | `JetStreamAdminAD3Contract.lean` | after the fixture is seeded and confirmed, `deleteConsumer` is the first effect and a leaf `CONSUMER.INFO` answers a recognized not-found; after re-seeding, `listStreams`, `streamNames`, `listConsumers` and `consumerNames` report the seeded `AD3_STREAM` and `AD3_CONSUMER`; after the later consumer delete the consumer views no longer report it, and after the stream delete the stream views no longer report the stream |
-| AD4, stream config breadth | `JetStreamAdminAD4Contract.lean` | the public `StreamConfig` JSON round trip binds every modeled member — `mirror`, `sources`, `republish`, `allow_direct`, `mirror_direct`, `allow_msg_ttl`, `metadata`, `placement` and `compression` — while mirror/source configs with omitted `subjects` re-encode `subjects: []` and an ordinary control re-encodes `[name]`; live `createStream`/`infoStream` and leaf `STREAM.INFO` report the upstream stream's subjects, `max_msgs`, flags, compression, metadata (admitting the broker's `_nats.*` annotation keys), placement and republish, the mirror's mirror name, inherited `mirror_direct`, metadata, compression and empty subjects, and the sourced stream's source entry, metadata and empty subjects |
+| AD4, stream config breadth | `JetStreamAdminAD4Contract.lean` | the public `StreamConfig` JSON round trip binds the members it exercises — `mirror`, `sources`, `republish`, `allow_direct`, `mirror_direct`, `allow_msg_ttl`, `metadata`, `placement` and `compression` — while mirror/source configs with omitted `subjects` re-encode `subjects: []` and an ordinary control re-encodes `[name]`; live `createStream`/`infoStream` and leaf `STREAM.INFO` report the upstream stream's subjects, `max_msgs`, flags, compression, metadata (admitting the broker's `_nats.*` annotation keys), placement and republish, the mirror's mirror name, inherited `mirror_direct`, metadata, compression and empty subjects, and the sourced stream's source entry, metadata and empty subjects (subject transforms are covered by AD18) |
 | AD5, consumer config breadth | `JetStreamAdminAD5Contract.lean` | the public `ConsumerConfig` JSON round trip binds `backoff`, `filter_subjects`, `max_batch`, `flow_control`, `idle_heartbeat`, `ack_policy: "flow_control"` and `deliver_policy: "last_per_subject"`, writes `flow_control: false` by default and omits absent/empty members, and still refuses `undefined`; live `createConsumer`/`infoConsumer` and leaf `CONSUMER.INFO` report a pull consumer with two filter subjects, backoff and `max_batch` 50, a `last_per_subject` consumer with its filter, and a flow-control push consumer with `ack_policy: "flow_control"`, `flow_control: true`, `idle_heartbeat: 1000000000` and `max_ack_pending: 10` |
 | AD6, direct get | `JetStreamAdminAD6Contract.lean` | after creating `AD6_STREAM` with `allow_direct: true` and storing three messages through acknowledged publishes, `$JS.API.DIRECT.GET.AD6_STREAM` requests built through `Api.Direct` and sent through the bridge decode `.success` by sequence and by last subject for each subject with `Nats-Stream`, `Nats-Subject`, `Nats-Sequence`, a nonempty `Nats-Time-Stamp`, the exact payload and retained headers; a never-stored sequence decodes `.noMessageFound` with status 404 `Message Not Found` |
 | AD7, message get | `JetStreamAdminAD7Contract.lean` | after creating `AD7_STREAM` and storing two messages through acknowledged publishes carrying `Nats-Msg-Id`, `getMessage` on the stored second sequence returns `.ok` binding the subject, the acknowledged stored sequence, the exact payload, a nonempty time and a header block whose parsed `Nats-Msg-Id` field equals the published message id; a never-stored sequence returns `.error (.apiError _)` with code 404, err_code 10037 and description `no message found` |
@@ -238,6 +252,10 @@ error is a setup failure rather than an assertion.
 | AD12, consumer pause and resume | `JetStreamAdminAD12Contract.lean` | with a durable explicit-ack pull consumer and three stored messages, `infoConsumer` before pausing binds `num_pending: 3`, zero ack-pending, redelivered, waiting, delivered and ack-floor fields, `paused: false` and `pause_remaining: none`; `pauseConsumer` with the fixed timestamp `2099-01-01T00:00:00Z` returns `paused: true`, that exact `pause_until` and a positive `pause_remaining`, and `infoConsumer` while paused reports `paused: true`, a positive `pause_remaining` and `num_pending: 3`; `resumeConsumer` returns `paused: false`, `pause_until: "0001-01-01T00:00:00Z"` and `pause_remaining: none`; the post-resume view is unpaused with the pending and stored counts preserved; pausing a missing consumer returns the typed 404/10014 `consumer not found` |
 | AD13, domain API prefix | `JetStreamAdminAD13Contract.lean` | against a broker configured `jetstream { domain: AD13DOM }` with `-DV`, a client configured with `$JS.AD13DOM.API` runs all eighteen administration operations, two acknowledged publishes, direct get through `Api.Direct` and paged listings (1025 streams/consumers); typed results bind the stream, consumer, account `domain: AD13DOM`, stored payloads and headers, while the trace binds exact configured `$JS.AD13DOM.API...` subjects, bodies, the server's mapping lines and unprefixed data-subject publications and payloads; a same-run default-prefix control on its own connection sends exact `$JS.API...` subjects with unchanged payloads |
 | AD14, mapped and imported prefix | `JetStreamAdminAD14Contract.lean` | against a static explicit-accounts `SYS`/`A`/`B` broker with `-DV` (account A mapping `$JS.MINE.API.>` to `$JS.API.>` and importing B's `$JS.API.>` service; B with `jetstream: enabled`), A's `$JS.MINE.API` client creates, inspects, publishes to and deletes `AD14_STREAM`/`AD14_CONSUMER`, each request traced and server-mapped to `$JS.API...`; B at default `$JS.API` observes the same stream, metadata and exact payload/header bytes and reads the stored message; an unmapped `$JS.OTHER.API` control returns `.error (.request .noResponders)` without changing B; A's connection has no direct `$JS.API` publication and data publishes stay on unprefixed `ad14.msg` |
+| AD15, consumer priority/pause config | `JetStreamAdminAD15Contract.lean` | through the public `ConsumerConfig` JSON boundary, a server-shaped config round-trips `pause_until`, `priority_groups`, `priority_policy` (all four spellings) and `priority_timeout`, a minimal config writes `priority_policy: "none"` and omits absent/empty members, and wrong-typed/`null`/unknown forms are refused beside accepted counterparts; live, `createConsumer`/`infoConsumer` report the `pinned_client` consumer with the server's two-minute `120000000000` ns timeout and paused state, `pauseConsumer`/`resumeConsumer` update and clear `pause_until` in the config, and four invalid creates surface typed API errors `(400, 10196)`, `(400, 10178)`, `(400, 10162)` and `(400, 10159)` beside success controls |
+| AD16, priority-group info state | `JetStreamAdminAD16Contract.lean` | literal `CONSUMER.INFO` decodes `priority_groups` into typed `PriorityGroupState` entries (present entries strict, absent as empty, malformed refused) while existing fields stay bound; live, `infoConsumer` on an overflow-policy consumer reports its group with `pinned_ts: "0001-01-01T00:00:00Z"` and no `pinned_client_id`, with `paused: false` and `pause_remaining: none` |
+| AD17, general publish TTL | `JetStreamAdminAD17Contract.lean` | `Nats.JetStream.Ttl` encodes accepted durations and refuses sub-second values, `Submit.publishHeaders?` keeps `Nats-Msg-Id` first and appends `Nats-TTL`, and `Submission.headers?`/`Attempt.retry` carry and refuse TTLs accordingly; live, a 1 s TTL publish on an `allow_msg_ttl` stream expires to the typed 404/10037 missing message while a no-TTL control survives, a 60 s TTL on a 2 s `max_age` stream expires at the bound, a disabled stream refuses a TTL publish with `(400, 10166)`, raw malformed `Nats-TTL` literals return `(400, 10165)`, and client-side zero/sub-second TTLs are refused before exchange |
+| AD18, stream subject transforms | `JetStreamAdminAD18Contract.lean` | the public `StreamConfig` JSON round trip binds top-level `subject_transform` and source/mirror `subject_transforms` (preserving order, omitting absent/empty, refusing wrong-typed/`null`/incomplete forms), and live `createStream` with `in.raw.> -> out.cooked.>` stores `in.raw.a` as `out.cooked.a` while `in.other` is stored unchanged; a sourced stream's `subject_transforms` array survives `createStream`/`infoStream` |
 
 The contract documents behind the scenarios are in `tests/`; each driver
 compares parsed values — typed constructors and their fields, or parsed JSON
@@ -263,7 +281,8 @@ tokens.
 - `../../Nats/JetStream/Config/Stream.lean` and
   `../../Nats/JetStream/Config/Consumer.lean` for the configuration records and
   their JSON instances.
-- `tests/` for the AD1–AD14 contract documents
+- `../../Nats/JetStream/Ttl.lean` for the shared `Nats-TTL` encoder.
+- `tests/` for the AD1–AD18 contract documents
   (`AD1-jetstream-admin-stream-lifecycle.contract.md`,
   `AD2-jetstream-admin-consumer-lifecycle.contract.md`,
   `AD3-jetstream-admin-list-and-names.contract.md`,
@@ -276,6 +295,10 @@ tokens.
   `AD10-jetstream-admin-purge-filter.contract.md`,
   `AD11-jetstream-admin-account-info-limits.contract.md`,
   `AD12-jetstream-admin-consumer-pause.contract.md`,
-  `AD13-jetstream-admin-domain-api-prefix.contract.md` and
-  `AD14-jetstream-admin-account-prefix-remap.contract.md`), and
+  `AD13-jetstream-admin-domain-api-prefix.contract.md`,
+  `AD14-jetstream-admin-account-prefix-remap.contract.md`,
+  `AD15-jetstream-admin-consumer-priority-pause-config.contract.md`,
+  `AD16-jetstream-admin-consumer-priority-info.contract.md`,
+  `AD17-jetstream-admin-publish-ttl.contract.md` and
+  `AD18-jetstream-admin-subject-transforms.contract.md`), and
   `JetStreamAdminSupport.lean` for the LeanIn host and its `withClient` helper.

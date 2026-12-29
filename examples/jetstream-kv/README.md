@@ -73,9 +73,10 @@ here run the adapter against a local broker that `scripts/test.sh` starts.
   `allow_msg_ttl`; it defaults to `false`, and `updateBucket` preserves the
   server's current setting because it rewrites only history, maximum age and
   storage. `put`, `createIfAbsent` and `compareAndUpdate` take an optional
-  `ttlNs`; when present, a TTL of at least one second is encoded as a Go-style
-  seconds string in `Nats-TTL` beside any expected-sequence header, and a
-  shorter TTL is refused as `.invalidRequest` before any exchange. On
+  `ttlNs`; when present, a TTL of at least one second is encoded by the shared
+  `Nats.JetStream.Ttl` encoder as a Go-style seconds string in `Nats-TTL`
+  beside any expected-sequence header, and a shorter TTL is refused as
+  `.invalidRequest` before any exchange. On
   `nats-server v2.15.3` a non-TTL bucket refuses the publish with `(400,
   10166)` and the message is not stored; an accepted TTL key is readable while
   live and then reads `Missing.noMessage` after expiry.
@@ -243,6 +244,7 @@ The contract documents behind the scenarios are in `tests/`; each driver
 - `Nats/JetStream/Get.lean`, `Nats/JetStream/Ack.lean` and
   `Nats/JetStream/ApiPrefix.lean` for the stored-message, publish-acknowledgement
   and API-root models the client uses.
+- `Nats/JetStream/Ttl.lean` for the shared `Nats-TTL` encoder.
 - `tests/` for the contract documents behind the fourteen scenarios, and
   `JetStreamKvSupport.lean` for the LeanIn host and its `withClient` connection
   helper.
