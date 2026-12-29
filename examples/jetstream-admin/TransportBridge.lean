@@ -433,17 +433,19 @@ def submit (client : Client)
   | .ok result => pure result
   | .error error => pure (.error error.message)
 
-/-- Publish one message with a `Nats-Msg-Id` header and wait for the stream's
-classified acknowledgement.
+/-- Publish one message with a `Nats-Msg-Id` header and an optional per-message
+`Nats-TTL`, and wait for the stream's classified acknowledgement.
 
-The reply is the stream's acknowledgement on the request's generated inbox; an
-invalid acknowledgement text or a transport failure is returned as the error
-text. -/
+The header block is built by the shared publish path; a sub-second TTL is
+returned as the error text before any exchange.  The reply is the stream's
+acknowledgement on the request's generated inbox; an invalid acknowledgement
+text or a transport failure is returned as the error text. -/
 def publishWithAck (client : Client) (subject : String) (payload : ByteArray)
-    (messageId : String) (timeoutMs : Nat := 5000) :
+    (messageId : String) (timeoutMs : Nat := 5000)
+    (ttlNs : Option Nat := none) :
     IO (Except String Nats.JetStream.Submit.PublishOutcome) := do
   match ← runClient client.runtime (Nats.Transport.LeanIn.JetStream.publishWithAck
-      client.inner subject payload messageId timeoutMs) with
+      client.inner subject payload messageId timeoutMs ttlNs) with
   | .ok result => pure result
   | .error error => pure (.error error.message)
 

@@ -32,9 +32,19 @@
   submission's message id and changes only the inbox, so every attempt derives
   the same `Nats-Msg-Id` field.
 
+  A submission may also carry a per-message `Nats-TTL` duration in
+  nanoseconds.  `publishHeaders?` builds the ordered block — `Nats-Msg-Id`
+  first and `Nats-TTL` second when present — through the shared
+  `Nats.JetStream.Ttl` encoder, which requires at least one second and refuses
+  a shorter value with the encoder's error text before any publish happens.
+  The server still decides whether the target stream allows per-message TTLs
+  (`allow_msg_ttl`) and applies the TTL's expiry against the stream's own
+  settings.
+
   <https://docs.nats.io/nats-concepts/jetstream/streams#deduplication>
 -/
 import Nats.JetStream.Ack
+import Nats.JetStream.Ttl
 import Nats.Request
 
 namespace Nats
@@ -55,6 +65,20 @@ One field, and its bytes depend only on the id, so a retry that reuses the id
 publishes exactly the block the stream already saw. -/
 def messageIdHeaders (messageId : String) : Headers.HeaderBlock :=
   { fields := [(viewOfString messageIdField, viewOfString messageId)] }
+
+/-- The ordered header block a publish carries for `messageId` and an optional
+per-message TTL.
+
+Without a TTL the block is exactly `messageIdHeaders messageId`.  With a TTL,
+`Nats-Msg-Id` stays first and the encoded `Nats-TTL` field is appended second,
+with its duration produced by `Nats.JetStream.Ttl.field?`.  A refused TTL —
+shorter than one second — returns that encoder's error. -/
+def publishHeaders? (messageId : String) (ttlNs : Option Nat := none) :
+    Except String Headers.HeaderBlock := do
+  match ← Ttl.field? ttlNs with
+  | none => pure (messageIdHeaders messageId)
+  | some ttl =>
+    pure { fields := (messageIdHeaders messageId).fields ++ [ttl] }
 
 /-- The message id a header block carries, when it carries the field this model
 writes.  The key is compared by its exact bytes and the value is read as text;
@@ -149,9 +173,9 @@ def publishOutcomeOfResult? (result : RequestResult) : Except String PublishOutc
 
 /-! ## Submit correlation -/
 
-/-- What a caller submits: the subject and body to publish and the message id a
-retry reuses.  The reply inbox is not part of the submission because the
-transport's bounded request generates it. -/
+/-- What a caller submits: the subject and body to publish, the message id a
+retry reuses and an optional per-message TTL.  The reply inbox is not part of
+the submission because the transport's bounded request generates it. -/
 structure Submission where
   /-- The subject the message is published on. -/
   subject : String
@@ -160,14 +184,18 @@ structure Submission where
   /-- The message id: the identity a retry reuses and the stream deduplicates
   on. -/
   messageId : String
+  /-- The per-message TTL in nanoseconds, when the publish carries one; `none`
+  omits the `Nats-TTL` field. -/
+  ttlNs : Option Nat := none
   deriving Repr, BEq
 
 namespace Submission
 
-/-- The header block a submission publishes: the `Nats-Msg-Id` field built from
-its message id. -/
-def headers (submission : Submission) : Headers.HeaderBlock :=
-  messageIdHeaders submission.messageId
+/-- The header block a submission publishes: `Nats-Msg-Id` built from its
+message id, plus `Nats-TTL` when `ttlNs` is present.  A sub-second TTL is
+refused with the shared encoder's error. -/
+def headers? (submission : Submission) : Except String Headers.HeaderBlock :=
+  publishHeaders? submission.messageId submission.ttlNs
 
 end Submission
 

@@ -199,7 +199,7 @@
      exchange each produced: `Client.put client "KV11B" "a" payload (ttlNs :=
      some 1500000000)` — `exchange.subject == Key.subject "KV11B" "a"`;
      `exchange.headers` is `some block` with `block.status == none`,
-     `block.fields == [(viewOfString ttlHeader, viewOfString "1.5s")]`, the
+     `block.fields == [(viewOfString Nats.JetStream.Ttl.header, viewOfString "1.5s")]`, the
      encoded block's UTF-8 text equal to `"NATS/1.0\r\nNats-TTL:
      1.5s\r\n\r\n"`, and the parsed block equal to `block`; the result is
      `.ok ack` with `ack.stream == "KV_KV11B"`, `ack.seq == 7`, `ack.duplicate
@@ -210,14 +210,14 @@
      "KV11B" "a"`; `exchange.headers` is `some block` with `block.status ==
      none`, `block.fields == [(viewOfString
      expectedLastSubjectSequenceHeader, viewOfString "0"), (viewOfString
-     ttlHeader, viewOfString "1.5s")]`, encoded text
+     Nats.JetStream.Ttl.header, viewOfString "1.5s")]`, encoded text
      `"NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: 0\r\nNats-TTL:
      1.5s\r\n\r\n"`, and parsed block equal to `block`; result `.ok ack`.
      `Client.compareAndUpdate client "KV11B" "a" 42 payload (ttlNs := some
      1000000001)`: `exchange.subject == Key.subject "KV11B" "a"`;
      `exchange.headers` is `some block` with `block.status == none`,
      `block.fields == [(viewOfString expectedLastSubjectSequenceHeader,
-     viewOfString "42"), (viewOfString ttlHeader, viewOfString
+     viewOfString "42"), (viewOfString Nats.JetStream.Ttl.header, viewOfString
      "1.000000001s")]`, encoded text `"NATS/1.0\r\nNats-Expected-Last-Subject-Sequence:
      42\r\nNats-TTL: 1.000000001s\r\n\r\n"`, and parsed block equal to
      `block`; result `.ok ack`. The capturing host observes exactly 4

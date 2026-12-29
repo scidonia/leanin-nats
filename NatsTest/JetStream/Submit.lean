@@ -17,6 +17,11 @@
 
   The retry check asserts that a retry keeps the submission — and so its
   `Nats-Msg-Id` header block — and changes only the inbox and the settled flag.
+  The header check pins `publishHeaders?` and `Submission.headers?`: a no-TTL
+  block is byte-identical to `messageIdHeaders`, a TTL block keeps
+  `Nats-Msg-Id` first and appends `Nats-TTL` with the shared encoder's seconds
+  spelling, and a sub-second TTL is refused with the encoder's message before
+  any publish.
   The window check absorbs the acknowledgement that stores the retried
   submission, then the duplicate and the refusal, and asserts the
   acknowledgements report one stored message; a second message id stored
@@ -184,27 +189,92 @@ private def settledAttempt : Attempt :=
 /-- The retry's fresh inbox. -/
 private def retryInbox : String := "_INBOX.r5.caller.9"
 
-/-- A retry keeps the submission — subject, payload and message id — and so
+/-- A retry keeps the submission — subject, payload, message id and TTL — and so
 publishes exactly the header block the first attempt published; it changes only
 the inbox and the settled flag. -/
 def retryIdentity : IO Result :=
   let name :=
     "a retry keeps the submission's message id and header block and changes only the inbox"
   let retried := Attempt.retry settledAttempt retryInbox
-  let before := Submission.headers workSubmission
-  let after := Submission.headers retried.submission
-  let id := messageIdOf after
+  let before := Submission.headers? workSubmission
+  let after := Submission.headers? retried.submission
+  let id := after.toOption.bind messageIdOf
+  let ttlSubmission : Submission := { workSubmission with ttlNs := some 1500000000 }
+  let ttlRetried := Attempt.retry
+    { settledAttempt with submission := ttlSubmission } retryInbox
   check name
     (retried.submission == workSubmission &&
       retried.submission.messageId == "job-4711" &&
-      after == before &&
+      retried.submission.ttlNs == none &&
+      after.toOption == before.toOption &&
+      after.toOption.isSome &&
       id == some "job-4711" &&
       messageIdField == "Nats-Msg-Id" &&
       retried.inbox == retryInbox &&
-      retried.settled == false)
+      retried.settled == false &&
+      ttlRetried.submission.ttlNs == some 1500000000 &&
+      (Submission.headers? ttlRetried.submission).toOption ==
+        (Submission.headers? ttlSubmission).toOption &&
+      (Submission.headers? ttlRetried.submission).toOption.isSome)
     s!"submission kept {retried.submission == workSubmission}, \
-      message id {repr retried.submission.messageId}, header block kept {after == before}, \
-      header id {repr id}, inbox {repr retried.inbox}, settled {retried.settled}"
+      message id {repr retried.submission.messageId}, \
+      header block kept {after.toOption == before.toOption}, \
+      header id {repr id}, inbox {repr retried.inbox}, settled {retried.settled}, \
+      ttl kept {ttlRetried.submission.ttlNs == some 1500000000}, \
+      ttl header kept {(Submission.headers? ttlRetried.submission).toOption == (Submission.headers? ttlSubmission).toOption}"
+
+/-- The encoded wire text of a header block, when it encodes. -/
+private def encodedText (block : HeaderBlock) : Option String :=
+  match HeaderBlock.encode block with
+  | .ok bytes => String.fromUTF8? bytes
+  | .error _ => none
+
+/-- Publish headers bind `Nats-Msg-Id` first and append `Nats-TTL` from the
+shared encoder when a TTL is present: no TTL is byte-identical to
+`messageIdHeaders`, a TTL block carries the exact ordered wire text, and a
+sub-second or zero TTL is refused with the encoder's one-second message while
+the minimum accepted value and a TTL-bearing submission encode in the same run. -/
+def ttlHeaders : IO Result :=
+  let name :=
+    "publish headers keep Nats-Msg-Id first, append Nats-TTL only when present and refuse sub-second TTLs"
+  let baseBlock := messageIdHeaders "job-4711"
+  let baseWire := "NATS/1.0\r\nNats-Msg-Id: job-4711\r\n\r\n"
+  let ttlWire := "NATS/1.0\r\nNats-Msg-Id: job-4711\r\nNats-TTL: 1.5s\r\n\r\n"
+  let noTtl := publishHeaders? "job-4711"
+  let ttlBlock := publishHeaders? "job-4711" (some 1500000000)
+  let minimum := publishHeaders? "job-4711" (some 1000000000)
+  let defaultSubmission := Submission.headers? workSubmission
+  let ttlSubmission : Submission := { workSubmission with ttlNs := some 1500000000 }
+  let submissionTtl := Submission.headers? ttlSubmission
+  let tupleOk :=
+    match noTtl, ttlBlock, minimum, defaultSubmission, submissionTtl with
+    | .ok base, .ok withTtl, .ok minBlock, .ok defaultBlock, .ok submissionBlock =>
+      base == baseBlock &&
+        encodedText base == some baseWire &&
+        base.fields.length == 1 &&
+        withTtl.fields.length == 2 &&
+        encodedText withTtl == some ttlWire &&
+        withTtl.fields.head? ==
+          some (Wire.viewOfString messageIdField, Wire.viewOfString "job-4711") &&
+        withTtl.fields.getLast? ==
+          some (Wire.viewOfString Ttl.header, Wire.viewOfString "1.5s") &&
+        encodedText minBlock ==
+          some "NATS/1.0\r\nNats-Msg-Id: job-4711\r\nNats-TTL: 1s\r\n\r\n" &&
+        defaultBlock == baseBlock &&
+        submissionBlock == withTtl
+    | _, _, _, _, _ => false
+  let refused :=
+    [publishHeaders? "job-4711" (some 0),
+      publishHeaders? "job-4711" (some 999999999),
+      Submission.headers? { workSubmission with ttlNs := some 500000000 }].all fun result =>
+      match result with
+      | .error message =>
+        message.contains "at least one second" &&
+          message.contains "1000000000"
+      | .ok _ => false
+  check name (tupleOk && refused)
+    s!"no TTL {repr noTtl}, ttl {repr ttlBlock}, minimum {repr minimum}, \
+      submission {repr submissionTtl}, refused {refused}"
 
 /-- The stream's duplicate window as the acknowledgements report it: storing the
 message stores one entry, the duplicate answer for the same message id adds no
@@ -306,8 +376,9 @@ def run : IO (List Result) := do
   let settled ← settlement
   let outcomes ← requestOutcomes
   let retried ← retryIdentity
+  let headers ← ttlHeaders
   let windowed ← duplicateWindow
   let routed ← routeDistinguishesAckFromResult
-  return [classified, settled, outcomes, retried, windowed, routed]
+  return [classified, settled, outcomes, retried, headers, windowed, routed]
 
 end NatsTest.JetStream.Submit

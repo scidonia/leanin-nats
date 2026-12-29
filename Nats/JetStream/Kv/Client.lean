@@ -24,10 +24,11 @@
     store accepted it.  A create and an update carry the expected
     last-subject-sequence header; a put, a create and an update may also carry
     `Nats-TTL` for a per-entry time-to-live when the bucket's stream allows it
-    (`allow_msg_ttl`), with the server requiring a duration of at least one
-    second and refusing a disabled stream's TTL as `(400, 10166)` and an
-    invalid one as `(400, 10165)`.  A delete carries the `KV-Operation: DEL`
-    tombstone header, and a delete and a purge carry no TTL;
+    (`allow_msg_ttl`), encoded by the shared `Nats.JetStream.Ttl` module, with
+    the server requiring a duration of at least one second and refusing a
+    disabled stream's TTL as `(400, 10166)` and an invalid one as
+    `(400, 10165)`.  A delete carries the `KV-Operation: DEL` tombstone header,
+    and a delete and a purge carry no TTL;
   * a read is `$JS.API.STREAM.MSG.GET.KV_<bucket>` with `last_by_subj` set to
     the key's subject, and the response's message or its terminal API error
     decides the outcome;
@@ -620,8 +621,9 @@ private def publish (client : Client transportError) (subject : String)
 /-- Publish a modeled mutation with an optional per-entry TTL.
 
 The mutation's subject is checked with the key grammar and its header block is
-built by `Mutation.headersWith?` before any exchange: a refused key or a
-refused TTL is `MutationError.invalidRequest` and reaches no host callback. -/
+built by `Mutation.headersWith?`, using the shared `Nats.JetStream.Ttl`
+encoder, before any exchange: a refused key or a refused TTL is
+`MutationError.invalidRequest` and reaches no host callback. -/
 private def publishMutationWithTtl (client : Client transportError)
     (mutation : Mutation) (payload : ByteArray) (ttlNs : Option Nat) :
     IO (Except (MutationError transportError) Ack.PubAck) := do
