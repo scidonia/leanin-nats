@@ -3,15 +3,15 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    # The `sc-http-lean` v0.34.2 release commit (705c54b8, the peeled commit
-    # the annotated tag `38defa330872417407324cc42a55c709b4b5c90f` dereferences
-    # to) supplies the root `http` package and the sibling `«transport-leanin»`
+    # The `sc-http-lean` v0.34.3 release commit (e51a749c, the peeled commit
+    # the annotated tag object `4797719f7087b36223473b8bc3f15ea368e286a1`
+    # dereferences to) supplies the root `http` package and the sibling `«transport-leanin»`
     # and `«websocket-leanin»` sub-packages that carry the WebSocket connection
     # layer (`WebSocketLeanin`) over the LeanIn carrier. It is a plain source
     # tree (no flake) so the sandbox check can place the whole tree at the path
     # Lake is told to use, without a network fetch.
     sc-http-lean = {
-      url = "github:scidonia/sc-http-lean/705c54b8b8ded60cf364067d30e15096d7cffcb0";
+      url = "github:scidonia/sc-http-lean/e51a749c06958cfa45f1b640d670bad9dcec1b6e";
       flake = false;
     };
     # The verified TLS session the LeanIn carrier uses: the shared `sc_tls`
@@ -23,10 +23,10 @@
       url = "github:scidonia/sc-tls-lean/d6496a88f9a08288b9fb418a40144095175deb86";
       flake = false;
     };
-    # The LeanIn runtime, pinned to the v0.35.0 release commit. LeanIn v0.35.0
+    # The LeanIn runtime, pinned to the v0.36.0 release commit. LeanIn v0.36.0
     # declares no `sc_tls` dependency of its own; `packages/transport-leanin`
     # therefore declares `sc_tls` v0.9.0 directly, at the revision
-    # `sc-tls-lean-v09` above names. LeanIn v0.35.0 splits its core into the
+    # `sc-tls-lean-v09` above names. LeanIn v0.36.0 splits its core into the
     # package-relative `leanin-core` package, which resolves as an inherited
     # path package under the staged `leanin` tree. This root-flake input is a
     # separate declaration from the package's Lake dependency, and its revision
@@ -34,7 +34,7 @@
     # resolves the package dependency into that package's own `.lake/packages`
     # directory.
     leanin = {
-      url = "github:scidonia/leanin/919801f4aae2acb81992d727fce05d5dc84fe33e";
+      url = "github:scidonia/leanin/02b5feb520ee03e2a33eef7cb38591c84be6e70a";
       flake = false;
     };
   };

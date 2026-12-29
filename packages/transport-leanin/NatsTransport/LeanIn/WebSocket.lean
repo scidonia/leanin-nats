@@ -56,7 +56,7 @@ server name and the mandatory-verification handshake completion rather than an
 independently observed flag because pinned `sc_tls` v0.9.0 exposes no client
 facts query (sc-tls-lean #27).
 
-**One writer and one closing path.** The adapter runs over `WebSocketLeanin` v0.34.2 and
+**One writer and one closing path.** The adapter runs over `WebSocketLeanin` v0.34.3 and
 adopts its additive W3 client surface: one `SendMailbox` per connection, opened with
 `Config.writeQueue`, carries every view `write` chunk and every `sendBinary` chunk as one
 `.binary` `OutboundMessage` in mailbox FIFO order; the call completes only after
