@@ -17,6 +17,8 @@
 #   AD12               consumer pause/resume with structured info: JetStreamAdminAD12Contract.lean
 #   AD13               domain-configured admin/direct-get/publish API and trace: JetStreamAdminAD13Contract.lean
 #   AD14               explicit-accounts prefix/remap admin API and trace: JetStreamAdminAD14Contract.lean
+#   AD15               consumer priority/pause config round-trip with refusals: JetStreamAdminAD15Contract.lean
+#   AD16               typed consumer priority-group info state: JetStreamAdminAD16Contract.lean
 #
 # The broker is `nats-server -js` with a store directory under this run's
 # temporary directory, listening on a kernel-chosen loopback port.  The script
@@ -37,7 +39,7 @@
 #
 # Run from the flake's shell:
 #
-#   nix develop -c bash examples/jetstream-admin/scripts/test.sh [AD2|AD3|AD4|AD5|AD6|AD7|AD8|AD9|AD10|AD11|AD12|AD13|AD14]
+#   nix develop -c bash examples/jetstream-admin/scripts/test.sh [AD2|AD3|AD4|AD5|AD6|AD7|AD8|AD9|AD10|AD11|AD12|AD13|AD14|AD15|AD16]
 set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -60,8 +62,10 @@ case "$selector" in
   AD12) driver="JetStreamAdminAD12Contract.lean"; target="jetstream-admin-ad12-contract" ;;
   AD13) driver="JetStreamAdminAD13Contract.lean"; target="jetstream-admin-ad13-contract" ;;
   AD14) driver="JetStreamAdminAD14Contract.lean"; target="jetstream-admin-ad14-contract" ;;
+  AD15) driver="JetStreamAdminAD15Contract.lean"; target="jetstream-admin-ad15-contract" ;;
+  AD16) driver="JetStreamAdminAD16Contract.lean"; target="jetstream-admin-ad16-contract" ;;
   *)
-    echo "unknown scenario selector '$selector': expected AD1, AD2, AD3, AD4, AD5, AD6, AD7, AD8, AD9, AD10, AD11, AD12, AD13 or AD14" >&2
+    echo "unknown scenario selector '$selector': expected AD1, AD2, AD3, AD4, AD5, AD6, AD7, AD8, AD9, AD10, AD11, AD12, AD13, AD14, AD15 or AD16" >&2
     exit 2
     ;;
 esac

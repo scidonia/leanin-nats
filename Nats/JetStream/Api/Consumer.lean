@@ -46,9 +46,13 @@
   `pause_remaining` nanoseconds.  Both are optional on the wire and decode to
   `false` and `none` when absent, because the server omits them when the
   consumer is unpaused; a present member is still decoded strictly.  The
-  configuration's own `pause_until` member stays unmodeled, as do the
-  clustered and push-only `push_bound`, `cluster` and `priority_groups`
-  members.
+  configuration the description carries models its own `pause_until` and
+  priority-group members.  The description also models its `priority_groups`
+  array as typed `PriorityGroupState` entries: an absent member decodes to
+  the empty array, while a present member must be an array of objects each
+  carrying a required string `group` and optional string `pinned_client_id`
+  and `pinned_ts`.  The clustered and push-only `push_bound` and `cluster`
+  members remain unmodeled.
 -/
 import Lean.Data.Json
 import Nats.Subject
@@ -444,6 +448,18 @@ private def optionalNatMember (label : String) (key : String) (json : Json) :
     pure (some natural)
   | .error _ => pure none
 
+/-- An optional array member whose elements the caller decodes: an absent key
+is empty, while a present value must be an array and a `null` or wrong-typed
+value is refused. -/
+private def optionalStrictArrayMember (label : String) (key : String) (json : Json) :
+    Except String (Array Json) :=
+  match json.getObjVal? key with
+  | .ok value =>
+    match value.getArr? with
+    | .ok elements => pure elements
+    | .error _ => throw s!"{label} member {key} must be an array, got {value.compress}"
+  | .error _ => pure #[]
+
 /-- A consumer's delivery position: the consumer sequence, the stream sequence
 it corresponds to, and when the consumer last delivered for it. -/
 structure SequenceInfo where
@@ -472,6 +488,42 @@ def ofJson? (json : Json) : Except String SequenceInfo := do
 instance : FromJson SequenceInfo := ⟨ofJson?⟩
 
 end SequenceInfo
+
+/-- One entry of a consumer's priority-group state as the server reports it.
+
+`group` is the group name; `pinned_client_id` is the client currently pinned
+in that group when one is pinned, and `pinned_ts` is the pin timestamp the
+server reports, including the zero time `"0001-01-01T00:00:00Z"` for an
+unpinned group. -/
+structure PriorityGroupState where
+  /-- The priority group name. -/
+  group : String
+  /-- The client pinned in this group, when one is pinned. -/
+  pinned_client_id : Option String := none
+  /-- When the pin was taken, as the RFC 3339 string the server reports. -/
+  pinned_ts : Option String := none
+  deriving Repr, DecidableEq, BEq
+
+namespace PriorityGroupState
+
+/-- Decode a priority-group entry from a JSON object.  `group` is required and
+must be a string; `pinned_client_id` and `pinned_ts` are optional strings and
+are decoded strictly when present.  Members this layer does not model are
+ignored. -/
+def ofJson? (json : Json) : Except String PriorityGroupState := do
+  match json.getObj? with
+  | .ok _ => pure ()
+  | .error _ =>
+    throw s!"priority group state must be a JSON object; got {json.compress}"
+  let group ← stringMember "priority group state" "group" json
+  let pinnedClientId ←
+    optionalStringMember "priority group state" "pinned_client_id" json
+  let pinnedTs ← optionalStringMember "priority group state" "pinned_ts" json
+  pure { group, pinned_client_id := pinnedClientId, pinned_ts := pinnedTs }
+
+instance : FromJson PriorityGroupState := ⟨ofJson?⟩
+
+end PriorityGroupState
 
 /-- The consumer description a `CONSUMER.CREATE` and a `CONSUMER.INFO`
 response both carry. -/
@@ -505,14 +557,19 @@ structure ConsumerInfo where
   server reports it.  The server omits this member when the consumer is not
   paused; a present wrong-typed or negative value is refused. -/
   pause_remaining : Option Nat := none
+  /-- The consumer's priority-group pin states.  The server omits this member
+  when no group state is reported, so an absent member decodes as empty; a
+  present array is decoded strictly into `PriorityGroupState` entries. -/
+  priority_groups : Array PriorityGroupState := #[]
   deriving Repr, DecidableEq, BEq
 
 namespace ConsumerInfo
 
 /-- Decode a consumer description from a JSON object.  Members this layer does
-not model, such as a cluster description, a push-binding flag or priority
-groups, are ignored.  The optional pause members decode to `false` and `none`
-when absent and are decoded strictly when present. -/
+not model, such as a cluster description or a push-binding flag, are ignored.
+The optional pause members decode to `false` and `none` when absent and are
+decoded strictly when present.  `priority_groups` decodes to empty when absent
+and strictly as an array of `PriorityGroupState` objects when present. -/
 def ofJson? (json : Json) : Except String ConsumerInfo := do
   match json.getObj? with
   | .ok _ => pure ()
@@ -530,6 +587,9 @@ def ofJson? (json : Json) : Except String ConsumerInfo := do
   let ts ← stringMember "consumer response" "ts" json
   let paused ← optionalBoolMember "consumer response" "paused" json
   let pauseRemaining ← optionalNatMember "consumer response" "pause_remaining" json
+  let priorityGroupElements ←
+    optionalStrictArrayMember "consumer response" "priority_groups" json
+  let priorityGroups ← priorityGroupElements.mapM PriorityGroupState.ofJson?
   pure
     { stream_name := streamName
       name, created, config, delivered
@@ -540,7 +600,8 @@ def ofJson? (json : Json) : Except String ConsumerInfo := do
       num_pending := numPending
       ts
       paused
-      pause_remaining := pauseRemaining }
+      pause_remaining := pauseRemaining
+      priority_groups := priorityGroups }
 
 instance : FromJson ConsumerInfo := ⟨ofJson?⟩
 
