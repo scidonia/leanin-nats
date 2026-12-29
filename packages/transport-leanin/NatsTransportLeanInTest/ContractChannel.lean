@@ -843,6 +843,26 @@ private def brokerSleep (milliseconds : Nat) : IO Unit :=
     let sleep ← Std.Async.Sleep.mk (Std.Time.Millisecond.Offset.ofNat milliseconds)
     Std.Async.Sleep.wait sleep
 
+/-- Poll the broker's exit at 50 ms intervals for at most `fuel` steps. -/
+private partial def brokerAwaitExit {cfg : IO.Process.StdioConfig}
+    (child : IO.Process.Child cfg) (fuel : Nat) : IO Bool := do
+  match ← child.tryWait with
+  | some _ => pure true
+  | none =>
+    if fuel == 0 then pure false
+    else do
+      brokerSleep 50
+      brokerAwaitExit child (fuel - 1)
+
+/-- The broker log content for a timeout diagnostic; unreadable logs are named. -/
+private def readLogForTimeout (logFile : System.FilePath) : IO String := do
+  try
+    IO.FS.readFile logFile
+  catch error =>
+    match error with
+    | .noFileOrDirectory .. => pure ""
+    | _ => pure s!"<cannot read broker log {logFile}: {error}>"
+
 /-- A running broker, its log and the way to stop it. -/
 private structure Broker where
   /-- The loopback port the listener bound. -/
@@ -901,10 +921,23 @@ private def schemeUrlPrefix : String → String
   | "wss" => "wss://127.0.0.1:"
   | _ => ""
 
-/-- Wait for the server's ports file, then read the scheme's port from it. -/
+/-- Wait for the server's ports file, then read the scheme's port from it. A
+present-but-partial ports file is retried until the deadline; a timeout reports
+the ports file content and the broker log. -/
 private partial def waitForPort {cfg : IO.Process.StdioConfig} (directory : System.FilePath)
-    (child : IO.Process.Child cfg) (marker : String) : Nat → IO UInt16
-  | 0 => throw (IO.userError "nats-server did not write a ports file within the deadline")
+    (logFile : System.FilePath) (child : IO.Process.Child cfg) (marker : String) :
+    Nat → IO UInt16
+  | 0 => do
+    let logText ← readLogForTimeout logFile
+    let entries ← directory.readDir
+    match entries.find? (fun entry => entry.fileName.endsWith ".ports") with
+    | some entry =>
+      let ports ← IO.FS.readFile (IO.FS.DirEntry.path entry)
+      throw (IO.userError s!"nats-server wrote a ports file with no {marker} URL within the \
+deadline: {ports}\nbroker log:\n{logText}")
+    | none =>
+      throw (IO.userError s!"nats-server did not write a ports file within the deadline\n\
+broker log:\n{logText}")
   | fuel + 1 => do
     let entries ← directory.readDir
     match entries.find? (fun entry => entry.fileName.endsWith ".ports") with
@@ -913,14 +946,20 @@ private partial def waitForPort {cfg : IO.Process.StdioConfig} (directory : Syst
       match portAfter ports marker with
       | some port => return port
       | none =>
-        throw (IO.userError s!"nats-server wrote a ports file with no {marker} URL: {ports}")
+        match ← child.tryWait with
+        | some code =>
+          throw (IO.userError s!"nats-server exited with status {code} before writing a \
+{marker} URL in its ports file: {ports}")
+        | none =>
+          brokerSleep 20
+          waitForPort directory logFile child marker fuel
     | none =>
       match ← child.tryWait with
       | some code =>
         throw (IO.userError s!"nats-server exited with status {code} before writing its ports file")
       | none =>
         brokerSleep 20
-        waitForPort directory child marker fuel
+        waitForPort directory logFile child marker fuel
 
 /-- Run `action` against a freshly started broker of `scheme`, and stop the
 broker afterwards however the action ends. -/
@@ -943,13 +982,11 @@ private def withBroker {α : Type} (scheme : String) (certFile keyFile : System.
       | some _ => pure ()
       | none => do
         child.kill
-        brokerSleep 100
-        match ← child.tryWait with
-        | some _ => pure ()
-        | none => do
+        unless ← brokerAwaitExit child 40 do
           let _ ← IO.Process.output { cmd := "kill", args := #["-9", toString child.pid] }
-          let _ ← child.wait
-          pure ()
+          unless ← brokerAwaitExit child 100 do
+            throw <| IO.userError s!"the broker (pid {child.pid}) did not exit within 5 s of a \
+forced kill and may still be running"
     let log : IO String := do
       try
         IO.FS.readFile logFile
@@ -958,7 +995,7 @@ private def withBroker {α : Type} (scheme : String) (certFile keyFile : System.
         | .noFileOrDirectory .. => pure ""
         | _ => throw <| IO.userError s!"cannot read the broker log {logFile}: {error}"
     try
-      let port ← waitForPort directory child (schemeUrlPrefix scheme) 500
+      let port ← waitForPort directory logFile child (schemeUrlPrefix scheme) 1500
       action { port, log, stop }
     finally
       stop
@@ -6208,13 +6245,11 @@ private def withConfiguredTlsBroker {α : Type} (tlsConfig : String)
       | some _ => pure ()
       | none => do
         child.kill
-        brokerSleep 100
-        match ← child.tryWait with
-        | some _ => pure ()
-        | none => do
+        unless ← brokerAwaitExit child 40 do
           let _ ← IO.Process.output { cmd := "kill", args := #["-9", toString child.pid] }
-          let _ ← child.wait
-          pure ()
+          unless ← brokerAwaitExit child 100 do
+            throw <| IO.userError s!"the broker (pid {child.pid}) did not exit within 5 s of a \
+forced kill and may still be running"
     let log : IO String := do
       try
         IO.FS.readFile logFile
@@ -6223,7 +6258,7 @@ private def withConfiguredTlsBroker {α : Type} (tlsConfig : String)
         | .noFileOrDirectory .. => pure ""
         | _ => throw <| IO.userError s!"cannot read the broker log {logFile}: {error}"
     try
-      let port ← waitForPort directory child (schemeUrlPrefix "tls") 500
+      let port ← waitForPort directory logFile child (schemeUrlPrefix "tls") 1500
       action { port, log, stop }
     finally
       stop
@@ -7228,13 +7263,11 @@ private def withConfiguredWssBroker {α : Type} (certFile keyFile : System.FileP
       | some _ => pure ()
       | none => do
         child.kill
-        brokerSleep 100
-        match ← child.tryWait with
-        | some _ => pure ()
-        | none => do
+        unless ← brokerAwaitExit child 40 do
           let _ ← IO.Process.output { cmd := "kill", args := #["-9", toString child.pid] }
-          let _ ← child.wait
-          pure ()
+          unless ← brokerAwaitExit child 100 do
+            throw <| IO.userError s!"the broker (pid {child.pid}) did not exit within 5 s of a \
+forced kill and may still be running"
     let log : IO String := do
       try
         IO.FS.readFile logFile
@@ -7243,7 +7276,7 @@ private def withConfiguredWssBroker {α : Type} (certFile keyFile : System.FileP
         | .noFileOrDirectory .. => pure ""
         | _ => throw <| IO.userError s!"cannot read the broker log {logFile}: {error}"
     try
-      let port ← waitForPort directory child (schemeUrlPrefix "wss") 500
+      let port ← waitForPort directory logFile child (schemeUrlPrefix "wss") 1500
       action { port, log, stop }
     finally
       stop
