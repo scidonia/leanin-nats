@@ -63,21 +63,24 @@ non-default executables built by target name, and each compiles its own root mod
 
 ## The pinned LeanIn source
 
-LeanIn is a git pin, not a vendored tree, at the `v0.35.0` release:
+LeanIn is a git pin, not a vendored tree, at the `v0.36.0` release:
 
-`919801f4aae2acb81992d727fce05d5dc84fe33e`
+`02b5feb520ee03e2a33eef7cb38591c84be6e70a`
 (`https://github.com/scidonia/leanin`; `flake.lock` node read-back holds
-`narHash` `sha256-Qn4+zgBz56M0Ar8zc4JT4MIf5zKGG1MrbLoGdgwWL98=` and
-`lastModified` `1798389182`; additive public API with no public API change to
+`narHash` `sha256-zQvp8SShdlwSfXIYF9OokxETxefFsdLUn5LdhT+ZUrc=` and
+`lastModified` `1798479674`; additive public API with no public API change to
 existing run/spawn/spawnAwait signatures and no new classifier, effect-verb or
-awaitability row; #327/#328 `Task.Local` propagation and typed `TraceContext`
-with hidden `__asyncLocal` in generated runners; #329 opt-in metered
-task-lifecycle counters; #319 native owner-close wait-slot Stage 0 and
-`PinnedConn` fallback registration; #332 carried `IoSource` cross-carrier
-wake; compile-cone source-compatible)
+awaitability row; #334 adds `Pinned.local`/`Pinned.withLocal` for ambient
+`Task.Local` in `Pinned` computations with lexical restore, entry seeding from
+firing `Task.Ctx.local`, propagation through `Pinned` ops/derived contexts,
+compiled/hand-written `Task.EAsync` wrappers seeing `ctx.«local»`, and
+per-request keep-alive installation via `withLocal`; existing `Pinned`
+signatures/awaitability unchanged; only non-test/non-doc source change
+`LeanIn/Runtime/Net.lean`; this repository does not call `Pinned.local`/
+`withLocal` and needs no source adaptation; compile-cone source-compatible)
 
 The package's Lake `require` names that commit (`lakefile.lean:67`) and
-`lake-manifest.json` records the same resolution. LeanIn v0.35.0 splits its core
+`lake-manifest.json` records the same resolution. LeanIn v0.36.0 splits its core
 into the package-relative `leanin-core` package, which resolves as an inherited
 path dependency at `.lake/packages/leanin/leanin-core` (the manifest's inherited
 `«leanin-core»` path entry) without an explicit downstream require. Its native
@@ -102,7 +105,7 @@ staging and overrides, clearing the destination first. The package's Lake pins
 and the flake inputs are separate declarations and resolutions; the roadmap
 pages record the earlier release pin as history.
 
-LeanIn v0.35.0 declares no `sc_tls` dependency of its own. This package therefore
+LeanIn v0.36.0 declares no `sc_tls` dependency of its own. This package therefore
 requires `sc_tls` v0.9.0 directly, recorded in `lake-manifest.json` at revision
 `d6496a88f9a08288b9fb418a40144095175deb86` (input rev `v0.9.0`); `flake.lock`'s
 `sc-tls-lean-v09` node read-back holds `narHash`
@@ -175,8 +178,8 @@ byte routes keep their own chunk and suffix semantics.
 The WebSocket connection layer is `WebSocketLeanin` from `sc-http-lean`'s
 sibling `packages/websocket-leanin` package over `packages/transport-leanin`,
 all pinned by this package's Lake requirements at revision
-`705c54b8b8ded60cf364067d30e15096d7cffcb0` (annotated tag object
-`38defa330872417407324cc42a55c709b4b5c90f`, the `v0.34.2` release commit) and
+`e51a749c06958cfa45f1b640d670bad9dcec1b6e` (annotated tag object
+`4797719f7087b36223473b8bc3f15ea368e286a1`, the `v0.34.3` release commit) and
 resolved in `lake-manifest.json`:
 
 - `http` from `https://github.com/scidonia/sc-http-lean.git` at that revision
@@ -187,9 +190,9 @@ resolved in `lake-manifest.json`:
   `packages/websocket-leanin`.
 
 The pin read-backs agree on that resolution: `flake.lock`'s `sc-http-lean`
-node carries `rev`/`original.rev` `705c54b8b8ded60cf364067d30e15096d7cffcb0`
-with `narHash` `sha256-2YV+Ev76AR/0RMLeVyFVsSF7d2UgkcZDL5aHNbuxrkI=` and
-`lastModified` `1798403005`; the three Lake `require` lines and
+node carries `rev`/`original.rev` `e51a749c06958cfa45f1b640d670bad9dcec1b6e`
+with `narHash` `sha256-DUKaRIW7UBQyCzyPygL1xWczxQN1SiN6HTexwVjgV40=` and
+`lastModified` `1798480421`; the three Lake `require` lines and
 `lake-manifest.json` entries carry the same commit as `rev`/`inputRev` with
 their sub-directories, and all eleven `examples/*/lake-manifest.json` carry
 the same three inherited entries with the same `leanin`, `sc_tls` v0.9.0 and
@@ -216,15 +219,18 @@ leave the default gate's selector PASS-row accounting unchanged.
 
 ## Adopted and preserved surfaces
 
-LeanIn v0.35.0 is an additive public API release with no public API change to
+LeanIn v0.36.0 is an additive public API release with no public API change to
 existing run/spawn/spawnAwait signatures, no new classifier, effect-verb or
-awaitability row, and no production Lean source changes: the compile cone kept
-its source spellings, and the package's Lake requirements, manifest and flake
-staging moved to the new revision. #327/#328 add `Task.Local` propagation and a
-typed `TraceContext` with hidden `__asyncLocal` in generated runners; #329 adds
-opt-in metered task-lifecycle counters; #319 adds the native owner-close
-wait-slot Stage 0 and `PinnedConn` fallback registration; #332 carries
-`IoSource` cross-carrier wake; compile-cone source-compatible. The adopted compiled
+awaitability row, and no production source changes in this repository: the
+compile cone kept its source spellings, and the package's Lake requirements,
+manifest and flake staging moved to the new revision. #334 adds `Pinned.local`/`Pinned.withLocal`
+for ambient `Task.Local` in `Pinned` computations with lexical restore, entry
+seeding from firing `Task.Ctx.local`, propagation through `Pinned` ops/derived
+contexts, compiled/hand-written `Task.EAsync` wrappers seeing `ctx.«local»`,
+and per-request keep-alive installation via `withLocal`; existing `Pinned`
+signatures/awaitability unchanged; only non-test/non-doc source change
+`LeanIn/Runtime/Net.lean`; this repository does not call `Pinned.local`/
+`withLocal` and needs no source adaptation; compile-cone source-compatible. The adopted compiled
 lowering shape is visible in `NatsTransport/LeanIn/Dispatch.lean`:
 `carrierRecv`'s awaited `PinnedConn.recvAsync` now compiles to
 `PinnedConn.awaitEagerRecvAsync` (the source spelling is unchanged; the
@@ -250,9 +256,13 @@ delivery, the `Pinned.finally` teardown cleanup fix, readiness and lookahead,
 blocking-pool `Deque` FIFO, `Io.shutdown` join/finish semantics, eager fast
 paths and async lowering; the selector counts and gates remain preserved.
 
-sc-http-lean v0.34.2 moves the pin for `http`, `«transport-leanin»` and
-`«websocket-leanin»` with the compile cone source-compatible and no
-nats-relevant API change; it adopts LeanIn v0.35.0, carries #251's end-to-end
+sc-http-lean v0.34.3 is an additive API-only LeanIn v0.36.0 adoption (single
+commit `Adopt LeanIn v0.36.0`; only manifests/lakefiles/docs/bench contract
+shape changed; no public HTTP/client API change; no production source
+adaptation; sc_tls v0.9.0 unchanged), moves the pin for `http`,
+`«transport-leanin»` and `«websocket-leanin»` with the compile cone
+source-compatible and no nats-relevant API change; it adopts LeanIn v0.36.0,
+carries #251's end-to-end
 HTTP/3 client benchmark (loopback-only), #252's explicit client protocol policy
 (auto negotiation never selects or probes H3; H3 is opt-in) and #254's
 `TransportQuic` congestion-write retry and congestion-refusal retry, carries
@@ -372,7 +382,7 @@ v0.9.0 adds `Tls.Server`, the server-mode record session (`AlpnPolicy` with
 `Tls` via `public import Tls.Server`), available and not adopted. This
 package's `Tls.lean` still drives `Tls.Session` for `tls://`, and
 `WebSocketLeanin`/`TransportLeanin` drives the same session for `wss://`.
-Available in sc-http-lean v0.34.2 and not adopted (deferred migrations): H2
+Available in sc-http-lean v0.34.3 and not adopted (deferred migrations): H2
 non-retaining client streaming (#240, `TransportLeanin` client streaming with
 `retainBody := false`), the adaptive HTTPS `.negotiate` ALPN backend (#241),
 server-side TLS (#238, `packages/http-server-leanin`), the H1 streaming-sink
@@ -1752,7 +1762,7 @@ directly required `sc_tls` v0.9.0 session and its `openssl` bridge for the
 verified direct `tls://` route; sc-http-lean's `WebSocketLeanin` over
 `TransportLeanin` (which drives the same `sc_tls` v0.9.0 session with the
 mapped `caFile`, `clientCertFile`/`clientKeyFile` and `tlsServerName` override
-for `wss://`) at pinned rev `705c54b8…` for the WebSocket dial, HTTP
+for `wss://`) at pinned rev `e51a749c…` for the WebSocket dial, HTTP
 Upgrade, RFC 6455 framing and message reassembly, message/fragment bounds,
 ping/pong, close handshake and close-code parsing. OpenSSL makes the trust,
 chain and host-name decisions, and the contracts observe the refusals and the
@@ -1777,8 +1787,8 @@ than proving OpenSSL verified a peer. sc-http-lean's own contracts
 own the RFC 6455 handshake, frame/message and Socket-view guarantees at the
 pinned revision.
 
-The runtime support this package builds on is LeanIn's, pinned at `v0.35.0`
-(`919801f4aae2acb81992d727fce05d5dc84fe33e`; `lakefile.lean:67`, with
+The runtime support this package builds on is LeanIn's, pinned at `v0.36.0`
+(`02b5feb520ee03e2a33eef7cb38591c84be6e70a`; `lakefile.lean:67`, with
 `lake-manifest.json` and the flake input at the same revision). LeanIn carries
 its own compile-failing axiom audit (`LeanIn/Test/AxiomAudit.lean`; wrapper
 `LeanIn/Test/axiom-audit.sh`) over 128 source theorems in
@@ -1889,7 +1899,7 @@ source-level observation rather than an axiom audit.
 
 ## Limits
 
-- **Pinned `WebSocketLeanin` v0.34.2 interface constraints.** The pinned client
+- **Pinned `WebSocketLeanin` v0.34.3 interface constraints.** The pinned client
   supplies W1 write admission, close fencing and `Config.closeTimeout`, W2's
   canonical `Http.WebSocket.Session` core and W3's additive client surface; the
   adapter adopts one send mailbox per connection (`openMailbox`,
@@ -2060,5 +2070,5 @@ source-level observation rather than an axiom audit.
   `Connection.startOn` takes the worker executor and an optional greeting-clock
   override, with no fetch or recovery clock.
 - The WebSocket route has no claim beyond the pinned sc-http-lean revision
-  `705c54b8…`: the tests observe loopback brokers and controlled peers, not a
+  `e51a749c…`: the tests observe loopback brokers and controlled peers, not a
   remote server, a proxy, a trust store or another `WebSocketLeanin` revision.
