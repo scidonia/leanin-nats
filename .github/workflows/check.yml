@@ -52,6 +52,11 @@ jobs:
   live:
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    env:
+      # Match the local workspace gate's LEAN_NUM_THREADS=8 so default-priority
+      # example-driver Lean tasks do not starve the shared task pool on the
+      # runner's default thread count.
+      LEAN_NUM_THREADS: "8"
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v32
