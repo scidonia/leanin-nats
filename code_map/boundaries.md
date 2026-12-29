@@ -400,7 +400,7 @@ The core library does not provide these, and no theorem is about them:
   caller, not a broker-delivery guarantee. The driver is the optional package
   `packages/transport-leanin`, over sc-http-lean's `WebSocketLeanin` connection
   layer (`packages/websocket-leanin` over `packages/transport-leanin`, pinned
-  at rev `705c54b8…`: dial through `TransportLeanin`, HTTP Upgrade, RFC 6455
+  at rev `e51a749c…`: dial through `TransportLeanin`, HTTP Upgrade, RFC 6455
   frame/message pump and Socket-pattern view, with its RFC 6455 contracts in
   `Http/WebSocket/*`, `packages/websocket-leanin/check/*` and
   `tests/websocket/*`), LeanIn's pinned TCP carrier and the package's verified
@@ -460,7 +460,7 @@ The core library does not provide these, and no theorem is about them:
   loop consumes the typed `PinnedBodyExit` `.done`/`.lost` outcomes and re-dials
   per episode, with no hand-built writer child or custom owner-route awaitable
   and no `Channel.connect` or `PinnedClient.transport` fallback.
-  Pinned v0.34.2 `WebSocketLeanin` supplies write admission, close fencing and
+  Pinned v0.34.3 `WebSocketLeanin` supplies write admission, close fencing and
   `Config.closeTimeout` plus the `Http.WebSocket.Session` core and W3's
   additive client surface; the adapter adopts the one-mailbox write path and
   mapped Config knobs, orders close stop-read → await settlement → close, and
@@ -839,26 +839,33 @@ The phases that own these are phase 2b (the carrier boundary in
 `packages/transport-leanin`, whose client retries an established loss and
 replays retained state), phase 3 (the auth packages with the real signer and the
 observed server modes) and phase 4 (`packages/transport-leanin` carries all four
-schemes over LeanIn v0.35.0's pinned TCP carrier
-(`919801f4aae2acb81992d727fce05d5dc84fe33e`, its core inherited as the
+schemes over LeanIn v0.36.0's pinned TCP carrier
+(`02b5feb520ee03e2a33eef7cb38591c84be6e70a`, its core inherited as the
 `leanin-core` path package under `.lake/packages/leanin/leanin-core`; additive
 public API with no public API change to existing run/spawn/spawnAwait
-signatures and no new classifier, effect-verb or awaitability row; #327/#328
-`Task.Local` propagation and typed `TraceContext` with hidden `__asyncLocal`
-in generated runners; #329 opt-in metered task-lifecycle counters; #319 native
-owner-close wait-slot Stage 0 and `PinnedConn` fallback registration; #332
-carried `IoSource` cross-carrier wake), with
-sc-http-lean v0.34.2's `WebSocketLeanin` connection layer
+signatures and no new classifier, effect-verb or awaitability row; #334 adds
+`Pinned.local`/`Pinned.withLocal` for ambient `Task.Local` in `Pinned`
+computations with lexical restore, entry seeding from firing `Task.Ctx.local`,
+propagation through `Pinned` ops/derived contexts, compiled/hand-written
+`Task.EAsync` wrappers seeing `ctx.«local»`, and per-request keep-alive
+installation via `withLocal`; existing `Pinned` signatures/awaitability
+unchanged; only non-test/non-doc source change `LeanIn/Runtime/Net.lean`; this
+repository does not call `Pinned.local`/`withLocal` and needs no source
+adaptation), with
+sc-http-lean v0.34.3's `WebSocketLeanin` connection layer
 (`packages/websocket-leanin` over `packages/transport-leanin`, pinned at rev
-`705c54b8…`, with #248's `tlsServerName` server-name override adopted here as
+`e51a749c…`, with #248's `tlsServerName` server-name override adopted here as
 the `Tls.Config.serverName` mapping, URL authority, Upgrade `Host` and resolver
 input staying the endpoint host with no resolver mapping) and the package's
 own `Tls.lean` over the directly required `sc_tls` v0.9.0 session's OpenSSL
 bridge (`d6496a88f9a08288b9fb418a40144095175deb86`) for direct `tls://` (with
 `wss://` verified by `TransportLeanin` over that same `sc_tls` v0.9.0 session,
 which remains unchanged); both pin moves are compile-cone source-compatible
-and leave the client API unchanged; sc-http-lean v0.34.2 adopts LeanIn v0.35.0
-and carries no nats-relevant API change: #251 end-to-end HTTP/3 client
+and leave the client API unchanged; sc-http-lean v0.34.3 is an additive
+API-only LeanIn v0.36.0 adoption (single commit `Adopt LeanIn v0.36.0`; only
+manifests/lakefiles/docs/bench contract shape changed; no public HTTP/client
+API change; no production source adaptation; sc_tls v0.9.0 unchanged) and
+carries no nats-relevant API change: #251 end-to-end HTTP/3 client
 benchmark (loopback-only), #252 explicit client protocol policy (auto
 negotiation never selects or probes H3; H3 opt-in), #254 `TransportQuic`
 congestion-write retry and congestion-refusal retry, and fixes #253
@@ -928,8 +935,8 @@ import no LeanIn module, and the transport package's two private helper
 theorems state lookup and membership facts over this repository's handler lists;
 by inspection their statements and proofs mention no LeanIn declaration. They
 are not in the gate, so this is a source-level observation rather than an axiom
-audit. The transport package builds on LeanIn pinned at `v0.35.0`
-(`919801f4aae2acb81992d727fce05d5dc84fe33e`;
+audit. The transport package builds on LeanIn pinned at `v0.36.0`
+(`02b5feb520ee03e2a33eef7cb38591c84be6e70a`;
 `packages/transport-leanin/lakefile.lean:67`), and the four audited LeanIn model
 modules — `Cancel`, `Cell`, `OwnerLifetime` and `Ordering`, 128 source theorems
 checked by LeanIn's own explicit, compile-failing audit
