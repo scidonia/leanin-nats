@@ -766,7 +766,7 @@ M7 pins the three sc-http-lean requirements (at peeled rev
 and the package and eleven example manifests inherit the same three entries)
 plus `leanin` (v0.36.0 at
 `02b5feb520ee03e2a33eef7cb38591c84be6e70a`; `flake.lock` node read-back
-`narHash` `sha256-zQvp8SShdlwSXIYF9OokxETxefFsdLUn5LdhT+ZUrc=` and
+`narHash` `sha256-zQvp8SShdlwSfXIYF9OokxETxefFsdLUn5LdhT+ZUrc=` and
 `lastModified` `1798479674`) and `sc_tls` (v0.9.0 at
 `d6496a88f9a08288b9fb418a40144095175deb86`; `flake.lock` node read-back
 `narHash` `sha256-oKPMT2TZASCy22XdjVZKJT50BmMJaFegE943k+SwqGA=` and
@@ -840,7 +840,7 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 
 | Path | Contents |
 | --- | --- |
-| `flake.nix`, `flake.lock` | Lean 4.35.0 from nixpkgs, a C compiler, OpenSSL for the auth-nkey signer bridge and the directly required `sc_tls` v0.9.0 OpenSSL bridge, libuv for LeanIn's `netuv`, `nats-server` and `natscli` for the transport broker checks and the live auth checks, and the three pinned source inputs — `sc-http-lean` v0.34.3 at `e51a749c06958cfa45f1b640d670bad9dcec1b6e` (annotated tag object `4797719f7087b36223473b8bc3f15ea368e286a1`; `flake.lock` `narHash` `sha256-DUKaRIW7UBQyCzyPygL1xWczxQN1SiN6HTexwVjgV40=`, `lastModified` `1798480421`), the `sc-tls-lean-v09` source (`sc_tls` v0.9.0 at `d6496a88f9a08288b9fb418a40144095175deb86`; `flake.lock` `narHash` `sha256-oKPMT2TZASCy22XdjVZKJT50BmMJaFegE943k+SwqGA=`, `lastModified` `1798128037`) and `leanin` v0.36.0 at `02b5feb520ee03e2a33eef7cb38591c84be6e70a` (`flake.lock` `narHash` `sha256-zQvp8SShdlwSXIYF9OokxETxefFsdLUn5LdhT+ZUrc=`, `lastModified` `1798479674`) |
+| `flake.nix`, `flake.lock` | Lean 4.35.0 from nixpkgs, a C compiler, OpenSSL for the auth-nkey signer bridge and the directly required `sc_tls` v0.9.0 OpenSSL bridge, libuv for LeanIn's `netuv`, `nats-server` and `natscli` for the transport broker checks and the live auth checks, and the three pinned source inputs — `sc-http-lean` v0.34.3 at `e51a749c06958cfa45f1b640d670bad9dcec1b6e` (annotated tag object `4797719f7087b36223473b8bc3f15ea368e286a1`; `flake.lock` `narHash` `sha256-DUKaRIW7UBQyCzyPygL1xWczxQN1SiN6HTexwVjgV40=`, `lastModified` `1798480421`), the `sc-tls-lean-v09` source (`sc_tls` v0.9.0 at `d6496a88f9a08288b9fb418a40144095175deb86`; `flake.lock` `narHash` `sha256-oKPMT2TZASCy22XdjVZKJT50BmMJaFegE943k+SwqGA=`, `lastModified` `1798128037`) and `leanin` v0.36.0 at `02b5feb520ee03e2a33eef7cb38591c84be6e70a` (`flake.lock` `narHash` `sha256-zQvp8SShdlwSfXIYF9OokxETxefFsdLUn5LdhT+ZUrc=`, `lastModified` `1798479674`) |
 | `lakefile.toml` | package `leanin-nats`: library `Nats`, test library `NatsTest`, executable `nats-test` |
 | `Nats/Wire.lean` | the protocol's byte format: `ClientCommand` encoding, the reference `ServerMessage` decoder, the view decoder and the grown receive buffer |
 | `Nats/Info.lean` | the `INFO` options object: nonce, payload limit, protocol generation, the advertised `connect_urls` array carried as data, and the flags a client refuses to ignore |
@@ -1133,7 +1133,7 @@ the later ones build on the earlier ones.
    `packages/transport-leanin`. It builds over LeanIn's TCP carrier, pinned to
    the `v0.36.0` release (`02b5feb520ee03e2a33eef7cb38591c84be6e70a`;
    `flake.lock` reads back `narHash`
-   `sha256-zQvp8SShdlwSXIYF9OokxETxefFsdLUn5LdhT+ZUrc=`, `lastModified`
+   `sha256-zQvp8SShdlwSfXIYF9OokxETxefFsdLUn5LdhT+ZUrc=`, `lastModified`
    `1798479674`), with its
    own `Tls.lean` over the directly required `sc_tls` v0.9.0 session for direct
    `tls://`, and `wss://` maps its `caFile`, client certificate/key pair and

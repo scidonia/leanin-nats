@@ -67,7 +67,7 @@ LeanIn is a git pin, not a vendored tree, at the `v0.36.0` release:
 
 `02b5feb520ee03e2a33eef7cb38591c84be6e70a`
 (`https://github.com/scidonia/leanin`; `flake.lock` node read-back holds
-`narHash` `sha256-zQvp8SShdlwSXIYF9OokxETxefFsdLUn5LdhT+ZUrc=` and
+`narHash` `sha256-zQvp8SShdlwSfXIYF9OokxETxefFsdLUn5LdhT+ZUrc=` and
 `lastModified` `1798479674`; additive public API with no public API change to
 existing run/spawn/spawnAwait signatures and no new classifier, effect-verb or
 awaitability row; #334 adds `Pinned.local`/`Pinned.withLocal` for ambient

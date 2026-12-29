@@ -4,7 +4,7 @@
       "flake": false,
       "locked": {
         "lastModified": 1798479674,
-        "narHash": "sha256-zQvp8SShdlwSXIYF9OokxETxefFsdLUn5LdhT+ZUrc=",
+        "narHash": "sha256-zQvp8SShdlwSfXIYF9OokxETxefFsdLUn5LdhT+ZUrc=",
         "owner": "scidonia",
         "repo": "leanin",
         "rev": "02b5feb520ee03e2a33eef7cb38591c84be6e70a",

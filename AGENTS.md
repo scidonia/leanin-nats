@@ -98,7 +98,7 @@ nested-cause category rename (`tcp`'s `.tls (.io _)` has no LeanIn equivalent
 after establishment); TLS9 remains observed rather than retired. Separately,
 `packages/transport-leanin` builds its four carriers over LeanIn v0.36.0's
 (`02b5feb520ee03e2a33eef7cb38591c84be6e70a`; `flake.lock` node read-back holds
-`narHash` `sha256-zQvp8SShdlwSXIYF9OokxETxefFsdLUn5LdhT+ZUrc=` and
+`narHash` `sha256-zQvp8SShdlwSfXIYF9OokxETxefFsdLUn5LdhT+ZUrc=` and
 `lastModified` `1798479674`; additive public API with no public API change to
 existing run/spawn/spawnAwait signatures and no new classifier, effect-verb or
 awaitability row; #334 adds `Pinned.local`/`Pinned.withLocal` for ambient

@@ -79,7 +79,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   jq -e '
     (.nodes.leanin.original.rev == "02b5feb520ee03e2a33eef7cb38591c84be6e70a") and
     (.nodes.leanin.locked.rev == "02b5feb520ee03e2a33eef7cb38591c84be6e70a") and
-    (.nodes.leanin.locked.narHash == "sha256-zQvp8SShdlwSXIYF9OokxETxefFsdLUn5LdhT+ZUrc=") and
+    (.nodes.leanin.locked.narHash == "sha256-zQvp8SShdlwSfXIYF9OokxETxefFsdLUn5LdhT+ZUrc=") and
     (.nodes.leanin.locked.lastModified == 1798479674) and
     (.nodes["sc-http-lean"].original.rev == "e51a749c06958cfa45f1b640d670bad9dcec1b6e") and
     (.nodes["sc-http-lean"].locked.rev == "e51a749c06958cfa45f1b640d670bad9dcec1b6e") and
@@ -103,7 +103,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   `sc-tls-lean-v09` and carries no `sc-tls-lean-v08`; root `flake.lock` nodes
   `leanin`, `sc-http-lean`, and `sc-tls-lean-v09` carry matching original and
   locked revs and the regenerated `narHash`/`lastModified`
-  (`sha256-zQvp8SShdlwSXIYF9OokxETxefFsdLUn5LdhT+ZUrc=`/`1798479674` for
+  (`sha256-zQvp8SShdlwSfXIYF9OokxETxefFsdLUn5LdhT+ZUrc=`/`1798479674` for
   `leanin`, `sha256-DUKaRIW7UBQyCzyPygL1xWczxQN1SiN6HTexwVjgV40=`/`1798480421`
   for `sc-http-lean`, `sha256-oKPMT2TZASCy22XdjVZKJT50BmMJaFegE943k+SwqGA=`/`1798128037`
   for `sc-tls-lean-v09`), the root node's `inputs` names `sc-tls-lean-v09`, and
@@ -590,7 +590,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   jq -e '
     (.nodes.leanin.original.rev == "02b5feb520ee03e2a33eef7cb38591c84be6e70a") and
     (.nodes.leanin.locked.rev == "02b5feb520ee03e2a33eef7cb38591c84be6e70a") and
-    (.nodes.leanin.locked.narHash == "sha256-zQvp8SShdlwSXIYF9OokxETxefFsdLUn5LdhT+ZUrc=") and
+    (.nodes.leanin.locked.narHash == "sha256-zQvp8SShdlwSfXIYF9OokxETxefFsdLUn5LdhT+ZUrc=") and
     (.nodes.leanin.locked.lastModified == 1798479674) and
     (.nodes["sc-http-lean"].original.rev == "e51a749c06958cfa45f1b640d670bad9dcec1b6e") and
     (.nodes["sc-http-lean"].locked.rev == "e51a749c06958cfa45f1b640d670bad9dcec1b6e") and
@@ -624,7 +624,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   `flake.lock` has `leanin`, `sc-http-lean`,
   `sc-tls-lean-v09` original/locked revs matching the new pins and the
   regenerated `narHash`/`lastModified`
-  (`sha256-zQvp8SShdlwSXIYF9OokxETxefFsdLUn5LdhT+ZUrc=`/`1798479674` for
+  (`sha256-zQvp8SShdlwSfXIYF9OokxETxefFsdLUn5LdhT+ZUrc=`/`1798479674` for
   `leanin`, `sha256-DUKaRIW7UBQyCzyPygL1xWczxQN1SiN6HTexwVjgV40=`/`1798480421`
   for `sc-http-lean`, `sha256-oKPMT2TZASCy22XdjVZKJT50BmMJaFegE943k+SwqGA=`/`1798128037`
   for `sc-tls-lean-v09`), the root node's `inputs` naming `sc-tls-lean-v09`,
@@ -697,7 +697,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
     grep -qF 'd6496a88f9a08288b9fb418a40144095175deb86' "$1"
   }
   lock_readbacks() {
-    grep -qF 'sha256-zQvp8SShdlwSXIYF9OokxETxefFsdLUn5LdhT+ZUrc=' "$1"
+    grep -qF 'sha256-zQvp8SShdlwSfXIYF9OokxETxefFsdLUn5LdhT+ZUrc=' "$1"
     grep -qF '1798479674' "$1"
     grep -qF 'sha256-DUKaRIW7UBQyCzyPygL1xWczxQN1SiN6HTexwVjgV40=' "$1"
     grep -qF '1798480421' "$1"
@@ -915,7 +915,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   that carry lock read-backs (`AGENTS.md`, `README.md`, `packages/README.md`,
   `packages/transport-leanin/README.md`, `docs/architecture.md`) contain the
   new `narHash`/`lastModified` pairs
-  (`sha256-zQvp8SShdlwSXIYF9OokxETxefFsdLUn5LdhT+ZUrc=`/`1798479674`,
+  (`sha256-zQvp8SShdlwSfXIYF9OokxETxefFsdLUn5LdhT+ZUrc=`/`1798479674`,
   `sha256-DUKaRIW7UBQyCzyPygL1xWczxQN1SiN6HTexwVjgV40=`/`1798480421` and
   `sha256-oKPMT2TZASCy22XdjVZKJT50BmMJaFegE943k+SwqGA=`/`1798128037`),
   `sc-tls-lean-v09`, and the eight files carrying dependency-pin headers

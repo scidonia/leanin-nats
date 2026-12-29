@@ -1272,7 +1272,7 @@ The transport package builds on LeanIn pinned at `v0.36.0`
 (`02b5feb520ee03e2a33eef7cb38591c84be6e70a`;
 `packages/transport-leanin/lakefile.lean:67`, its `lake-manifest.json` and
 `flake.lock`'s `leanin` node, read-back `narHash`
-`sha256-zQvp8SShdlwSXIYF9OokxETxefFsdLUn5LdhT+ZUrc=` and `lastModified`
+`sha256-zQvp8SShdlwSfXIYF9OokxETxefFsdLUn5LdhT+ZUrc=` and `lastModified`
 `1798479674`; additive public API with no public API change to existing
 run/spawn/spawnAwait signatures and no new classifier, effect-verb or
 awaitability row; #334 adds `Pinned.local`/`Pinned.withLocal` for ambient
