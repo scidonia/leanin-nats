@@ -34,12 +34,12 @@
   `STATS` (empty when unset); joining the configured group on an endpoint's
   subscription belongs to the serving layer that subscribes the subjects.
 
-  `build` validates the definition before generating the instance id, reading
-  the start time or creating a responder. The service `name` is 1–64 characters
-  from `[A-Za-z0-9_-]`, the `version` follows the SemVer 2.0 grammar used by
-  ADR-32 clients, the `discoveryPrefix` is a publish subject, and a configured
-  `queueGroup` is a single NATS token. Each refusal names the offending value
-  in a typed `BuildError`.
+  `build` refuses an invalid name, version, discovery prefix or configured queue
+  group before generating the id, and reserved or duplicate endpoint subjects
+  after it; every refusal returns before the start time is read or a responder
+  is created. The `name` is 1–64 characters from `[A-Za-z0-9_-]`; the `version`
+  is SemVer 2.0, the `discoveryPrefix` a publish subject and the `queueGroup` a
+  NATS token; each refusal names the offending value in a typed `BuildError`.
 
   Counting follows ADR-32's handler-return timing in the endpoint handler the
   responder calls.  The runtime invokes the handler only after the pure session
@@ -167,7 +167,7 @@ def EndpointStats.averageProcessingNanos (stats : EndpointStats) : Nat :=
 
 /-- Why a definition cannot be served.
 
-The constructors name the offending subject, so a caller can report or branch on
+The constructors name the offending value, so a caller can report or branch on
 the condition without matching message text. -/
 inductive BuildError where
   /-- The service name is not 1–64 characters from the accepted set. -/
@@ -646,17 +646,17 @@ private def serviceOf (handlers : List Handler) : Service where
 subjects under the configured prefix and every configured endpoint, and answer
 the verbs from the definition.
 
-Validation runs before the instance id is generated, before the start time is
-read and before any responder is created.  The checks run in this order: the
-name (`invalidName`), the SemVer version (`invalidVersion`), the discovery
-prefix (`invalidDiscoveryPrefix`), the configured queue group
-(`invalidQueueGroup`), an endpoint subject reserved for discovery
-(`reservedSubject`), and a subject two endpoints claim (`duplicateSubject`),
-each naming the offending value.
-
-The instance id is generated once, after validation, before the handlers are
-built, and the same value is reported by all three verbs.  A valid definition's
-start time is read once from the wall clock. -/
+The checks run in this order: the name (`invalidName`), the SemVer version
+(`invalidVersion`), the discovery prefix (`invalidDiscoveryPrefix`), the
+configured queue group (`invalidQueueGroup`), an endpoint subject reserved for
+discovery (`reservedSubject`), and a subject two endpoints claim
+(`duplicateSubject`), each naming the offending value. The first four checks
+return before the instance id is generated, the reserved and duplicate subject
+checks after it, and every refusal returns before the start time is read or a
+responder is created. The instance id is generated once, before the reserved
+and duplicate checks and the handlers, and the same value is reported by all
+three verbs. A valid definition's start time is read once from the wall
+clock. -/
 def build (clock : Clock) (definition : Definition) : IO (Except BuildError Micro) := do
   if !isValidServiceName definition.name then
     return .error (.invalidName definition.name)
