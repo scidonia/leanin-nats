@@ -42,7 +42,21 @@ library-caller scenarios, not gate steps. `nix flake check` sets
 `NATS_LEAN_SANDBOX=1`, so
 its sandboxed run performs the gate's explicit build steps and the pure checks,
 and prints `skipped` for each live step; a live step whose script builds its
-example is skipped whole, and the workspace gate runs those steps. The
+example is skipped whole, and the workspace gate runs those steps. The check
+workflow (`.github/workflows/check.yml`) runs two parallel jobs: `sandbox`
+(`nix flake check --print-build-logs`) and `live`
+(`env -u NATS_LEAN_SANDBOX nix develop -c bash scripts/check.sh`); the `live`
+job has no CI-only skip, tees `live-gate.log` to an `actions/upload-artifact@v4`
+artifact, and fails when the log is missing or reports a `skipped` line. Both
+jobs carry `timeout-minutes` (120 and 180) and an `actions/cache@v4` entry for
+the Nix eval cache; `live` also caches `**/.lake/packages` by exact key only
+(no restore-key). Lean build objects remain uncached across runs (no Cachix
+cache is configured; the dev shell sets `LAKE_NO_CACHE=1`), so each job still
+compiles cold, bounded by the parallel split and timeouts. The live scripts
+share `scripts/lib/broker-harness.sh` (bounded 30 s broker readiness with early
+exit detection and log dump, `timeout --kill-after=10` child runs, TERM/INT
+cleanup that exits 130/143), and the Lean contract drivers retry a partial
+`.ports` file to 30 s and reap with a 2 s TERM grace and 5 s post-KILL wait. The
 `leanin-nats-transport` package is listed explicitly: the script builds its six
 contract drivers (channel, client, service, dispatch, JetStream and standalone
 cluster) and names
@@ -379,7 +393,8 @@ says which instrument produced it.
   `wsf` framing probe; `nix flake check` builds the
   packages, the gate's explicit example builds and the pure checks in a sandbox
   and prints `skipped` for each live step, while the live example scenarios run
-  in the workspace gate (the check workflow runs it too).
+  in the workspace gate (the check workflow's `live` job runs it with
+  `NATS_LEAN_SANDBOX` unset).
 - Server behavior is observed against a real broker once a transport lands, and
   a claim about it says what was observed and against which broker. Until then
   it is not claimed: a scripted byte sequence establishes what the client emits
@@ -443,7 +458,7 @@ says which instrument produced it.
   named commands on the service driver outside both gate loops; `nix flake check` builds the
   packages, example builds and the pure checks in a sandbox and prints `skipped`
   for each live step, while the live example scenarios run in the workspace gate
-  (the check workflow runs it too).
+  (the check workflow's `live` job runs it with `NATS_LEAN_SANDBOX` unset).
 - **JetStream API addressing.** `Nats.JetStream.ApiPrefix` is the checked API
   root (`default` `$JS.API`, `ofDomain?` `$JS.<domain>.API` for one subject
   token, `ofPrefix?` for any dotted-token root); `Admin.Client`, `Kv.Client`,
