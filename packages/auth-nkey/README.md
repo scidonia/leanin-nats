@@ -88,11 +88,14 @@ nix develop -c lake build
 nix develop -c lake exe nats-auth-nkey-test      # 19 checks
 ```
 
-`nix flake check` builds this package's native target and runs both the pure
-checks and the live script in the sandbox: the script starts its own brokers on
-loopback and generates the operator, account and user credentials with
-`nats auth` under a temporary `HOME`, so neither a broker nor a credential is
-required from outside.
+`nix flake check` builds this package's native target in the sandbox and prints
+`skipped` for the pure executable; it also builds the example's flow-contract
+executable and prints `skipped` for that contract and the live script; the
+workspace gate (`scripts/check.sh`, run unsandboxed and by the check workflow's
+`live` job) runs the pure checks, the flow contract and the live script: the
+live script starts its own brokers on loopback and generates the operator,
+account and user credentials with `nats auth` under a temporary `HOME`, so
+neither a broker nor a credential is required from outside.
 
 ## Evidence
 

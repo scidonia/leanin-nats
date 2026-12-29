@@ -273,6 +273,15 @@ private def readTextOrEmpty (path : System.FilePath) : IO String := do
     | .noFileOrDirectory .. => pure ""
     | _ => throw (IO.userError s!"cannot read {path}: {error}")
 
+/-- The broker log content for a timeout diagnostic; unreadable logs are named. -/
+private def brokerLogExcerpt (path : System.FilePath) : IO String := do
+  try
+    IO.FS.readFile path
+  catch error =>
+    match error with
+    | .noFileOrDirectory .. => pure ""
+    | _ => pure s!"<cannot read {path}: {error}>"
+
 private def isAsciiDigit (char : Char) : Bool :=
   decide ('0' ≤ char ∧ char ≤ '9')
 
@@ -313,8 +322,12 @@ private def clusterConfigB (directory : System.FilePath) (clusterPortA : UInt16)
   "cluster {\n  name: \"cluster-contract\"\n  host: \"127.0.0.1\"\n  port: -1\n" ++
   "  routes: [\"nats-route://127.0.0.1:" ++ toString clusterPortA ++ "\"]\n}\n"
 
+/-- Wait for a broker's ports file and the required port keys in it. A
+present-but-partial ports file is retried until the deadline; a timeout reports
+the file content and the broker log. -/
 private partial def waitPortsFile {cfg : IO.Process.StdioConfig}
-    (directory : System.FilePath) (exclude : Option System.FilePath)
+    (directory : System.FilePath) (logFile : System.FilePath)
+    (exclude : Option System.FilePath) (required : List String)
     (child : IO.Process.Child cfg) (fuel : Nat) : IO System.FilePath := do
   let entries ← directory.readDir
   let found := entries.find? fun entry =>
@@ -324,17 +337,35 @@ private partial def waitPortsFile {cfg : IO.Process.StdioConfig}
        | some excluded =>
          (IO.FS.DirEntry.path entry).toString != excluded.toString)
   match found with
-  | some entry => pure (IO.FS.DirEntry.path entry)
+  | some entry =>
+    let path := IO.FS.DirEntry.path entry
+    let ports ← IO.FS.readFile path
+    if required.all (fun key => (portAfterKey ports key).isSome) then pure path
+    else
+      match ← child.tryWait with
+      | some code =>
+        throw (IO.userError s!"nats-server exited with status {code} before writing its ports \
+file: {ports}")
+      | none =>
+        if fuel == 0 then
+          let logText ← brokerLogExcerpt logFile
+          throw (IO.userError s!"nats-server wrote a ports file with no {repr required} URL \
+within the setup watchdog: {ports}\nbroker log:\n{logText}")
+        else do
+          IO.sleep 20
+          waitPortsFile directory logFile exclude required child (fuel - 1)
   | none =>
     match ← child.tryWait with
     | some code =>
       throw (IO.userError s!"nats-server exited with status {code} before writing its ports file")
     | none =>
       if fuel == 0 then
-        throw (IO.userError "nats-server did not write a ports file within the setup watchdog")
+        let logText ← brokerLogExcerpt logFile
+        throw (IO.userError s!"nats-server did not write a ports file within the setup \
+watchdog\nbroker log:\n{logText}")
       else do
         IO.sleep 20
-        waitPortsFile directory exclude child (fuel - 1)
+        waitPortsFile directory logFile exclude required child (fuel - 1)
 
 private partial def waitLogContains {cfg : IO.Process.StdioConfig}
     (path : System.FilePath) (needle : String) (child : IO.Process.Child cfg)
@@ -348,7 +379,8 @@ private partial def waitLogContains {cfg : IO.Process.StdioConfig}
 {repr needle}")
     | none =>
       if fuel == 0 then
-        throw (IO.userError s!"nats-server log did not show {repr needle} within the setup watchdog")
+        throw (IO.userError s!"nats-server log did not show {repr needle} within the setup \
+watchdog: {text}")
       else do
         IO.sleep 20
         waitLogContains path needle child (fuel - 1)
@@ -360,7 +392,7 @@ private partial def awaitBrokerExit {cfg : IO.Process.StdioConfig}
   | none =>
     if fuel == 0 then pure false
     else do
-      IO.sleep 25
+      IO.sleep 50
       awaitBrokerExit child (fuel - 1)
 
 private def forceKillBroker {cfg : IO.Process.StdioConfig}
@@ -383,16 +415,14 @@ private def stopBroker {cfg : IO.Process.StdioConfig}
           { cmd := "kill", args := #["-TERM", toString child.pid] }
         pure (outcome.exitCode == 0)
       catch _ => pure false
-    if termSubmitted then
-      if ← awaitBrokerExit child 80 then pure ()
-      else do
-        forceKillBroker child
-        let _ ← child.wait
-        pure ()
-    else do
+    unless termSubmitted do
       try child.kill catch _ => pure ()
-      let _ ← child.wait
-      pure ()
+    if ← awaitBrokerExit child 40 then pure ()
+    else do
+      forceKillBroker child
+      unless ← awaitBrokerExit child 100 do
+        throw <| IO.userError s!"the broker (pid {child.pid}) did not exit within 5 s of a \
+forced kill and may still be running"
 
 private structure Cluster where
   directory : System.FilePath
@@ -410,7 +440,7 @@ private def withCluster {α : Type} (action : Cluster → IO α) : IO α :=
         args := #["-c", aConfig.toString, "--ports_file_dir", directory.toString],
         stdin := .null, stdout := .null, stderr := .null }
     try
-      let aFile ← waitPortsFile directory none childA 500
+      let aFile ← waitPortsFile directory (directory / "a.log") none ["nats", "cluster"] childA 1500
       let portsA ← IO.FS.readFile aFile
       let portA ← match portAfterKey portsA "nats" with
         | some port => pure port
@@ -418,7 +448,7 @@ private def withCluster {α : Type} (action : Cluster → IO α) : IO α :=
       let clusterPortA ← match portAfterKey portsA "cluster" with
         | some port => pure port
         | none => throw (IO.userError s!"broker A's ports file carried no cluster port: {portsA}")
-      waitLogContains (directory / "a.log") "Server is ready" childA 500
+      waitLogContains (directory / "a.log") "Server is ready" childA 1500
       let bConfig := directory / "b.conf"
       IO.FS.writeFile bConfig (clusterConfigB directory clusterPortA)
       let childB ← IO.Process.spawn
@@ -426,7 +456,7 @@ private def withCluster {α : Type} (action : Cluster → IO α) : IO α :=
           args := #["-c", bConfig.toString, "--ports_file_dir", directory.toString],
           stdin := .null, stdout := .null, stderr := .null }
       try
-        let bFile ← waitPortsFile directory (some aFile) childB 500
+        let bFile ← waitPortsFile directory (directory / "b.log") (some aFile) ["nats"] childB 1500
         let portsB ← IO.FS.readFile bFile
         let portB ← match portAfterKey portsB "nats" with
           | some port => pure port
@@ -1441,7 +1471,7 @@ private def withStoppableCluster {α : Type} (action : StoppableCluster → IO �
         stoppedA.set true
         stopBrokerQuiet childA
     try
-      let aFile ← waitPortsFile directory none childA 500
+      let aFile ← waitPortsFile directory (directory / "a.log") none ["nats", "cluster"] childA 1500
       let portsA ← IO.FS.readFile aFile
       let portA ← match portAfterKey portsA "nats" with
         | some port => pure port
@@ -1449,7 +1479,7 @@ private def withStoppableCluster {α : Type} (action : StoppableCluster → IO �
       let clusterPortA ← match portAfterKey portsA "cluster" with
         | some port => pure port
         | none => throw (IO.userError s!"broker A's ports file carried no cluster port: {portsA}")
-      waitLogContains (directory / "a.log") "Server is ready" childA 500
+      waitLogContains (directory / "a.log") "Server is ready" childA 1500
       let bConfig := directory / "b.conf"
       IO.FS.writeFile bConfig (clusterConfigB directory clusterPortA)
       let childB ← IO.Process.spawn
@@ -1457,7 +1487,7 @@ private def withStoppableCluster {α : Type} (action : StoppableCluster → IO �
           args := #["-c", bConfig.toString, "--ports_file_dir", directory.toString],
           stdin := .null, stdout := .null, stderr := .null }
       try
-        let bFile ← waitPortsFile directory (some aFile) childB 500
+        let bFile ← waitPortsFile directory (directory / "b.log") (some aFile) ["nats"] childB 1500
         let portsB ← IO.FS.readFile bFile
         let portB ← match portAfterKey portsB "nats" with
           | some port => pure port

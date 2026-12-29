@@ -1392,6 +1392,21 @@ the same audit and counting details.
 steps and the pure checks and prints `skipped` for each live scenario; a live
 step whose script builds its example (the KV and object examples) is skipped
 whole, and the workspace gate runs the live steps in the table below.
+The check workflow (`.github/workflows/check.yml`) runs `sandbox`
+(`nix flake check --print-build-logs`) and `live` (the workspace gate as
+`env -u NATS_LEAN_SANDBOX nix develop -c bash scripts/check.sh`) in parallel;
+the `live` job has no CI-only skip, uploads its teed `live-gate.log` as an
+artifact, and fails if the log is missing or reports a `skipped` step. Both
+jobs have `timeout-minutes` (120 and 180) and cache the Nix eval cache with
+`actions/cache@v4`; `live` also caches `**/.lake/packages` under an exact key
+only (no restore-key). Lean build objects are not cached across runs (no Cachix
+cache; the dev shell sets `LAKE_NO_CACHE=1`), so cold compilation still occurs
+in each job and the parallel jobs and timeouts bound the wall clock. The live
+scripts share `scripts/lib/broker-harness.sh`: broker readiness is bounded to
+30 s (`NATS_LEAN_BROKER_READY_TIMEOUT`), children run under
+`timeout --kill-after=10`, and TERM/INT traps reap brokers and exit 130/143;
+the Lean contract drivers retry a partial `.ports` file to 30 s and use a 2 s
+TERM grace and 5 s post-KILL reap.
 
 | subject | how |
 | --- | --- |

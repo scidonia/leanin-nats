@@ -95,16 +95,54 @@ private partial def pollUntil (deadline : Nat) (ready : IO Bool) : IO Bool := do
   sleepMillis 10
   pollUntil deadline ready
 
-/-- Wait for a captured stream for at most `milliseconds`; the text when it
-finished. -/
-private def awaitText (task : Task (Except IO.Error String)) (milliseconds : Nat)
-    (fallback : String) : IO String := do
+/-- The outcome of waiting for a captured stream task. -/
+private inductive Capture where
+  /-- The task finished and returned the stream's text. -/
+  | text (value : String)
+  /-- The task did not finish within the bound. -/
+  | timeout
+  /-- The task finished with a read error. -/
+  | error (message : String)
+
+/-- Wait for a finished captured stream task and return its outcome. -/
+private def finishedCapture (task : Task (Except IO.Error String)) : IO Capture := do
+  match ← IO.wait task with
+  | .ok text => pure (.text text)
+  | .error error => pure (.error (toString error))
+
+/-- Wait for a captured stream task for at most `milliseconds`. -/
+private def awaitCapture (task : Task (Except IO.Error String)) (milliseconds : Nat) :
+    IO Capture := do
   if ← pollUntil ((← IO.monoMsNow) + milliseconds) (do return ← IO.hasFinished task) then
-    match ← IO.wait task with
-    | .ok text => pure text
-    | .error _ => pure fallback
+    finishedCapture task
   else
-    pure fallback
+    pure .timeout
+
+/-- Wait for both captured stream tasks under one bound. -/
+private def awaitCapturePair (outTask errTask : Task (Except IO.Error String))
+    (milliseconds : Nat) : IO (Capture × Capture) := do
+  let deadline := (← IO.monoMsNow) + milliseconds
+  if ← pollUntil deadline (do
+      return (← IO.hasFinished outTask) && (← IO.hasFinished errTask)) then
+    let out ← finishedCapture outTask
+    let err ← finishedCapture errTask
+    pure (out, err)
+  else
+    let out ← if ← IO.hasFinished outTask then finishedCapture outTask else pure .timeout
+    let err ← if ← IO.hasFinished errTask then finishedCapture errTask else pure .timeout
+    pure (out, err)
+
+/-- The captured text, or a marker naming a capture failure or timeout. -/
+private def captureTextOr (label : String) : Capture → String
+  | .text text => text
+  | .timeout => s!"<{label} capture timed out>"
+  | .error message => s!"<{label} capture failed: {message}>"
+
+/-- The captured text, throwing when the capture failed or timed out. -/
+private def captureText (label : String) : Capture → IO String
+  | .text text => pure text
+  | .timeout => throw (IO.userError s!"{label} capture timed out")
+  | .error message => throw (IO.userError s!"{label} capture failed: {message}")
 
 /-- The broker port the harness passes: the first argument, or
 `NATS_JETSTREAM_SERVICE_PORT`. -/
@@ -701,28 +739,44 @@ private def startWorker (binary : String) (port : UInt16) : IO Worker := do
       args := #[toString port]
       stdout := .piped
       stderr := .piped }
-  let outTask ← IO.asTask child.stdout.readToEnd
-  let errTask ← IO.asTask child.stderr.readToEnd
+  let outTask ← IO.asTask child.stdout.readToEnd _root_.Task.Priority.dedicated
+  let errTask ← IO.asTask child.stderr.readToEnd _root_.Task.Priority.dedicated
   let stopped ← IO.mkRef false
+  let exitRef ← IO.mkRef (none : Option UInt32)
+  let captureFinished : IO Bool := do
+    pure ((← IO.hasFinished outTask) && (← IO.hasFinished errTask))
+  let tryExit : IO (Option UInt32) := do
+    match ← exitRef.get with
+    | some code => return some code
+    | none =>
+      if ← captureFinished then
+        match ← child.tryWait with
+        | some code =>
+          exitRef.set (some code)
+          return some code
+        | none => return none
+      else
+        return none
   let stop : IO Unit := do
     if ← stopped.get then return ()
     stopped.set true
-    match ← child.tryWait with
+    match ← tryExit with
     | some _ => pure ()
     | none =>
       child.kill
-      sleepMillis 100
-      match ← child.tryWait with
+      let _ ← awaitCapturePair outTask errTask 2000
+      match ← tryExit with
       | some _ => pure ()
       | none =>
-        let _ ← child.wait
-        pure ()
+        let code ← child.wait
+        exitRef.set (some code)
   let diagnostics : IO String := do
     stop
-    let out ← awaitText outTask 3000 ""
-    let err ← awaitText errTask 3000 ""
+    let (outResult, errResult) ← awaitCapturePair outTask errTask 3000
+    let out := captureTextOr "stdout" outResult
+    let err := captureTextOr "stderr" errResult
     pure s!"fault worker stdout {repr out}, stderr {repr err}"
-  return { stop, exitCode := child.tryWait, diagnostics }
+  return { stop, exitCode := tryExit, diagnostics }
 
 /-- A started caller whose result is read after the trace relation holds. -/
 private structure Caller where
@@ -742,19 +796,24 @@ private def startCaller (port : UInt16) : IO Caller := do
       args := #["push", invocationPayload, toString port]
       stdout := .piped
       stderr := .piped }
-  let outTask ← IO.asTask child.stdout.readToEnd
-  let errTask ← IO.asTask child.stderr.readToEnd
+  let outTask ← IO.asTask child.stdout.readToEnd _root_.Task.Priority.dedicated
+  let errTask ← IO.asTask child.stderr.readToEnd _root_.Task.Priority.dedicated
   let stopped ← IO.mkRef false
   let exitRef ← IO.mkRef (none : Option UInt32)
+  let captureFinished : IO Bool := do
+    pure ((← IO.hasFinished outTask) && (← IO.hasFinished errTask))
   let tryExit : IO (Option UInt32) := do
     match ← exitRef.get with
     | some code => return some code
     | none =>
-      match ← child.tryWait with
-      | some code =>
-        exitRef.set (some code)
-        return some code
-      | none => return none
+      if ← captureFinished then
+        match ← child.tryWait with
+        | some code =>
+          exitRef.set (some code)
+          return some code
+        | none => return none
+      else
+        return none
   let stop : IO Unit := do
     if ← stopped.get then return ()
     stopped.set true
@@ -762,7 +821,7 @@ private def startCaller (port : UInt16) : IO Caller := do
     | some _ => pure ()
     | none =>
       child.kill
-      sleepMillis 100
+      let _ ← awaitCapturePair outTask errTask 2000
       match ← tryExit with
       | some _ => pure ()
       | none =>
@@ -770,10 +829,12 @@ private def startCaller (port : UInt16) : IO Caller := do
         exitRef.set (some code)
   let stdoutText : IO String := do
     stop
-    awaitText outTask 3000 ""
+    let outResult ← awaitCapture outTask 3000
+    captureText "the caller stdout" outResult
   let stderrText : IO String := do
     stop
-    awaitText errTask 3000 ""
+    let errResult ← awaitCapture errTask 3000
+    captureText "the caller stderr" errResult
   return { stop, exitCode := tryExit, stdoutText, stderrText }
 
 /-- The bounded wait for the caller child to exit. -/
@@ -794,7 +855,10 @@ private def finishCaller (caller : Caller) (milliseconds : Nat) :
     | some code => pure code
     | none =>
       caller.stop
-      throw (IO.userError s!"the caller did not exit within {milliseconds} ms")
+      let out ← caller.stdoutText
+      let err ← caller.stderrText
+      throw (IO.userError
+        s!"the caller did not exit within {milliseconds} ms; stdout {repr out}, stderr {repr err}")
   let out ← caller.stdoutText
   let err ← caller.stderrText
   return (exitCode, out, err)

@@ -805,8 +805,30 @@ check` skip the slow set.
 
 The sandboxed `nix flake check` runs the gate's explicit build steps and the
 pure checks and prints `skipped` for each live step; the live example scenarios
-above run in `scripts/check.sh`, and the check workflow runs that gate in a
-separate step.
+above run in `scripts/check.sh`. The check workflow (`.github/workflows/check.yml`)
+runs two parallel jobs: `sandbox` runs `nix flake check --print-build-logs`, and
+`live` runs the full workspace gate as
+`env -u NATS_LEAN_SANDBOX nix develop -c bash scripts/check.sh` with no CI-only
+skip, so the auth-nkey flow contract and live script run there too. Both jobs
+tee their output to a log (`sandbox-check.log` and `live-gate.log`) and upload
+it with `actions/upload-artifact@v4`; the `live` job's guard fails when the log
+is missing or contains a `skipped` line, and a step summary carries the failure
+tail and annotation. Each job has its own `timeout-minutes` bound (120 for
+`sandbox`, 180 for `live`), and both jobs cache the Nix eval cache
+(`~/.cache/nix`) under the exact `flake.lock` key, with only the `live` job
+adding a restore-key; the `live` job also caches materialized
+`**/.lake/packages` under an exact key only (no restore-key, so a changed
+manifest never reuses stale pinned dependencies). Lean build
+objects are not cached across runs — no Cachix cache is configured and the dev
+shell sets `LAKE_NO_CACHE=1` — so each job still compiles cold; the parallel jobs
+and per-job timeouts bound the wall clock instead. The live harnesses share
+`scripts/lib/broker-harness.sh`: broker readiness is bounded (30 s default,
+`NATS_LEAN_BROKER_READY_TIMEOUT`, partial-log safe, broker exit detected early,
+log dumped on failure), drivers, `nats auth` calls and whole live steps run
+under `timeout --kill-after=10`, and INT/TERM traps reap the brokers and exit
+130/143. The Lean contract drivers likewise retry a partially written `.ports`
+file up to 30 s, include the ports file and broker log in timeout errors, and
+allow 2 s after SIGTERM and 5 s after SIGKILL when reaping a broker.
 
 `lake build` compiles the tests too: `NatsTest` and `nats-test` are default
 targets, so `lake build` compiles the test library and the executable. It does

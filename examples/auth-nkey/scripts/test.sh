@@ -19,6 +19,7 @@
 set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../../scripts/lib/broker-harness.sh"
 cd "$package"
 
 tmp="$(mktemp -d)"
@@ -27,25 +28,13 @@ export XDG_DATA_HOME="$tmp/xdg"
 export XDG_CONFIG_HOME="$tmp/config"
 mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
 
-pids=()
 port=""
 
 cleanup() {
-  local pid attempt
-  for pid in "${pids[@]:-}"; do
-    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-      kill "$pid" 2>/dev/null || true
-      for attempt in {1..50}; do
-        kill -0 "$pid" 2>/dev/null || break
-        sleep 0.1
-      done
-      kill -KILL "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
-    fi
-  done
+  harness_stop_children
   rm -rf "$tmp"
 }
-trap cleanup EXIT INT TERM
+harness_trap cleanup
 
 # Start `nats-server` on a kernel-chosen port, wait for its readiness line, and
 # leave the chosen port in `port`.  Starting it in this shell keeps it a child
@@ -53,50 +42,17 @@ trap cleanup EXIT INT TERM
 start_broker() {
   local name="$1" config="$2"
   local log="$tmp/$name.log"
-  local pid attempt text rest candidate
-
-  : > "$log"
-  nats-server -a 127.0.0.1 -p -1 -c "$config" > "$log" 2>&1 &
-  pid=$!
-  pids+=("$pid")
-
-  port=""
-  for attempt in {1..200}; do
-    if ! kill -0 "$pid" 2>/dev/null; then
-      echo "nats-server ($name) exited before it was ready:" >&2
-      cat "$log" >&2
-      return 1
-    fi
-    text=""
-    if [[ -f "$log" ]]; then
-      text="$(< "$log")"
-    fi
-    if [[ "$text" == *"Server is ready"* ]]; then
-      rest="${text##*Listening for client connections on }"
-      rest="${rest%%$'\n'*}"
-      candidate="${rest##*:}"
-      if [[ "$candidate" =~ ^[0-9]+$ ]]; then
-        port="$candidate"
-        break
-      fi
-    fi
-    sleep 0.05
-  done
-
-  if [[ -z "$port" ]]; then
-    echo "nats-server ($name) did not report a client port:" >&2
-    cat "$log" >&2
-    return 1
-  fi
+  harness_start_nats "$log" -c "$config"
+  port="$(harness_await_nats "$HARNESS_NATS_PID" "$log" "" "$name")"
 }
 
 echo "== $(nats-server --version)"
 
 # ---------------------------------------------------------------- NKey broker
-nkey_out="$(nats auth nkey gen user --public)"
+nkey_out="$(harness_run_bounded 30 nats auth nkey gen user --public)"
 nkey_seed="$(printf '%s\n' "$nkey_out" | sed -n '1p')"
 nkey_public="$(printf '%s\n' "$nkey_out" | sed -n '2p')"
-wrong_out="$(nats auth nkey gen user --public)"
+wrong_out="$(harness_run_bounded 30 nats auth nkey gen user --public)"
 wrong_seed="$(printf '%s\n' "$wrong_out" | sed -n '1p')"
 
 if [[ -z "$nkey_seed" || -z "$nkey_public" || "$nkey_seed" != S* || "$nkey_public" != U* ]]; then
@@ -118,22 +74,18 @@ authorization {
 }
 CONF
 
-start_broker nkey "$tmp/nkey.conf"
-nkey_port="$port"
-echo "== NKey broker on 127.0.0.1:$nkey_port; allowed public NKey $nkey_public"
-
 # ----------------------------------------------------------- operator broker
-nats auth operator add TEST >/dev/null
-nats auth account add APP --operator TEST --defaults --bearer >/dev/null
-nats auth user add alice APP --operator TEST --defaults --credential "$tmp/alice.creds" >/dev/null
-nats auth user add bob APP --operator TEST --defaults --bearer --credential "$tmp/bob.creds" >/dev/null
+harness_run_bounded 30 nats auth operator add TEST >/dev/null
+harness_run_bounded 30 nats auth account add APP --operator TEST --defaults --bearer >/dev/null
+harness_run_bounded 30 nats auth user add alice APP --operator TEST --defaults --credential "$tmp/alice.creds" >/dev/null
+harness_run_bounded 30 nats auth user add bob APP --operator TEST --defaults --bearer --credential "$tmp/bob.creds" >/dev/null
 
 store="$XDG_DATA_HOME/nats/nsc/stores/TEST"
 operator_jwt="$store/TEST.jwt"
 account_jwt="$store/accounts/APP/APP.jwt"
 system_jwt="$store/accounts/SYSTEM/SYSTEM.jwt"
-system_public="$(nats auth operator info | sed -n 's/.*System Account: SYSTEM (\([A-Z0-9]*\)).*/\1/p')"
-account_public="$(nats auth account info APP | sed -n 's/^Account APP (\([A-Z0-9]*\)).*/\1/p')"
+system_public="$(harness_run_bounded 30 nats auth operator info | sed -n 's/.*System Account: SYSTEM (\([A-Z0-9]*\)).*/\1/p')"
+account_public="$(harness_run_bounded 30 nats auth account info APP | sed -n 's/^Account APP (\([A-Z0-9]*\)).*/\1/p')"
 
 if [[ -z "$system_public" || -z "$account_public" ]]; then
   echo "could not read the operator's system or account public key" >&2
@@ -214,16 +166,20 @@ echo "== bearer JWT: decoded signature byte 0 0x$(printf '%02x' "$first") -> 0x$
   printf '}\n'
 } > "$tmp/operator.conf"
 
+echo "== building nats-auth-nkey-transport-test"
+lake build nats-auth-nkey-transport-test
+
+start_broker nkey "$tmp/nkey.conf"
+nkey_port="$port"
+echo "== NKey broker on 127.0.0.1:$nkey_port; allowed public NKey $nkey_public"
+
 start_broker operator "$tmp/operator.conf"
 jwt_port="$port"
 echo "== operator broker on 127.0.0.1:$jwt_port; system account $system_public; account $account_public"
 
 # --------------------------------------------------------------- live checks
-echo "== building nats-auth-nkey-transport-test"
-lake build nats-auth-nkey-transport-test
-
 echo "== live checks"
-timeout 180 ./.lake/build/bin/nats-auth-nkey-transport-test \
+harness_run_bounded 180 ./.lake/build/bin/nats-auth-nkey-transport-test \
   --nkey-port "$nkey_port" \
   --nkey-seed "$tmp/nkey-seed" \
   --nkey-wrong-seed "$tmp/nkey-wrong-seed" \

@@ -365,6 +365,15 @@ private structure Broker where
 private def isAsciiDigit (char : Char) : Bool :=
   decide ('0' ≤ char ∧ char ≤ '9')
 
+/-- The broker log content for a timeout diagnostic; unreadable logs are named. -/
+private def readLogForTimeout (logFile : System.FilePath) : IO String := do
+  try
+    IO.FS.readFile logFile
+  catch error =>
+    match error with
+    | .noFileOrDirectory .. => pure ""
+    | _ => pure s!"<cannot read broker log {logFile}: {error}>"
+
 /-- The port in the first URL that begins with `marker`, from a ports file. -/
 private def portAfter (ports : String) (marker : String) : Option UInt16 :=
   match ports.splitOn marker with
@@ -382,10 +391,23 @@ private def brokerConfiguration (storeDir logFile : System.FilePath) : String :=
     "log_file: \"" ++ logFile.toString ++ "\"\n" ++
     "jetstream {\n  store_dir: \"" ++ storeDir.toString ++ "\"\n}\n"
 
-/-- Wait for the server's ports file, then read the plaintext port from it. -/
+/-- Wait for the server's ports file, then read the plaintext port from it. A
+present-but-partial ports file is retried until the deadline; a timeout reports
+the ports file content and the broker log. -/
 private partial def waitForPort {cfg : IO.Process.StdioConfig} (directory : System.FilePath)
-    (child : IO.Process.Child cfg) (marker : String) : Nat → IO UInt16
-  | 0 => throw (IO.userError "nats-server did not write a ports file within the deadline")
+    (logFile : System.FilePath) (child : IO.Process.Child cfg) (marker : String) :
+    Nat → IO UInt16
+  | 0 => do
+    let logText ← readLogForTimeout logFile
+    let entries ← directory.readDir
+    match entries.find? (fun entry => entry.fileName.endsWith ".ports") with
+    | some entry =>
+      let ports ← IO.FS.readFile (IO.FS.DirEntry.path entry)
+      throw (IO.userError s!"nats-server wrote a ports file with no {marker} URL within the \
+deadline: {ports}\nbroker log:\n{logText}")
+    | none =>
+      throw (IO.userError s!"nats-server did not write a ports file within the deadline\n\
+broker log:\n{logText}")
   | fuel + 1 => do
     let entries ← directory.readDir
     match entries.find? (fun entry => entry.fileName.endsWith ".ports") with
@@ -394,14 +416,20 @@ private partial def waitForPort {cfg : IO.Process.StdioConfig} (directory : Syst
       match portAfter ports marker with
       | some port => return port
       | none =>
-        throw (IO.userError s!"nats-server wrote a ports file with no {marker} URL: {ports}")
+        match ← child.tryWait with
+        | some code =>
+          throw (IO.userError s!"nats-server exited with status {code} before writing a \
+{marker} URL in its ports file: {ports}")
+        | none =>
+          IO.sleep 20
+          waitForPort directory logFile child marker fuel
     | none =>
       match ← child.tryWait with
       | some code =>
         throw (IO.userError s!"nats-server exited with status {code} before writing its ports file")
       | none =>
         IO.sleep 20
-        waitForPort directory child marker fuel
+        waitForPort directory logFile child marker fuel
 
 /-- Whether the broker binary is the pinned 2.15.3 build. A different or missing
 binary is a setup/prerequisite failure, never a behavior red. -/
@@ -435,7 +463,7 @@ private def withBroker {α : Type} (action : Broker → IO α) : IO α := do
         stdout := .null
         stderr := .null }
     let stopped ← IO.mkRef false
-    -- Poll the broker's exit at 100 ms intervals for at most `budget` sleeps, so
+    -- Poll the broker's exit at 50 ms intervals for at most `budget` sleeps, so
     -- cleanup never waits on a child that has not exited.
     let awaitExit (budget : Nat) : IO Bool := do
       let rec poll (remaining : Nat) : IO Bool := do
@@ -443,7 +471,7 @@ private def withBroker {α : Type} (action : Broker → IO α) : IO α := do
         | 0 => return (← child.tryWait).isSome
         | n + 1 => do
           if (← child.tryWait).isSome then return true
-          IO.sleep 100
+          IO.sleep 50
           poll n
       poll budget
     let stop : IO Unit := do
@@ -452,7 +480,7 @@ private def withBroker {α : Type} (action : Broker → IO α) : IO α := do
         if ← awaitExit 0 then pure true
         else do
           child.kill
-          if ← awaitExit 10 then pure true
+          if ← awaitExit 40 then pure true
           else do
             let forced ←
               try
@@ -470,9 +498,9 @@ during cleanup: {error}"
                 unless ← awaitExit 0 do
                   throw <| IO.userError s!"force-killing the broker (pid {child.pid}) \
 during cleanup exited {signal.exitCode}: {signal.stderr.trimAscii}"
-              awaitExit 20
+              awaitExit 100
       unless exited do
-        throw <| IO.userError s!"the broker (pid {child.pid}) did not exit within 2 s of a \
+        throw <| IO.userError s!"the broker (pid {child.pid}) did not exit within 5 s of a \
 forced kill and may still be running"
       stopped.set true
     let log : IO String := do
@@ -483,7 +511,7 @@ forced kill and may still be running"
         | .noFileOrDirectory .. => pure ""
         | _ => throw <| IO.userError s!"cannot read the broker log {logFile}: {error}"
     try
-      let port ← waitForPort directory child "nats://127.0.0.1:" 500
+      let port ← waitForPort directory logFile child "nats://127.0.0.1:" 1500
       action { port, log, stop }
     finally
       stop

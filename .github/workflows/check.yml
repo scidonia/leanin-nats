@@ -17,7 +17,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
+  # Sandboxed build and pure checks. `nix flake check` sets NATS_LEAN_SANDBOX=1,
+  # so live steps print `skipped`; the parallel `live` job runs them.
+  sandbox:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -26,7 +28,92 @@ jobs:
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
-      - run: nix flake check --print-build-logs
-      # CI runs the sandboxed build/pure gate only. The live workspace gate
-      # starts brokers and client processes and is not stable on GitHub Actions;
-      # it remains the local live authority. See the CI-gaps issue.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/nix
+          key: ${{ runner.os }}-nix-eval-${{ hashFiles('flake.lock') }}
+      - name: Run sandboxed flake check
+        run: set -o pipefail; nix flake check --print-build-logs 2>&1 | tee sandbox-check.log
+      - name: Upload sandbox check log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sandbox-check-log
+          path: sandbox-check.log
+
+  # The full workspace gate, unsandboxed: the live example and transport steps
+  # start brokers and client processes. There is no CI-only skip in
+  # scripts/check.sh; the guard fails the job if the log is missing or reports
+  # a skipped step. The Nix eval cache is content-addressed and restorable by
+  # prefix; `**/.lake/packages` is cached by exact key only (no restore-keys)
+  # because Lake does not re-validate an existing package checkout against a
+  # changed manifest rev, so a cross-pin restoration could keep stale pinned
+  # dependencies.
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      # Match the local workspace gate's LEAN_NUM_THREADS=8 so default-priority
+      # example-driver Lean tasks do not starve the shared task pool on the
+      # runner's default thread count.
+      LEAN_NUM_THREADS: "8"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v32
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/nix
+          key: ${{ runner.os }}-nix-eval-${{ hashFiles('flake.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nix-eval-
+      - uses: actions/cache@v4
+        with:
+          path: '**/.lake/packages'
+          key: ${{ runner.os }}-lake-packages-${{ hashFiles('flake.lock', 'lean-toolchain', '**/lake-manifest.json', '**/lakefile.*') }}
+      - name: Run live workspace gate
+        id: live
+        run: set -o pipefail; env -u NATS_LEAN_SANDBOX nix develop -c bash scripts/check.sh 2>&1 | tee live-gate.log
+      - name: Guard against skipped live steps
+        id: guard
+        if: always()
+        run: |
+          if [[ ! -f live-gate.log ]]; then
+            echo "::error title=live gate log missing::live-gate.log was not produced"
+            exit 1
+          fi
+          if grep -Eq '(^|[[:space:]])skipped( in CI)?:' live-gate.log; then
+            echo "::error title=live gate skipped steps::live-gate.log reports a skipped step:"
+            grep -En '(^|[[:space:]])skipped( in CI)?:' live-gate.log
+            exit 1
+          fi
+      - name: Upload live gate log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-gate-log
+          path: live-gate.log
+      - name: Summarize live gate result
+        if: always()
+        run: |
+          if [[ "${{ steps.live.outcome }}" == "success" && "${{ steps.guard.outcome }}" == "success" ]]; then
+            echo "live gate: PASS" >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "live gate: FAIL (live step: ${{ steps.live.outcome }}, log guard: ${{ steps.guard.outcome }})"
+              echo ""
+              echo '```'
+              if [[ -f live-gate.log ]]; then
+                tail -n 80 live-gate.log
+              else
+                echo "(live-gate.log missing)"
+              fi
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=live gate failed::live step=${{ steps.live.outcome }}, log guard=${{ steps.guard.outcome }}; see the live-gate-log artifact"
+            if [[ -f live-gate.log ]]; then
+              tail -n 80 live-gate.log
+            fi
+          fi

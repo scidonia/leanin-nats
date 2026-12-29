@@ -32,6 +32,7 @@
 set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../../scripts/lib/broker-harness.sh"
 cd "$package"
 
 selector="${1:-duplicate}"
@@ -63,21 +64,12 @@ esac
 tmp="$(mktemp -d)"
 mkdir -p "$tmp/store"
 broker_pid=""
-port=""
 
 cleanup() {
-  if [[ -n "$broker_pid" ]] && kill -0 "$broker_pid" 2>/dev/null; then
-    kill "$broker_pid" 2>/dev/null || true
-    for _ in {1..50}; do
-      kill -0 "$broker_pid" 2>/dev/null || break
-      sleep 0.1
-    done
-    kill -KILL "$broker_pid" 2>/dev/null || true
-    wait "$broker_pid" 2>/dev/null || true
-  fi
+  harness_stop_children
   rm -rf "$tmp"
 }
-trap cleanup EXIT INT TERM
+harness_trap cleanup
 
 echo "== $(nats-server --version)"
 
@@ -88,38 +80,11 @@ lake build
 lake build "$exe_target"
 
 # `-p -1` lets the kernel choose a free port; the server reports it on its
-# readiness line, which is what this loop reads.  `-DV` adds the protocol trace
+# readiness line, which the shared harness reads.  `-DV` adds the protocol trace
 # the driver parses; it changes no broker behaviour.
-nats-server -a 127.0.0.1 -p -1 -js -DV -sd "$tmp/store" > "$tmp/broker.log" 2>&1 &
-broker_pid=$!
-
-for _ in {1..200}; do
-  if ! kill -0 "$broker_pid" 2>/dev/null; then
-    echo "nats-server exited before it was ready:" >&2
-    cat "$tmp/broker.log" >&2
-    exit 1
-  fi
-  text=""
-  if [[ -f "$tmp/broker.log" ]]; then
-    text="$(< "$tmp/broker.log")"
-  fi
-  if [[ "$text" == *"Server is ready"* ]]; then
-    rest="${text##*Listening for client connections on }"
-    rest="${rest%%$'\n'*}"
-    candidate="${rest##*:}"
-    if [[ "$candidate" =~ ^[0-9]+$ ]]; then
-      port="$candidate"
-      break
-    fi
-  fi
-  sleep 0.05
-done
-
-if [[ -z "$port" ]]; then
-  echo "nats-server did not report a client port:" >&2
-  cat "$tmp/broker.log" >&2
-  exit 1
-fi
+harness_start_nats "$tmp/broker.log" -js -DV -sd "$tmp/store"
+broker_pid="$HARNESS_NATS_PID"
+port="$(harness_await_nats "$broker_pid" "$tmp/broker.log")"
 
 if [[ ! -x ".lake/build/bin/$exe_name" ]]; then
   echo ".lake/build/bin/$exe_name is absent after building $exe_target:" >&2
@@ -128,6 +93,6 @@ if [[ ! -x ".lake/build/bin/$exe_name" ]]; then
   exit 1
 fi
 
-env NATS_JETSTREAM_DLQ_PORT="$port" \
+NATS_JETSTREAM_DLQ_PORT="$port" \
   NATS_JETSTREAM_DLQ_BROKER_LOG="$tmp/broker.log" \
-  timeout 120 ".lake/build/bin/$exe_name" "$port"
+  harness_run_bounded 120 ".lake/build/bin/$exe_name" "$port"
