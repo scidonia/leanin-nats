@@ -120,16 +120,51 @@ private partial def pollUntil (deadline : Nat) (ready : IO Bool) : IO Bool := do
   sleepMillis 10
   pollUntil deadline ready
 
-/-- Wait for a captured stream for at most `milliseconds`; the text when it
-finished. -/
-private def awaitText (task : Task (Except IO.Error String)) (milliseconds : Nat)
-    (fallback : String) : IO String := do
-  if ← pollUntil ((← IO.monoMsNow) + milliseconds) (do return ← IO.hasFinished task) then
-    match ← IO.wait task with
-    | .ok text => pure text
-    | .error _ => pure fallback
+/-- The outcome of waiting for a captured stream task. -/
+private inductive Capture where
+  /-- The task finished and returned the stream's text. -/
+  | text (value : String)
+  /-- The task did not finish within the bound. -/
+  | timeout
+  /-- The task finished with a read error. -/
+  | error (message : String)
+
+/-- Wait for a finished captured stream task and return its outcome. -/
+private def finishedCapture (task : Task (Except IO.Error String)) : IO Capture := do
+  match ← IO.wait task with
+  | .ok text => pure (.text text)
+  | .error error => pure (.error (toString error))
+
+/-- Wait for both captured stream tasks under one bound. -/
+private def awaitCapturePair (outTask errTask : Task (Except IO.Error String))
+    (milliseconds : Nat) : IO (Capture × Capture) := do
+  let deadline := (← IO.monoMsNow) + milliseconds
+  if ← pollUntil deadline (do
+      return (← IO.hasFinished outTask) && (← IO.hasFinished errTask)) then
+    let out ← finishedCapture outTask
+    let err ← finishedCapture errTask
+    pure (out, err)
   else
-    pure fallback
+    let out ← if ← IO.hasFinished outTask then finishedCapture outTask else pure .timeout
+    let err ← if ← IO.hasFinished errTask then finishedCapture errTask else pure .timeout
+    pure (out, err)
+
+/-- Whether a capture wait timed out. -/
+private def captureTimedOut : Capture → Bool
+  | .timeout => true
+  | _ => false
+
+/-- The captured text, or a marker naming a capture failure or timeout. -/
+private def captureTextOr (label : String) : Capture → String
+  | .text text => text
+  | .timeout => s!"<{label} capture timed out>"
+  | .error message => s!"<{label} capture failed: {message}>"
+
+/-- The captured text, throwing when the capture failed or timed out. -/
+private def captureText (label : String) : Capture → IO String
+  | .text text => pure text
+  | .timeout => throw (IO.userError s!"{label} capture timed out")
+  | .error message => throw (IO.userError s!"{label} capture failed: {message}")
 
 /-- The broker port the harness passes: the first argument, or
 `NATS_JETSTREAM_SERVICE_PORT`. -/
@@ -886,25 +921,41 @@ private def startWorker (label : String) (binary : String) (port : UInt16) : IO 
   let outTask ← IO.asTask child.stdout.readToEnd
   let errTask ← IO.asTask child.stderr.readToEnd
   let stopped ← IO.mkRef false
+  let exitRef ← IO.mkRef (none : Option UInt32)
+  let captureFinished : IO Bool := do
+    pure ((← IO.hasFinished outTask) && (← IO.hasFinished errTask))
+  let tryExit : IO (Option UInt32) := do
+    match ← exitRef.get with
+    | some code => return some code
+    | none =>
+      if ← captureFinished then
+        match ← child.tryWait with
+        | some code =>
+          exitRef.set (some code)
+          return some code
+        | none => return none
+      else
+        return none
   let stop : IO Unit := do
     if ← stopped.get then return ()
     stopped.set true
-    match ← child.tryWait with
+    match ← tryExit with
     | some _ => pure ()
     | none =>
       child.kill
-      sleepMillis 100
-      match ← child.tryWait with
+      let _ ← awaitCapturePair outTask errTask 2000
+      match ← tryExit with
       | some _ => pure ()
       | none =>
-        let _ ← child.wait
-        pure ()
+        let code ← child.wait
+        exitRef.set (some code)
   let diagnostics : IO String := do
     stop
-    let out ← awaitText outTask 3000 ""
-    let err ← awaitText errTask 3000 ""
+    let (outResult, errResult) ← awaitCapturePair outTask errTask 3000
+    let out := captureTextOr "stdout" outResult
+    let err := captureTextOr "stderr" errResult
     pure s!"{label} stdout {repr out}, stderr {repr err}"
-  return { stop, exitCode := child.tryWait, diagnostics }
+  return { stop, exitCode := tryExit, diagnostics }
 
 /-- The bounded wait for a caller child to exit. -/
 private partial def awaitClientExit {cfg : IO.Process.StdioConfig}
@@ -933,19 +984,27 @@ private def startCaller (port : UInt16) (body : String) : IO Caller := do
   let outTask ← IO.asTask child.stdout.readToEnd
   let errTask ← IO.asTask child.stderr.readToEnd
   let finish : IO CallerRun := do
+    let (outResult, errResult) ← awaitCapturePair outTask errTask 20000
+    if captureTimedOut outResult || captureTimedOut errResult then
+      child.kill
+      let (drainedOut, drainedErr) ← awaitCapturePair outTask errTask 2000
+      let _ ← child.wait
+      let out := captureTextOr "stdout" drainedOut
+      let err := captureTextOr "stderr" drainedErr
+      throw (IO.userError
+        s!"the caller for {repr body} did not exit within 20000 ms; stdout {repr out}, stderr {repr err}")
     let exitCode ←
       match ← awaitClientExit child ((← IO.monoMsNow) + 20000) with
       | some code => pure code
       | none =>
         child.kill
         let _ ← child.wait
-        let out ← awaitText outTask 2000 ""
-        let err ← awaitText errTask 2000 ""
+        let out := captureTextOr "stdout" outResult
+        let err := captureTextOr "stderr" errResult
         throw (IO.userError
-          s!"the caller for {repr body} did not exit within 20000 ms; \
-             stdout {repr out}, stderr {repr err}")
-    let out ← awaitText outTask 5000 ""
-    let err ← awaitText errTask 5000 ""
+          s!"the caller for {repr body} did not exit within 20000 ms; stdout {repr out}, stderr {repr err}")
+    let out ← captureText s!"the caller for {repr body} stdout" outResult
+    let err ← captureText s!"the caller for {repr body} stderr" errResult
     pure { body, exitCode, stdout := out, stderr := err }
   return { finish }
 
