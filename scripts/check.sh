@@ -49,9 +49,9 @@
 # This is the full gate; `scripts/packages-build.sh` is the separate build-only
 # helper. `nix flake check` sets `NATS_LEAN_SANDBOX=1`, so its sandboxed run
 # builds the packages and runs the pure checks and skips the live example
-# scenarios, which start brokers and client processes; the check workflow runs
-# this gate unsandboxed as a separate step, and that step runs them. A step
-# that fails stops the run.
+# scenarios, which start brokers and client processes; the check workflow's
+# live job runs this gate unsandboxed with no CI-only skip, and it runs them. A
+# step that fails stops the run.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -70,7 +70,7 @@ live() {
   if [[ -n "$sandbox" ]]; then
     printf '   skipped: the sandboxed check runs builds and pure checks; the workspace gate runs this live scenario\n'
   else
-    "$@"
+    timeout --kill-after=10 "${NATS_LEAN_LIVE_TIMEOUT:-900}" "$@"
   fi
 }
 
@@ -100,7 +100,7 @@ step "packages/transport-leanin: channel checks (plain TCP and WebSocket)"
 for selector in tcp1 tcp2 ws1 ws2 lbc1tcp lbc1ws lbc2tcp lbc2ws lbc4ws l1c1 l1c2 l1c3 l1c4 can5; do
   step "packages/transport-leanin: channel $selector"
   (cd packages/transport-leanin \
-    && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-channel "$selector")
+    && timeout --kill-after=10 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-channel "$selector")
 done
 
 step "packages/transport-leanin: client checks (plain TCP and WebSocket)"
@@ -108,32 +108,32 @@ for selector in tcp ws lifecycle errors cross-call released-loop connection-hand
   step "packages/transport-leanin: client $selector"
   (cd packages/transport-leanin \
     && unset NATS_LEANIN_C4_TEST_MODE \
-    && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-client "$selector")
+    && timeout --kill-after=10 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-client "$selector")
 done
 
 step "packages/transport-leanin: client fetch"
 (cd packages/transport-leanin \
-  && timeout 180 lake exe nats-transport-leanin-contract-client fetch)
+  && timeout --kill-after=10 180 lake exe nats-transport-leanin-contract-client fetch)
 
 step "packages/transport-leanin: service checks"
 for selector in service machine drain failure service-handle; do
   step "packages/transport-leanin: service $selector"
   (cd packages/transport-leanin \
-    && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-service "$selector")
+    && timeout --kill-after=10 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-service "$selector")
 done
 
 step "packages/transport-leanin: dispatch checks"
 for selector in ar ha hc hb hw hf hq hd ec; do
   step "packages/transport-leanin: dispatch $selector"
   (cd packages/transport-leanin \
-    && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch "$selector")
+    && timeout --kill-after=10 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch "$selector")
 done
 
 step "packages/transport-leanin: JetStream checks (broker-backed)"
 for selector in c1 c2 c3 c4 c5 c6 c7a c7b c8 c9 kv object flow try-next pull push broker; do
   step "packages/transport-leanin: JetStream $selector"
   (cd packages/transport-leanin \
-    && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-jetstream "$selector")
+    && timeout --kill-after=10 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-jetstream "$selector")
 done
 fi
 
@@ -142,7 +142,7 @@ if [[ -n "$sandbox" ]]; then
   (cd packages/auth && lake build)
   printf '   skipped: the sandboxed check builds the auth package; the workspace gate runs its pure and live checks\n'
 else
-  bash packages/auth/scripts/test.sh
+  timeout --kill-after=10 "${NATS_LEAN_LIVE_TIMEOUT:-900}" bash packages/auth/scripts/test.sh
 fi
 
 step "packages/auth-nkey: build and pure checks"
@@ -150,27 +150,27 @@ step "packages/auth-nkey: build and pure checks"
 if [[ -n "$sandbox" ]]; then
   printf ' skipped: the sandboxed check builds the auth-nkey package; the workspace gate runs its pure executable\n'
 else
-  (cd packages/auth-nkey && timeout 120 ./.lake/build/bin/nats-auth-nkey-test)
+  (cd packages/auth-nkey && timeout --kill-after=10 120 ./.lake/build/bin/nats-auth-nkey-test)
 fi
 
 step "examples/auth-nkey: build and run the flow contract"
 (cd examples/auth-nkey && lake build nats-auth-nkey-flow-contract)
 if [[ -n "$sandbox" ]]; then
   printf ' skipped: the sandboxed check builds the auth-nkey flow contract; the workspace gate runs it\n'
-elif [[ "${CI:-}" == "true" ]]; then
-  printf ' skipped in CI: the auth-nkey flow contract is a known CI-harness flake; the local workspace gate runs it\n'
 else
-  (cd examples/auth-nkey && timeout 120 ./.lake/build/bin/nats-auth-nkey-flow-contract)
+  (cd examples/auth-nkey && timeout --kill-after=10 120 ./.lake/build/bin/nats-auth-nkey-flow-contract)
 fi
 
-if [[ -n "$sandbox" ]]; then
-  live "examples/auth-nkey: live checks (its own brokers)" bash examples/auth-nkey/scripts/test.sh
-elif [[ "${CI:-}" == "true" ]]; then
-  step "examples/auth-nkey: live checks (its own brokers)"
-  printf ' skipped in CI: the auth-nkey live checks are a known CI-harness flake; the local workspace gate runs them\n'
-else
-  live "examples/auth-nkey: live checks (its own brokers)" bash examples/auth-nkey/scripts/test.sh
-fi
+# There is no CI-only skip for the auth-nkey flow contract or live script:
+# the check workflow's live job runs this gate with NATS_LEAN_SANDBOX unset,
+# so the flow contract above and the live script below run in CI like every
+# other live step. The sandboxed check builds the flow contract and skips it,
+# and the sandbox branch of live() reports the live script as skipped, as it
+# does for every live step. A CI-only exclusion here would hide coverage from
+# the workflow job that runs the workspace gate unsandboxed. The live()
+# wrapper bounds the live script with timeout --kill-after=10.
+
+live "examples/auth-nkey: live checks (its own brokers)" bash examples/auth-nkey/scripts/test.sh
 
 step "examples/echo: build"
 (cd examples/echo && lake build)
@@ -337,7 +337,7 @@ if [[ "${NATS_LEAN_SLOW:-0}" == "1" ]]; then
   for selector in tls1 lbc1tls lbc2tls lbc1wss lbc2wss lbc4wss wss1 wss2 wss3 wsf tls-mtls tls-server-name tls-insecure-refused tls-facts tls-reload wss-server-name wss-mtls; do
     step "packages/transport-leanin: channel $selector"
     (cd packages/transport-leanin \
-      && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-channel "$selector")
+      && timeout --kill-after=10 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-channel "$selector")
   done
 
   step "packages/transport-leanin: client TLS and WebSocket checks"
@@ -345,21 +345,21 @@ if [[ "${NATS_LEAN_SLOW:-0}" == "1" ]]; then
     step "packages/transport-leanin: client $selector"
     (cd packages/transport-leanin \
       && unset NATS_LEANIN_C4_TEST_MODE \
-      && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-client "$selector")
+      && timeout --kill-after=10 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-client "$selector")
   done
 
   if [[ -z "$sandbox" ]]; then
     step "packages/transport-leanin: client cluster discovery and failover"
     (cd packages/transport-leanin \
       && unset NATS_LEANIN_C4_TEST_MODE \
-      && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-cluster cluster)
+      && timeout --kill-after=10 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-cluster cluster)
   else
     printf '   skipped: the sandboxed check runs builds and pure checks; the workspace gate runs this LeanIn live scenario\n'
   fi
 
   step "packages/transport-leanin: service tls check"
   (cd packages/transport-leanin \
-    && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-service tls)
+    && timeout --kill-after=10 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-service tls)
 
 else
   printf '== slow contracts (NATS_LEAN_SLOW=1 to run): LeanIn channel TLS/WSS (including mTLS, server-name override, insecure-skip-verify refusal, TLS facts, certificate reload) and wsf, client tls/wss (including tls-required, connection TLS facts, TLS/WSS configuration), client cluster discovery and failover, and service tls selectors\n'
