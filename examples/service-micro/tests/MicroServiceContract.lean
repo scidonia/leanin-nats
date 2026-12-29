@@ -16,6 +16,21 @@
   before and after release; SM16 requests a raising endpoint and checks the
   delivered ADR-32 error response.
 
+  SM11 and SM12 request `INFO` and `STATS` from a service configured with the
+  `workers` queue group and bind each endpoint entry's `queue_group` to the
+  configured group.  SM13 runs two grouped instances that serve discovery
+  plainly, observes one discovery request reach both, and binds the two replies
+  to the two built instance ids.  SM14 holds both instances' endpoint handlers
+  at gates and observes one grouped request enter exactly one handler and
+  produce one echoed reply.  SM15 races a grouped service endpoint against an
+  independent queue member on the same subject and group, observing exactly one
+  activation and the reply bound to the member that answered.  `withTwoServices`
+  serves two in-process responders on separate connections with distinct inbox
+  ids; `openObserver` subscribes to a caller's reply wildcard, `collectReplies`
+  gathers bounded replies with a quiet control window, and the activation
+  helpers poll the handler promises and the member's subscription through a
+  bounded control window.
+
   SM5, SM6, SM8 and SM9 act as a service integrator at the public
   `Micro.build` call, and SM17 acts as a service consumer at the public
   `parseServiceError` call; they need no broker and no connection.  SM10 acts
@@ -123,6 +138,18 @@ def gatedHandler (subject : String) (entered released : IO.Promise Unit) : Handl
     awaitResolved released
     pure ⟨{ headers := none, bytes := payload }, rfl⟩
 
+/-- A definition with the configured discovery prefix `Custom.SRV` and the
+`workers` queue group over the given endpoints. -/
+def groupedDefinition (endpoints : List Micro.Endpoint) : Micro.Definition :=
+  { definitionOf endpoints with
+    discoveryPrefix := "Custom.SRV"
+    queueGroup := some "workers" }
+
+/-- A grouped definition with one echo endpoint named `echo` on `contract.echo`. -/
+def groupedEchoDefinition (handler : Handler) : Micro.Definition :=
+  groupedDefinition
+    [{ name := "echo", metadata := [("via", "group")], handler := handler }]
+
 /-! ## Serving and discovering -/
 
 /-- The responder and the service a scenario drives, when the fixture serves one
@@ -146,6 +173,48 @@ it with its own instance id. -/
 def rootDiscoverySubject (verb : String) : String :=
   "$" ++ s!"SRV.{verb}"
 
+/-- Connect under `inboxId`, build the definition, and serve it through the
+configured discovery/endpoint split: discovery subjects stay plain and endpoint
+subjects join the definition's configured queue group.  The connection is
+closed if any step fails. -/
+def serveOne (inboxId : String) (clock : Micro.Clock)
+    (definition : Micro.Definition) (port : UInt16) :
+    IO (Except String (Client × ServedService)) := do
+  match ← start { host := "127.0.0.1", port, inboxId } with
+  | .error error =>
+    return .error s!"the responder could not connect to the broker: {error.message}"
+  | .ok client =>
+    match ← Micro.build clock definition with
+    | .error error => do
+      let _ ← client.close
+      return .error s!"the definition was refused: {error.message}"
+    | .ok micro =>
+      let endpointSubjects :=
+        definition.endpoints.map fun endpoint => endpoint.handler.subject
+      let discoverySubjects :=
+        micro.subjects.filter fun subject => !endpointSubjects.contains subject
+      match ← TransportBridge.Service.startConfigured client micro.service
+          discoverySubjects endpointSubjects micro.queueGroup with
+      | .error error => do
+        let _ ← client.close
+        return .error s!"the service could not serve: {error.message}"
+      | .ok responder =>
+        return .ok (client, { micro := some micro, responder := some responder })
+
+/-- Drain the served responder, then close its connection, combining any
+cleanup failure into one string. -/
+def stopServing (client : Client) (served : ServedService) : IO (Option String) := do
+  let drained ← match served.responder with
+    | none => pure (.ok ())
+    | some responder => TransportBridge.Service.Responder.drain responder
+  let closed ← client.close
+  match drained, closed with
+  | .ok (), .ok () => pure none
+  | .error error, .ok () => pure (some s!"the responder could not drain: {error.message}")
+  | .ok (), .error error => pure (some s!"the responder connection could not close: {error.message}")
+  | .error drainError, .error closeError =>
+    pure (some s!"the responder could not drain: {drainError.message}; the responder connection could not close: {closeError.message}")
+
 /-- Build the definition and serve it on a responder connection of its own, then
 run the scenario body; drain the responder and close the connection afterwards.
 With `external`, nothing is served here and the body sees no built service. -/
@@ -156,45 +225,87 @@ def withService (external : Bool) (clock : Micro.Clock)
   if external then
     body {}
   else
-    match ← start { host := "127.0.0.1", port } with
-    | .error error =>
-      return .error s!"the responder could not connect to the broker: {error.message}"
-    | .ok client =>
-      match ← Micro.build clock definition with
-      | .error error => do
-        let _ ← client.close
-        return .error s!"the definition was refused: {error.message}"
-      | .ok micro =>
-        match ← TransportBridge.Service.start client micro.service micro.subjects with
-        | .error error => do
-          let _ ← client.close
-          return .error s!"the service could not serve: {error.message}"
-        | .ok responder => do
-          let result ← body { micro := some micro, responder := some responder }
-          let drained ← TransportBridge.Service.Responder.drain responder
-          let closed ← client.close
-          let cleanupError := match drained, closed with
-            | .ok (), .ok () => none
-            | .error error, .ok () => some s!"the responder could not drain: {error.message}"
-            | .ok (), .error error => some s!"the responder connection could not close: {error.message}"
-            | .error drainError, .error closeError =>
-              some s!"the responder could not drain: {drainError.message}; the responder connection could not close: {closeError.message}"
-          match result, cleanupError with
-          | .ok (), none => return .ok ()
-          | .error bodyError, none => return .error bodyError
-          | .ok (), some cleanupError => return .error cleanupError
-          | .error bodyError, some cleanupError =>
-            return .error s!"{bodyError}; {cleanupError}"
+    match ← serveOne "contract-responder" clock definition port with
+    | .error error => return .error error
+    | .ok (client, served) => do
+      let result ← body served
+      let cleanupError ← stopServing client served
+      match result, cleanupError with
+      | .ok (), none => return .ok ()
+      | .error bodyError, none => return .error bodyError
+      | .ok (), some cleanupError => return .error cleanupError
+      | .error bodyError, some cleanupError =>
+        return .error s!"{bodyError}; {cleanupError}"
 
-/-- Open a connection of the fixture's own.  The transport advertises `echo:
-false`, so a publication from the responder's connection cannot reach the
-responder's own subscription; a fixture-fed invocation therefore travels on a
-connection separate from both the responder and the discoverer, as a caller's
-does. -/
-def openClient (port : UInt16) : IO (Except String Client) := do
-  match ← start { host := "127.0.0.1", port, inboxId := "contract-caller" } with
+/-- Serve two definitions on two separate responder connections and run the
+scenario body with both; stop the second then the first afterwards.  An
+external responder cannot serve two definitions in this fixture. -/
+def withTwoServices (external : Bool) (clockA clockB : Micro.Clock)
+    (definitionA definitionB : Micro.Definition) (port : UInt16)
+    (body : ServedService → ServedService → IO (Except String Unit)) :
+    IO (Except String Unit) := do
+  if external then
+    return .error "SM13 and SM14 need two in-process responders; no external two-responder mode exists"
+  else
+    match ← serveOne "contract-responder-a" clockA definitionA port with
+    | .error error => return .error error
+    | .ok (clientA, servedA) =>
+      match ← serveOne "contract-responder-b" clockB definitionB port with
+      | .error error => do
+        let cleanupA ← stopServing clientA servedA
+        match cleanupA with
+        | none => return .error error
+        | some cleanupError => return .error s!"{error}; {cleanupError}"
+      | .ok (clientB, servedB) => do
+        let result ← body servedA servedB
+        let cleanupB ← stopServing clientB servedB
+        let cleanupA ← stopServing clientA servedA
+        let cleanupError := match cleanupB, cleanupA with
+          | none, none => none
+          | some error, none => some error
+          | none, some error => some error
+          | some errorB, some errorA => some s!"{errorB}; {errorA}"
+        match result, cleanupError with
+        | .ok (), none => return .ok ()
+        | .error bodyError, none => return .error bodyError
+        | .ok (), some cleanupError => return .error cleanupError
+        | .error bodyError, some cleanupError =>
+          return .error s!"{bodyError}; {cleanupError}"
+
+/-- Open a connection of the fixture's own under `inboxId`.  The transport
+advertises `echo: false`, so a publication from the responder's connection
+cannot reach the responder's own subscription; a fixture-fed invocation
+therefore travels on a connection separate from both the responder and the
+discoverer, as a caller's does. -/
+def openClientWithInbox (port : UInt16) (inboxId : String) :
+    IO (Except String Client) := do
+  match ← start { host := "127.0.0.1", port, inboxId } with
   | .error error => return .error s!"a client could not connect to the broker: {error.message}"
   | .ok client => return .ok client
+
+/-- Open a connection of the fixture's own under the default caller inbox id. -/
+def openClient (port : UInt16) : IO (Except String Client) :=
+  openClientWithInbox port "contract-caller"
+
+/-- Open an observing connection of the fixture's own and subscribe it plainly
+to `observedWildcard`, flushing the subscription before returning.  The
+connection is closed if the subscribe or flush fails. -/
+def openObserver (port : UInt16) (observedWildcard : String) :
+    IO (Except String (Client × Subscription)) := do
+  match ← start { host := "127.0.0.1", port, inboxId := "contract-observer" } with
+  | .error error =>
+    return .error s!"the observer could not connect to the broker: {error.message}"
+  | .ok client =>
+    match ← TransportBridge.Client.subscribe client observedWildcard with
+    | .error error => do
+      let _ ← client.close
+      return .error s!"the observer could not subscribe to {observedWildcard}: {error.message}"
+    | .ok subscription =>
+      match ← TransportBridge.Client.flush client 5000 with
+      | .error error => do
+        let _ ← client.close
+        return .error s!"the observer subscription to {observedWildcard} could not flush: {error.message}"
+      | .ok () => return .ok (client, subscription)
 
 /-- Make one request on a LeanIn connection of the discovering client's own and
 parse the answer as JSON.  A request that settles without an answer, or an
@@ -359,15 +470,31 @@ def expectIdentity (label : String) (kind : String) (json : Lean.Json)
     (← member label json "metadata")
   return ()
 
-/-- One endpoint object binds by name, subject, queue group and metadata. -/
-def expectEndpoint (label : String) (endpoint : Micro.Endpoint)
+/-- One endpoint object binds by name, subject, the exact configured queue
+group and metadata. -/
+def expectEndpointWithQueue (label queueGroup : String) (endpoint : Micro.Endpoint)
     (entry : Lean.Json) : Except String Unit := do
   let _ ← expectString s!"{label} #{endpoint.name} subject" endpoint.handler.subject
     (← stringMember label entry "subject")
-  let _ ← expectString s!"{label} #{endpoint.name} queue_group" ""
+  let _ ← expectString s!"{label} #{endpoint.name} queue_group" queueGroup
     (← stringMember label entry "queue_group")
   let _ ← expectMetadata s!"{label} #{endpoint.name} metadata" endpoint.metadata
     (← member label entry "metadata")
+  return ()
+
+/-- One endpoint object binds to the empty default queue group. -/
+def expectEndpoint (label : String) (endpoint : Micro.Endpoint)
+    (entry : Lean.Json) : Except String Unit :=
+  expectEndpointWithQueue label "" endpoint entry
+
+/-- A delivered reply carries `expectedPayload` byte-for-byte and no header
+block. -/
+def expectPlainReply (label expectedPayload : String) (message : Nats.Msg) :
+    Except String Unit := do
+  let _ ← ensure (Nats.Wire.viewEqString message.payload expectedPayload)
+    s!"{label}: expected payload {repr expectedPayload}, got {repr message.payload}"
+  let _ ← ensure (message.headers == none)
+    s!"{label}: expected no header block, got {repr message.headers}"
   return ()
 
 /-- The endpoint's `data.in_flight`. -/
@@ -435,6 +562,142 @@ def awaitPromise (promise : IO.Promise Unit) (what : String)
     waited := waited + 10
   return .error s!"{what} did not happen within {deadlineMs}ms"
 
+/-- Collect replies from `sub` in arrival order until `totalMs` elapses or at
+least `atLeast` messages arrived and `quietMs` elapsed since the last one. -/
+private partial def collectRepliesLoop (sub : Subscription)
+    (atLeast quietMs deadline : Nat) (messages : List Nats.Msg)
+    (lastMessageAt : Option Nat) : IO (List Nats.Msg) := do
+  match ← sub.tryNext with
+  | some message =>
+    let now ← IO.monoMsNow
+    let messages := messages ++ [message]
+    if now ≥ deadline then
+      return messages
+    else
+      IO.sleep 10
+      collectRepliesLoop sub atLeast quietMs deadline messages (some now)
+  | none =>
+    let now ← IO.monoMsNow
+    let quietDone := match lastMessageAt with
+      | some last => messages.length ≥ atLeast && now ≥ last + quietMs
+      | none => false
+    if now ≥ deadline || quietDone then
+      return messages
+    else
+      IO.sleep 10
+      collectRepliesLoop sub atLeast quietMs deadline messages lastMessageAt
+
+/-- Bounded reply collection with an explicit quiet control window after the
+expected count is reached. -/
+def collectReplies (sub : Subscription) (atLeast totalMs quietMs : Nat) :
+    IO (List Nats.Msg) := do
+  let deadline := (← IO.monoMsNow) + totalMs
+  collectRepliesLoop sub atLeast quietMs deadline [] none
+
+/-- After the first gate resolved, poll both through the control window and
+report which one won unless the other also resolves. -/
+private partial def awaitGateControl (first second : IO.Promise Unit)
+    (what : String) (firstWon : Bool) (controlMs controlDeadline : Nat) :
+    IO (Except String Bool) := do
+  let firstNow ← IO.Promise.isResolved first
+  let secondNow ← IO.Promise.isResolved second
+  if firstNow && secondNow then
+    return .error s!"{what}: both endpoint handlers activated"
+  else if (if firstWon then secondNow else firstNow) then
+    return .error s!"{what}: both endpoint handlers activated within the {controlMs}ms control window"
+  else if (← IO.monoMsNow) ≥ controlDeadline then
+    return .ok firstWon
+  else
+    IO.sleep 10
+    awaitGateControl first second what firstWon controlMs controlDeadline
+
+private partial def awaitGateLoop (first second : IO.Promise Unit)
+    (what : String) (totalMs controlMs deadline : Nat) :
+    IO (Except String Bool) := do
+  let firstNow ← IO.Promise.isResolved first
+  let secondNow ← IO.Promise.isResolved second
+  if firstNow && secondNow then
+    return .error s!"{what}: both endpoint handlers activated"
+  else if firstNow || secondNow then
+    awaitGateControl first second what firstNow controlMs
+      ((← IO.monoMsNow) + controlMs)
+  else if (← IO.monoMsNow) ≥ deadline then
+    return .error s!"{what}: neither endpoint handler activated within {totalMs}ms"
+  else
+    IO.sleep 10
+    awaitGateLoop first second what totalMs controlMs deadline
+
+/-- Wait until exactly one of two handler entry promises resolves, or report
+that both or neither did; the other promise must stay unresolved through the
+full control window.  Returns `true` when the first promise won and `false`
+when the second did. -/
+def awaitExactlyOneGate (first second : IO.Promise Unit) (what : String)
+    (totalMs controlMs : Nat) : IO (Except String Bool) := do
+  let deadline := (← IO.monoMsNow) + totalMs
+  awaitGateLoop first second what totalMs controlMs deadline
+
+/-- After one activation, poll the other signal through the control window and
+report which one activated unless the other also activates. -/
+private partial def awaitServiceOrMemberControl (entered : IO.Promise Unit)
+    (memberSub : Subscription) (what : String)
+    (serviceActive memberActive : Bool) (controlMs controlDeadline : Nat) :
+    IO (Except String Bool) := do
+  let serviceNow ←
+    if serviceActive then
+      pure true
+    else
+      IO.Promise.isResolved entered
+  let memberNow ←
+    if memberActive then
+      pure true
+    else
+      let next ← memberSub.tryNext
+      pure next.isSome
+  if serviceNow && memberNow then
+    return .error s!"{what}: both the service handler and the independent member activated within the {controlMs}ms control window"
+  else if (← IO.monoMsNow) ≥ controlDeadline then
+    return .ok serviceNow
+  else
+    IO.sleep 10
+    awaitServiceOrMemberControl entered memberSub what serviceActive memberActive
+      controlMs controlDeadline
+
+private partial def awaitServiceOrMemberLoop (entered : IO.Promise Unit)
+    (memberSub : Subscription) (onMember : Nats.Msg → IO (Except String Unit))
+    (what : String) (totalMs controlMs deadline : Nat) :
+    IO (Except String Bool) := do
+  let serviceNow ← IO.Promise.isResolved entered
+  let memberMessage? ← memberSub.tryNext
+  if serviceNow && memberMessage?.isSome then
+    return .error s!"{what}: both the service handler and the independent member activated"
+  else if serviceNow then
+    awaitServiceOrMemberControl entered memberSub what true false controlMs
+      ((← IO.monoMsNow) + controlMs)
+  else
+    match memberMessage? with
+    | some message =>
+      match ← onMember message with
+      | .error error => return .error error
+      | .ok () =>
+        awaitServiceOrMemberControl entered memberSub what false true controlMs
+          ((← IO.monoMsNow) + controlMs)
+    | none =>
+      if (← IO.monoMsNow) ≥ deadline then
+        return .error s!"{what}: neither the service handler nor the independent member activated within {totalMs}ms"
+      else
+        IO.sleep 10
+        awaitServiceOrMemberLoop entered memberSub onMember what totalMs controlMs deadline
+
+/-- Wait until exactly one of the gated service handler entry or the
+independent member's first received message activates, or report that both or
+neither did; the other must stay inactive through the full control window.
+Returns `true` when the service handler entered and `false` when the member
+activated. -/
+def awaitServiceOrMember (entered : IO.Promise Unit) (memberSub : Subscription)
+    (onMember : Nats.Msg → IO (Except String Unit)) (what : String)
+    (totalMs controlMs : Nat) : IO (Except String Bool) := do
+  let deadline := (← IO.monoMsNow) + totalMs
+  awaitServiceOrMemberLoop entered memberSub onMember what totalMs controlMs deadline
 /-! ## SM1 — PING for the configured instance -/
 
 def scenarioSM1 (external : Bool) (port : UInt16) : IO (Except String Unit) := do
@@ -843,6 +1106,279 @@ def scenarioSM10 (external : Bool) (port : UInt16) : IO (Except String Unit) := 
             | .error message => return .error message
             | .ok () => return .ok ()
 
+/-! ## SM11 — a configured queue group is reported in INFO -/
+
+/-- Request the configured-prefix INFO response and bind the configured queue
+group on every endpoint entry. -/
+def checkGroupInfo (served : ServedService) (port : UInt16)
+    (endpoints : List Micro.Endpoint) : IO (Except String Unit) := do
+  let subject := discoverySubject "Custom.SRV" "INFO"
+  match ← requestDeliveredJson port subject 3000 with
+  | .error message => return .error message
+  | .ok json => return do
+    let id ← builtId served
+    let _ ← expectIdentity "Custom.SRV.INFO" "io.nats.micro.v1.info_response" json id
+    let _ ← expectString "Custom.SRV.INFO description" serviceDescription
+      (← stringMember "Custom.SRV.INFO" json "description")
+    let entries ← arrayMember "Custom.SRV.INFO" json "endpoints"
+    let _ ← expectNat "Custom.SRV.INFO endpoint count" endpoints.length entries.size
+    for endpoint in endpoints do
+      let entry ← findEndpoint "Custom.SRV.INFO" entries endpoint.name
+      let _ ← expectEndpointWithQueue "Custom.SRV.INFO" "workers" endpoint entry
+      pure ()
+    return ()
+
+def scenarioSM11 (external : Bool) (port : UInt16) : IO (Except String Unit) := do
+  let clock ← scriptedClock #[]
+  let endpoints : List Micro.Endpoint :=
+    [ { name := "workers-alpha", metadata := [("shard", "a"), ("weight", "1")],
+        handler := echoHandler "contract.workers.alpha" }
+    , { name := "workers-beta", metadata := [("shard", "b")],
+        handler := echoHandler "contract.workers.beta" } ]
+  let definition := groupedDefinition endpoints
+  withService external clock definition port fun served =>
+    checkGroupInfo served port endpoints
+
+/-! ## SM12 — a configured queue group is reported in STATS -/
+
+/-- Request the configured-prefix STATS response and bind the configured queue
+group, start instant and in-flight count on every endpoint entry. -/
+def checkGroupStats (served : ServedService) (port : UInt16)
+    (endpoints : List Micro.Endpoint) : IO (Except String Unit) := do
+  let subject := discoverySubject "Custom.SRV" "STATS"
+  match ← requestDeliveredJson port subject 3000 with
+  | .error message => return .error message
+  | .ok json => return do
+    let id ← builtId served
+    let _ ← expectIdentity "Custom.SRV.STATS" "io.nats.micro.v1.stats_response" json id
+    let started ← stringMember "Custom.SRV.STATS" json "started"
+    let _ ← expectInstant "Custom.SRV.STATS started" fixedWall started
+    let entries ← arrayMember "Custom.SRV.STATS" json "endpoints"
+    let _ ← expectNat "Custom.SRV.STATS endpoint count" endpoints.length entries.size
+    for endpoint in endpoints do
+      let label := s!"Custom.SRV.STATS #{endpoint.name}"
+      let entry ← findEndpoint "Custom.SRV.STATS" entries endpoint.name
+      let _ ← expectString s!"{label} subject" endpoint.handler.subject
+        (← stringMember label entry "subject")
+      let _ ← expectString s!"{label} queue_group" "workers"
+        (← stringMember label entry "queue_group")
+      let _ ← expectNat s!"{label} data.in_flight" 0 (← inFlight label entry)
+      pure ()
+    return ()
+
+def scenarioSM12 (external : Bool) (port : UInt16) : IO (Except String Unit) := do
+  let clock ← scriptedClock #[]
+  let endpoints : List Micro.Endpoint :=
+    [ { name := "stats-one", metadata := [("kind", "counted")],
+        handler := echoHandler "contract.stats.one" }
+    , { name := "stats-two", metadata := [("kind", "idle")],
+        handler := echoHandler "contract.stats.two" } ]
+  let definition := groupedDefinition endpoints
+  withService external clock definition port fun served =>
+    checkGroupStats served port endpoints
+
+/-! ## SM13 — grouped instances keep discovery plain -/
+
+def scenarioSM13 (external : Bool) (port : UInt16) : IO (Except String Unit) := do
+  let clockA ← scriptedClock #[]
+  let clockB ← scriptedClock #[]
+  let definition := groupedEchoDefinition (echoHandler "contract.echo")
+  withTwoServices external clockA clockB definition definition port
+      fun servedA servedB => do
+    match builtId servedA, builtId servedB with
+    | .ok idA, .ok idB =>
+      if idA = idB then
+        return .error s!"SM13: the two instances reported the same id {repr idA}"
+      else
+        let observedWildcard := Nats.defaultInboxPrefix ++ ".sm13.>"
+        match ← openObserver port observedWildcard with
+        | .error message => return .error message
+        | .ok (observer, observerSub) =>
+          match ← openClientWithInbox port "sm13" with
+          | .error message => do
+            let _ ← observer.close
+            return .error message
+          | .ok caller => do
+            let task ← IO.asTask
+              (caller.request (discoverySubject "Custom.SRV" "INFO") "".toUTF8 3000)
+            let replies ← collectReplies observerSub 2 3000 500
+            let joined ← IO.wait task
+            let _ ← caller.close
+            let _ ← observer.close
+            return do
+              let callerCheck : Except String Unit :=
+                match joined with
+                | .error error =>
+                  .error s!"SM13: the caller request ended with an IO error: {error}"
+                | .ok (.error refusal) =>
+                  .error s!"SM13: the caller request was refused: {refusal.message}"
+                | .ok (.ok (.error reason)) =>
+                  .error s!"SM13: the caller request received no delivered answer: {repr reason}"
+                | .ok (.ok (.ok _)) => .ok ()
+              let _ ← callerCheck
+              let _ ← expectNat "SM13 reply count" 2 replies.length
+              let checkedIds : Except String (List String) :=
+                replies.foldl (fun accumulator message =>
+                  match accumulator with
+                  | .error error => .error error
+                  | .ok ids => do
+                    let json ← deliveredJson "SM13 INFO reply" (.delivered message)
+                    let idText ← stringMember "SM13 INFO" json "id"
+                    let _ ← ensure (idText = idA || idText = idB)
+                      s!"SM13: reply id {repr idText} is neither instance id {repr idA} nor {repr idB}"
+                    let _ ← expectIdentity "SM13 INFO"
+                      "io.nats.micro.v1.info_response" json idText
+                    pure (ids ++ [idText])) (.ok ([] : List String))
+              let ids ← checkedIds
+              let _ ← ensure
+                (ids.length = 2 && ids.contains idA && ids.contains idB && idA ≠ idB)
+                s!"SM13: expected each instance id exactly once across the two replies, got {repr ids} for {repr idA} and {repr idB}"
+              return ()
+    | .error message, _ => return .error message
+    | _, .error message => return .error message
+
+/-! ## SM14 — grouped instances share one endpoint handler -/
+
+def scenarioSM14 (external : Bool) (port : UInt16) : IO (Except String Unit) := do
+  let enteredA ← IO.Promise.new
+  let releasedA ← IO.Promise.new
+  let enteredB ← IO.Promise.new
+  let releasedB ← IO.Promise.new
+  let clockA ← scriptedClock #[]
+  let clockB ← scriptedClock #[]
+  let definitionA :=
+    groupedEchoDefinition (gatedHandler "contract.echo" enteredA releasedA)
+  let definitionB :=
+    groupedEchoDefinition (gatedHandler "contract.echo" enteredB releasedB)
+  withTwoServices external clockA clockB definitionA definitionB port fun _ _ => do
+    let observedWildcard := Nats.defaultInboxPrefix ++ ".sm14.>"
+    match ← openObserver port observedWildcard with
+    | .error message => return .error message
+    | .ok (observer, observerSub) =>
+      match ← openClientWithInbox port "sm14" with
+      | .error message => do
+        let _ ← observer.close
+        return .error message
+      | .ok caller => do
+        let task ← IO.asTask
+          (caller.request "contract.echo" "group-payload".toUTF8 5000)
+        let activation ← awaitExactlyOneGate enteredA enteredB
+          "SM14: the grouped endpoint handler" 5000 500
+        IO.Promise.resolve () releasedA
+        IO.Promise.resolve () releasedB
+        let joined ← IO.wait task
+        match activation with
+        | .error message => do
+          let _ ← caller.close
+          let _ ← observer.close
+          return .error message
+        | .ok _ => do
+          let replies ← collectReplies observerSub 1 3000 500
+          let _ ← caller.close
+          let _ ← observer.close
+          return do
+            let callerCheck : Except String Unit :=
+              match joined with
+              | .error error =>
+                .error s!"SM14: the caller request ended with an IO error: {error}"
+              | .ok (.error refusal) =>
+                .error s!"SM14: the caller request was refused: {refusal.message}"
+              | .ok (.ok (.error reason)) =>
+                .error s!"SM14: the caller request received no delivered answer: {repr reason}"
+              | .ok (.ok (.ok message)) =>
+                expectPlainReply "SM14 caller reply" "group-payload" message
+            let _ ← callerCheck
+            let _ ← expectNat "SM14 observer reply count" 1 replies.length
+            for message in replies do
+              let _ ← expectPlainReply "SM14 observed reply" "group-payload" message
+              pure ()
+            return ()
+
+/-! ## SM15 — endpoint group membership matches the configured name -/
+
+def scenarioSM15 (external : Bool) (port : UInt16) : IO (Except String Unit) := do
+  let entered ← IO.Promise.new
+  let released ← IO.Promise.new
+  let clock ← scriptedClock #[]
+  let definition := groupedEchoDefinition (gatedHandler "contract.echo" entered released)
+  withService external clock definition port fun _served => do
+    let observedWildcard := Nats.defaultInboxPrefix ++ ".sm15.>"
+    match ← openObserver port observedWildcard with
+    | .error message => return .error message
+    | .ok (observer, observerSub) =>
+      match ← openClientWithInbox port "contract-member" with
+      | .error message => do
+        let _ ← observer.close
+        return .error message
+      | .ok member =>
+        match ← TransportBridge.Client.subscribeWithQueue member "contract.echo" "workers" with
+        | .error error => do
+          let _ ← member.close
+          let _ ← observer.close
+          return .error s!"SM15: the independent member could not subscribe to contract.echo in workers: {error.message}"
+        | .ok memberSub =>
+          match ← TransportBridge.Client.flush member 5000 with
+          | .error error => do
+            let _ ← member.close
+            let _ ← observer.close
+            return .error s!"SM15: the independent member subscription could not flush: {error.message}"
+          | .ok () =>
+            match ← openClientWithInbox port "sm15" with
+            | .error message => do
+              let _ ← member.close
+              let _ ← observer.close
+              return .error message
+            | .ok caller => do
+              let onMember : Nats.Msg → IO (Except String Unit) := fun message => do
+                match message.reply with
+                | none =>
+                  return .error "SM15: the independent member received a request with no reply subject"
+                | some replyView =>
+                  match Nats.Wire.viewText? replyView with
+                  | none =>
+                    return .error "SM15: the independent member's reply subject is not valid UTF-8"
+                  | some replySubject =>
+                    match ← TransportBridge.Client.publish member replySubject "workers-probe".toUTF8 with
+                    | .error error =>
+                      return .error s!"SM15: the independent member could not publish its reply on {replySubject}: {error.message}"
+                    | .ok () => return .ok ()
+              let task ← IO.asTask
+                (caller.request "contract.echo" "group-choice".toUTF8 5000)
+              let activation ← awaitServiceOrMember entered memberSub onMember
+                "SM15: the endpoint group membership" 5000 500
+              IO.Promise.resolve () released
+              let joined ← IO.wait task
+              match activation with
+              | .error message => do
+                let _ ← caller.close
+                let _ ← member.close
+                let _ ← observer.close
+                return .error message
+              | .ok serviceWon => do
+                let replies ← collectReplies observerSub 1 3000 500
+                let _ ← caller.close
+                let _ ← member.close
+                let _ ← observer.close
+                let expectedPayload :=
+                  if serviceWon then "group-choice" else "workers-probe"
+                return do
+                  let callerCheck : Except String Unit :=
+                    match joined with
+                    | .error error =>
+                      .error s!"SM15: the caller request ended with an IO error: {error}"
+                    | .ok (.error refusal) =>
+                      .error s!"SM15: the caller request was refused: {refusal.message}"
+                    | .ok (.ok (.error reason)) =>
+                      .error s!"SM15: the caller request received no delivered answer: {repr reason}"
+                    | .ok (.ok (.ok message)) =>
+                      expectPlainReply "SM15 caller reply" expectedPayload message
+                  let _ ← callerCheck
+                  let _ ← expectNat "SM15 observer reply count" 1 replies.length
+                  for message in replies do
+                    let _ ← expectPlainReply "SM15 observed reply" expectedPayload message
+                    pure ()
+                  return ()
+
 /-! ## SM16 — the raising endpoint's delivered error response -/
 
 def scenarioSM16 (external : Bool) (port : UInt16) : IO (Except String Unit) := do
@@ -1035,6 +1571,11 @@ def scenarioTitle : String → String
   | "SM8" => "invalid service names are refused with their rule message"
   | "SM9" => "invalid semantic versions are refused with their rule message"
   | "SM10" => "a configured discovery prefix serves the configured subjects"
+  | "SM11" => "a configured queue group is reported in INFO"
+  | "SM12" => "a configured queue group is reported in STATS"
+  | "SM13" => "grouped instances keep discovery plain"
+  | "SM14" => "grouped instances share one endpoint handler"
+  | "SM15" => "endpoint group membership matches the configured name"
   | "SM16" => "a raising endpoint answers with the ADR-32 error response"
   | "SM17" => "the typed service-error parser binds ADR-32 error headers"
   | _ => "the requested service-micro scenario"
@@ -1071,13 +1612,33 @@ def run (args : List String) : IO UInt32 := do
       match port? with
       | some port => scenarioSM10 external port
       | none => pure (.error "SM10 needs the broker port as its first argument")
+    | "SM11" =>
+      match port? with
+      | some port => scenarioSM11 external port
+      | none => pure (.error "SM11 needs the broker port as its first argument")
+    | "SM12" =>
+      match port? with
+      | some port => scenarioSM12 external port
+      | none => pure (.error "SM12 needs the broker port as its first argument")
+    | "SM13" =>
+      match port? with
+      | some port => scenarioSM13 external port
+      | none => pure (.error "SM13 needs the broker port as its first argument")
+    | "SM14" =>
+      match port? with
+      | some port => scenarioSM14 external port
+      | none => pure (.error "SM14 needs the broker port as its first argument")
+    | "SM15" =>
+      match port? with
+      | some port => scenarioSM15 external port
+      | none => pure (.error "SM15 needs the broker port as its first argument")
     | "SM16" =>
       match port? with
       | some port => scenarioSM16 external port
       | none => pure (.error "SM16 needs the broker port as its first argument")
     | "SM17" => scenarioSM17 0
     | other =>
-      pure (.error s!"unknown scenario selector '{other}': expected SM1, SM2, SM3, SM4, SM5, SM6, SM7, SM8, SM9, SM10, SM16 or SM17")
+      pure (.error s!"unknown scenario selector '{other}': expected SM1, SM2, SM3, SM4, SM5, SM6, SM7, SM8, SM9, SM10, SM11, SM12, SM13, SM14, SM15, SM16 or SM17")
   match run with
   | .ok () => do
     IO.println s!"PASS {selector} {scenarioTitle selector}"
