@@ -60,8 +60,8 @@ and `CI=true`.
 
 The `CI=true`, sandbox-unset run exits `0`; its captured output contains no line
 matching `(^|[[:space:]])skipped( in CI)?:`; and the parsed invocation ledger
-records exactly the expected live step set, binding each invocation name/path
-to its arguments:
+records exactly the expected live step set (81 records), binding each
+invocation name/path to its arguments:
 
 - the auth-nkey flow-contract binary
   `examples/auth-nkey/.lake/build/bin/nats-auth-nkey-flow-contract` with no
@@ -75,7 +75,7 @@ to its arguments:
 - `examples/jetstream-service/scripts/test.sh` with `JS1`–`JS5` and `JSB3`–`JSB6`;
 - `examples/jetstream-queue/scripts/test.sh` with `JQ1`;
 - `examples/jetstream-push-window/scripts/test.sh` with `PW1` and `PW1-CAP`;
-- `examples/service-micro/scripts/test.sh` with `SM1`–`SM7`;
+- `examples/service-micro/scripts/test.sh` with `SM1`–`SM17`;
 - `examples/jetstream-dlq/scripts/test.sh` with `duplicate`, `dead-letter`,
   `eviction`, and `policy-boundary`.
 
@@ -103,19 +103,24 @@ by presence on the same detector.
 
 ### Reachability and base observation
 
-Reachability: `red` at `61cabaebc4486372886d20e070b668e7ece8f7f6`, reconstructed
-from an archived copy of that revision in an isolated temporary directory
-outside the repository.
+Reachability: `red` at the merged-main base
+`653d6ce` (the pre-fix revision containing the service-micro SM8–SM17 additions
+and the old CI-only auth-nkey skips), reconstructed from an archived copy of
+that revision in an isolated temporary directory outside the repository.
 
 Expected failure at the `Then`: the base `CI=true` run exits `0` but prints
 
 - ` skipped in CI: the auth-nkey flow contract is a known CI-harness flake; the local workspace gate runs it`
 - ` skipped in CI: the auth-nkey live checks are a known CI-harness flake; the local workspace gate runs them`
 
-so the output matches the skip detector, and the ledger lacks both
+so the output matches the skip detector (`live-no-skipped-marker` fails), and
+the parsed ledger observes 79 of 81 records, lacking both
 `examples/auth-nkey/.lake/build/bin/nats-auth-nkey-flow-contract` and
-`examples/auth-nkey/scripts/test.sh`; the parsed assertions therefore fail at
-their own `Then`, not at a setup error.
+`examples/auth-nkey/scripts/test.sh` (`live-ledger-invocations` fails); the
+control assertions pass. Both failures are at the scenario's own `Then`, not at
+a setup error. The earlier red at `61cabaebc4486372886d20e070b668e7ece8f7f6`
+with 69 of 71 observed records (the same two missing records) remains a valid
+historical base observation recorded before the ADR32 merge existed.
 
 ### Paths
 

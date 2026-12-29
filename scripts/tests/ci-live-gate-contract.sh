@@ -132,7 +132,7 @@ expect_live "examples/jetstream-queue/scripts/test.sh" "JQ1"
 for selector in PW1 PW1-CAP; do
   expect_live "examples/jetstream-push-window/scripts/test.sh" "$selector"
 done
-for n in {1..7}; do
+for n in {1..17}; do
   expect_live "examples/service-micro/scripts/test.sh" "SM$n"
 done
 for selector in duplicate dead-letter eviction policy-boundary; do
