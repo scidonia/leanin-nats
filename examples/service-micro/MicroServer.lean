@@ -5,6 +5,8 @@
   Run a broker first (`nats-server`), then `micro-server [port]` (default
   4222).  The discovery subjects are answered on the same connection as the
   configured endpoint; a separate client connection discovers the service.
+  Discovery stays on a plain subscription while configured endpoint subjects
+  join the definition's queue group.
 -/
 import TransportBridge
 import MicroService
@@ -28,7 +30,12 @@ def run (args : List String) : IO UInt32 := do
       IO.eprintln s!"could not connect to nats://127.0.0.1:{port}: {error.message}"
       return 1
     | .ok client =>
-      match ← TransportBridge.Service.start client micro.service micro.subjects with
+      let endpointSubjects :=
+        MicroExample.definition.endpoints.map fun endpoint => endpoint.handler.subject
+      let discoverySubjects :=
+        micro.subjects.filter fun subject => !endpointSubjects.contains subject
+      match ← TransportBridge.Service.startConfigured client micro.service
+          discoverySubjects endpointSubjects micro.queueGroup with
       | .error error =>
         IO.eprintln s!"could not serve the micro service: {error.message}"
         return 1

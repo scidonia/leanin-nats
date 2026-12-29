@@ -513,7 +513,7 @@ handler work or trusting a value computed elsewhere.
 `handlerFor_is_keyed` says the handler returned for a key carries that key, so
 routing cannot answer a subject with a handler that names a different one, and the
 runtime subscribes once per distinct key it is handed. Beside that route sits a
-wildcard-routing model, `Nats.Service.Wildcard` (`Nats/Service/Handler.lean:196-604`,
+wildcard-routing model, `Nats.Service.Wildcard` (`Nats/Service/Handler.lean:311-719`,
 `Nats/Service/Session.lean:1439-2619`): `Service.handlersFor` returns every listed
 handler whose pattern matches an arriving subject, and a pending entry stores the
 subject the request arrived on together with the proof that its handler's pattern
@@ -599,15 +599,34 @@ handler's `IO` is not modelled, and no result here relates it to a clock, a
 socket, or another request's progress.
 
 **The micro discovery surface.** `Nats.Service.Micro` answers the ADR-32
-subjects `$SRV.PING`, `$SRV.INFO` and `$SRV.STATS` from a `Definition` of
-endpoints, using exact-key subscriptions only and an injectable `Clock`. `build`
-generates the instance id from the monotonic clock and eight random bytes and
-refuses a reserved or duplicated endpoint subject before reading the start time.
-The endpoint counters are fed in the handler the responder calls, around the
-runtime's handler invocation, under each endpoint's own lock; `INFO` and `STATS`
-report an empty `queue_group` because the exact-key responder exposes no group,
-and `STATS` places in-flight work in `data.in_flight` because ADR-32 defines no
-standard member. The module is outside `Nats.lean` and states no gated result.
+discovery subjects under its configured `discoveryPrefix` (default `$SRV`,
+honored verbatim including case) — `<prefix>.PING`, `<prefix>.INFO` and
+`<prefix>.STATS` — from a `Definition` of endpoints, using exact-key
+subscriptions only and an injectable `Clock`. `Definition` configures
+`discoveryPrefix : String := "$SRV"` and `queueGroup : Option String := none`.
+`build` validates the service name (1–64 characters from `[A-Za-z0-9_-]`), the
+SemVer 2.0 version, the discovery prefix (a publish subject), the configured
+queue group (a single NATS token), and the reserved and duplicate endpoint
+subjects — returning typed `BuildError` values and deriving discovery keys under
+the configured prefix — and refuses before reading the start time or creating a
+responder; the four configuration refusals return before the instance id is
+generated from the monotonic clock and eight random bytes.
+`INFO` and `STATS` report the configured group for every endpoint and `""` when
+unset; the example serving layer joins the configured group on endpoint subjects
+while discovery subscriptions stay plain. A raising endpoint handler answers with
+the ADR-32 error response (`formatErrorHeaders`, code `500`, empty payload via
+`serviceErrorResponse`) under the error-tolerant responder contract instead of
+propagating, and `Nats.Service.parseServiceError` parses a header block into a
+typed `ServiceError` or `ServiceErrorParseError`. The endpoint counters
+are fed in the handler the responder calls, at handler-return timing, under each
+endpoint's own lock: only `in_flight` rises while the handler runs, while
+`num_requests` and `processing_time` update on return and `num_errors` and
+`last_error` update on an error return. `STATS` places in-flight work in
+`data.in_flight` because ADR-32 defines no standard member. The module is outside
+`Nats.lean` and states no gated result. The four areas deferred to ADR-32 part B
+(dynamic groups and endpoints, stats reset, custom stats API, broader mutable
+lifecycle) and their rationale are recorded in `examples/service-micro/README.md`
+under `## Deferred to ADR-32 part B (decision record)`.
 
 ## Message bytes and ownership
 
@@ -1163,7 +1182,8 @@ cumulative order and refusals, JSB6 `.working` exposure and refusal), the queue
 example's grouped explicit-acknowledgement JQ1 (grouped non-explicit policies are
 refused typed before transport by the binding and `Push.run`), the push-window
 example's live PW1 and fake-transport PW1-CAP, the service-micro example's
-SM1–SM7 (SM1–SM4 and SM7 against a broker; SM5 and SM6 configuration-only), and
+SM1–SM17 (SM1–SM4, SM7 and SM10–SM16 against a broker; SM5, SM6, SM8, SM9 and
+SM17 configuration-only), and
 the dead-letter example's JDP1–JDP4 (selectors `duplicate`, `dead-letter`,
 `eviction` and `policy-boundary`; JDP1 is sequential dedupe), the broker-backed
 runs each against an isolated `nats-server` v2.15.3 with JetStream enabled —
@@ -1385,7 +1405,7 @@ whole, and the workspace gate runs the live steps in the table below.
 | the JetStream service example | eleven real-broker scenarios in `examples/jetstream-service/scripts/test.sh`, run by `scripts/check.sh` as nine gate steps — JS1 push completion and acknowledgement, JS2 the pull worker's bounded window, JS3 a failed-handler redelivery after a refused result publication, JS4 the pull server's failure exit, JS5 domain-configured service setup, push/pull bindings and fetch route with a default-prefix control, JSB3 grouped non-explicit refusals, JSB4 ungrouped push `.none` dispatch and pull `.none` refusal, JSB5 ungrouped push `.all` cumulative order and refusals, and JSB6 `.working` exposure and refusal — plus JSB1 and JSB2, focused library-caller scenarios that are not gate steps: JSB1 checks the binding's result-before-`+ACK` order for push and pull and its `.term` path, and JSB2 checks the grouped `SUB` and the bounded handler concurrency. Each real-broker run uses an isolated `nats-server` v2.15.3 with JetStream enabled and a temporary store, and JS4 additionally kills its broker with `SIGKILL`. Observations of that build, not delivery guarantees |
 | the JetStream queue example | one grouped explicit-acknowledgement scenario (JQ1) in `examples/jetstream-queue/scripts/test.sh`, run by `scripts/check.sh` as a step against two isolated `nats-server` v2.15.3 brokers, one grouped and one ungrouped control: the traced `SUB` carries the group only on the grouped phase, each published payload is delivered to and handled by one worker, and exactly one `+ACK` lands on that delivery's raw reply. Grouped non-explicit policies are refused typed before transport by the Service binding and `Push.run` (JSB3); the flow runtime is outside JQ1 |
 | the JetStream push-window example | PW1, run by `scripts/check.sh` against an isolated `nats-server` v2.15.3: a capped run publishes `+ACK`, `+ACK` and `-NAK` in delivery order; an omitted `maxInFlight` is unbounded and peaks above the cap; and `some 0` is refused before a `SUB`. PW1-CAP runs no broker and caps handler concurrency at two over a fake `Push.Ops`, with an unbounded control in the same run |
-| the service micro example | SM1–SM7 in `examples/service-micro/scripts/test.sh`, run by `scripts/check.sh` as steps: SM1–SM4 and SM7 against an isolated `nats-server` v2.15.3 for `$SRV.PING`, `$SRV.INFO`, completed and in-flight `STATS`, and JSON escaping; SM5 and SM6 refuse a duplicate and a reserved endpoint subject before any broker call |
+| the service micro example | SM1–SM17 in `examples/service-micro/scripts/test.sh`, run by `scripts/check.sh` as steps: live SM1–SM4 (`$SRV.PING`, `$SRV.INFO`, post-error `STATS`, held in-flight and return-time `num_requests`), SM7 JSON escaping, SM10 configured discovery prefix, SM11–SM15 configured queue-group `INFO`/`STATS` reporting, plain discovery across instances, shared endpoint handler and group-name membership, and SM16 emitted ADR-32 error response; configuration-only SM5/SM6 reserved/duplicate refusal, SM8/SM9 name/SemVer validation, and SM17 typed service-error parser; the broker-backed runs against an isolated `nats-server` v2.15.3 |
 | the JetStream dead-letter example | JDP1–JDP4 in `examples/jetstream-dlq/scripts/test.sh`, run by `scripts/check.sh` under the selectors `duplicate`, `dead-letter`, `eviction` and `policy-boundary`: a duplicate key settles without a second handler invocation; an exhausted delivery is retried, dead-lettered once and terminated; the dedupe store evicts at its bound without disturbing a settlement; and the delivery policy refuses non-explicit acknowledgement before transport while passing `.working` without a dedupe record, against an isolated `nats-server` v2.15.3 |
 | the pure service model | literal header blocks and payloads through the responder session's transition, no socket and no broker |
 | the JetStream echo | three scenarios, each against an isolated `nats-server` v2.15.3 with JetStream enabled and a temporary store directory (`examples/jetstream-echo/scripts/test.sh`, run by `scripts/check.sh`): the round trip's echo arrives on the inbox the published payload named with that payload's body; a malformed item is settled with an exact `+TERM` on its own delivery's reply-to, without exceeding a settled redelivery baseline, before a following valid item is echoed; and a failed echo publication is `-NAK`ed so the one stored item is delivered twice and the retry echoed before settlement. Each prints the broker version and one `PASS` line; observations of that server build, not delivery guarantees |
@@ -1400,7 +1420,7 @@ websocket listener), and the dispatch driver's `ar` (6), `ha` (5), `hc` (2), `hb
 `reconnect-controls`, the service's `wildcard`, `overlap`, `c2`, `service-without-hp4`, `wconn`, `topology`,
 `handler-publish`, `handler-await` and `handler-http` (`C14`–`C16` in `tests/L4-machine-handler.contract.md`), and the
 focused dispatch selectors are run directly rather than by either gate); this selector summary is partial, and
-`scripts/check.sh:86-137,335-367` carries the gate-driven list; observations of that build and those peers |
+`scripts/check.sh:86-137,355-387` carries the gate-driven list; observations of that build and those peers |
 
 M7 of `packages/transport-leanin/tests/L0-pin-migration.contract.md` pins the
 three sc-http-lean requirements (`http`, `«transport-leanin»` and
@@ -1411,14 +1431,19 @@ accounting, and the focused `ws3`/`ws18`–`ws25` selectors
 (`ws23`/`ws24`/`ws25` focused non-default) do not enter the default gate
 counts.
 
-The service side's pure model has its own check group, `NatsTest/Service.lean`: it
-drives the transition with literal header blocks and payloads — an accepted exact or
-wildcard request copying its block into the pending entry, the handler receiving it,
-completion projecting the answer's typed response, a response relation accepting its
-block and rejecting every near miss, wildcard fulfillment and completion
-preserving each typed response, and the service error formatter binding the
-description and the signed decimal code with no status line and no other field.
-Every audited service result also has a witness
+The service side's pure model has its own check group, `NatsTest/Service.lean`,
+registering 22 checks: it drives the transition with literal header blocks and
+payloads — an accepted exact or wildcard request copying its block into the
+pending entry, the handler receiving it, completion projecting the answer's typed
+response, a response relation accepting its block and rejecting every near miss,
+wildcard fulfillment and completion preserving each typed response, and the
+service error formatter binding the description and the signed decimal code with
+no status line and no other field — and adds name/SemVer/discovery-prefix/queue-group
+build validation and refusal order, default and configured `queue_group` encoding,
+typed `parseServiceError` positive and negative controls,
+`formatErrorHeaders`/`serviceErrorResponse`/`errorResponse` binding, and
+error-tolerant counters at handler return including the `respondWithPublish`
+path. Every audited service result also has a witness
 beside it, and its theorems are audited by the default build. The core
 responder runtime is transport-neutral and no package currently drives it; the
 LeanIn package serves the same core session models through its own service

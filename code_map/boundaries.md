@@ -156,7 +156,7 @@ is outside the model — no result relates it to a clock, a socket, or another
 request's progress.
 
 **The rest of the service gate.** The same module audits the wildcard-routing model
-(`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:196-604` and
+(`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:311-719` and
 `Nats/Service/Session.lean:1439-2619`) with fifteen results, including the
 header-aware completion projection `Session.completionPublishes`
 (`Nats/Service/Session.lean:1940`), the six subject results in
@@ -274,7 +274,7 @@ the theorem state the property a reader had in mind.
 
 ## 2. What is checked
 
-644 checks are registered across ten groups and run by `nats-test`
+657 checks are registered across ten groups and run by `nats-test`
 (`NatsTest/Main.lean:22-38`): 31 wire (`NatsTest/Wire.lean:303`), 32 `INFO`
 (`NatsTest/Info.lean:202`), 66 credentials (`NatsTest/Auth.lean:694`), 87 machine
 (`NatsTest/Connection.lean:1161`), 13 cluster (`NatsTest/Cluster.lean:157`),
@@ -287,13 +287,13 @@ administration, 12 consumer transitions, 13 pull request and status, 7 fetch
 receive, 6 message get, 7 stream message delete, 8 account info, 28 administration
 client, 7 direct get, 21 KV, 15 object, 14 delivery, 6 submit, 14
 runtime push, 11 runtime flow, 19 runtime pull and 16 service binding — 2 JWT
-handshake checks (`NatsTest/JwtHandshake.lean:98`) and 9 service checks
-(`NatsTest/Service.lean:369`).
+handshake checks (`NatsTest/JwtHandshake.lean:98`) and 22 service checks
+(`NatsTest/Service.lean:961`).
 Each drives a public function with literal bytes, JSON or a scripted state and
 asserts on the exact value or the ordered effects; none opens a socket, reads a
 file or consults a wall clock, and the runtime checks use check-supplied operations,
 fakes and clocks rather than a broker. The per-group entries above are their
-registered counts, totaling 644 in ten groups, including the `NatsTest.Recovery`
+registered counts, totaling 657 in ten groups, including the `NatsTest.Recovery`
 group's 28 checks.
 
 The service model now has its own group. `NatsTest/Service.lean` drives the pure
@@ -303,10 +303,15 @@ handler callback receives it, `completeWith` publishes the answer's typed respon
 a no-answer completion publishes nothing, a response relation accepts its required
 block and rejects every near miss beside it, wildcard fulfillment and completion
 preserve each typed response, and the service error formatter binds exactly its
-two fields with no status line and no other field. Those are model checks, not
-transport observations; the LeanIn package's service driver observes its own
-service routes over the same core session models against a broker or a loopback
-peer.
+two fields with no status line and no other field. It also covers the
+second group area: build validation of the service name, SemVer version,
+discovery prefix and queue group with typed `BuildError` refusals and their
+order, default and configured `queue_group` encoding, typed `parseServiceError`
+positive and negative controls, `formatErrorHeaders`/`serviceErrorResponse`/
+`errorResponse` binding, and error-tolerant counters at handler return including
+the `respondWithPublish` path. Those are model checks, not transport observations;
+the LeanIn package's service driver observes its own service routes over the same
+core session models against a broker or a loopback peer.
 
 Checking establishes a different thing from proving. A check covers the bytes it
 passes; a theorem covers every input its statement quantifies over. The two are kept
@@ -610,7 +615,7 @@ The core library does not provide these, and no theorem is about them:
   (`packages/transport-leanin/tests/L8-client-cluster-failover.contract.md`,
   `cluster` selector over a two-node `nats-server` 2.15.3 cluster and controlled
   loopback peers, `tcp` only) are the boundary evidence; `scripts/check.sh:94`
-  builds the standalone cluster driver and `scripts/check.sh:355` runs its
+  builds the standalone cluster driver and `scripts/check.sh:375` runs its
   `cluster` selector in the slow block.
 - **Request/reply through a connection.** The `Nats.Connection` caller commands are
   exactly `publish`, `subscribe`, `unsubscribe`, `flush` and `close`
@@ -762,9 +767,10 @@ The core library does not provide these, and no theorem is about them:
   consumer on the direct `Push.run` route; grouped non-explicit policies are
   refused typed before transport by the binding and `Push.run`), the push-window
   example's PW1 (live order, omitted default and zero window) and PW1-CAP (the
-  finite cap over a caller-supplied fake), the service-micro example's SM1–SM7
-  (SM1–SM4 and SM7 against a broker; SM5 and SM6 refuse a definition before any
-  broker call), and the dead-letter example's JDP1–JDP4 (selectors `duplicate`,
+  finite cap over a caller-supplied fake), the service-micro example's SM1–SM17
+  (SM1–SM4, SM7 and SM10–SM16 against a broker; SM5, SM6, SM8, SM9 and SM17
+  configuration-only, with SM17 the typed parser), and the dead-letter example's
+  JDP1–JDP4 (selectors `duplicate`,
   `dead-letter`, `eviction` and `policy-boundary`; JDP1 is sequential dedupe, so
   concurrent same-key deliveries are a documented boundary), against a local
   `nats-server` v2.15.3; JO2 is not a broker observation, and JS4 kills its
@@ -961,7 +967,7 @@ model-to-runtime composition.
   it once while a build reports it twice. The
   check counts are the registered checks under `NatsTest/`: 31 wire, 32 `INFO`,
   66 credentials, 87 machine, 13 cluster, 65 client-model, 28 recovery, 311
-  JetStream, 2 JWT handshake and 9 service, totaling 644 across ten groups
+  JetStream, 2 JWT handshake and 22 service, totaling 657 across ten groups
   (`nix develop -c lake build nats-test`, then `nix develop -c
   .lake/build/bin/nats-test` prints one line per check); the
   JetStream subtotal of 311 is the number the twenty-two run modules under

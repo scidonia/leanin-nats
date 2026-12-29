@@ -67,9 +67,9 @@ Current dependency pins: LeanIn v0.35.0 at `919801f4aae2acb81992d727fce05d5dc84f
 | [Nats/JetStream/Runtime/](../Nats/JetStream/Runtime/) | the transport-neutral `IO` loops over caller-supplied operations: `Push` (handler tasks with serialized delivery-engine decisions and settlements, an optional joined queue group accepted only under explicit acknowledgement, pre-subscription policy/window refusals and an optional finite handler window ordering every settlement), `Flow` (flow-control and idle-heartbeat replies, drain, liveness bound and ordered mode over Push, inheriting its refusals) and `Pull` (a bounded completion-paced window, free-capacity fetches and settlement after handler completion) | `Push.Ops` (`Push.lean:176`) with `subscribeWithQueue` (`:190`), `Config.deliverGroup` (`:232`) and `maxInFlight` (`:245`), `Push.run` (`:1674`), `Flow.Ops` (`Flow.lean:182`), `Flow.run` (`:1004`), `Pull.Ops` (`Pull.lean:160`), `Pull.run` (`:721`) |
 | [Nats/JetStream/Service.lean](../Nats/JetStream/Service.lean) | the push/pull service binding: one consumer spec, a mode, one handler, typed pre-transport policy refusals and the optional result published before its settlement | `Spec` (`:155`), `Mode` (`:171`), `Binding` (`:209`), `run` (`:317`) |
 | [Nats/JetStream/Service/Policy.lean](../Nats/JetStream/Service/Policy.lean) | the explicit-acknowledgement delivery policy over a binding: bounded dedupe, bounded retry with a delay and dead-letter publication, with a pure log `Model` and a by-name `Invariants` | `Config` (`:124`), `Policy` (`:176`), `run` (`:312`); `Log.record_bounded` (`Nats/JetStream/Service/Policy/Invariants.lean:96`), `Log.record_lookup_self` (`:103`), `Log.record_lookup_other` (`:114`), registration (`:165-168`) |
-| [Nats/Service/Micro.lean](../Nats/Service/Micro.lean) | the ADR-32 micro discovery surface: a definition, an injectable clock, the three discovery encoders and `build` | `Definition` (`:75`), `Clock` (`:94`), `build` (`:458`) |
+| [Nats/Service/Micro.lean](../Nats/Service/Micro.lean) | the ADR-32 micro discovery surface: a definition configuring the discovery prefix and queue group, an injectable clock, build validation returning typed `BuildError` values, the three discovery encoders and return-time endpoint counters, and the error-tolerant `build` | `Endpoint` (`:78`), `Definition` (`:93`), `Clock` (`:116`), `EndpointStats` (`:147`), `BuildError` (`:172`), `Micro` (`:205`), `encodePing` (`:262`), `encodeInfo` (`:284`), `encodeStats` (`:316`), `build` (`:660`) |
 | [Nats/JetStream/Invariants.lean](../Nats/JetStream/Invariants.lean) | the JetStream gate blocks | `#assert_core_axioms` (`:21-27`), six names in one block; the delivery theorem is also audited beside its model (`Nats/JetStream/Invariants/Delivery.lean:983-984`) |
-| [Nats/Service/Handler.lean](../Nats/Service/Handler.lean) | a subject-keyed handler, its contract, the proof-carrying typed answer its `IO` work returns, and the service error header formatter | `Response` (`:52`), `formatErrorHeaders` (`:69`), `Contract` (`:83`), `Answer` (`:97`), `Handler` (`:110`), `answer_satisfies_contract` (`:134`) |
+| [Nats/Service/Handler.lean](../Nats/Service/Handler.lean) | a subject-keyed handler, its contract, the proof-carrying typed answer its `IO` work returns, the service error header formatter, the typed service-error parser and the error response helpers | `Response` (`:58`), `formatErrorHeaders` (`:76`), `ServiceError` (`:85`), `ServiceErrorParseError` (`:99`), `parseServiceError` (`:159`), `serviceErrorResponse` (`:182`), `errorResponse` (`:188`), `Contract` (`:198`), `Answer` (`:212`), `Handler` (`:225`), `answer_satisfies_contract` (`:249`) |
 | [Nats/Service/Session.lean](../Nats/Service/Session.lean) | the responder session: pending entries, the total transition and the lifecycle | `Request` (`:66`), `Pending` (`:86`), `State` (`:128`), `step` (`:237`), `Session.publishes` (`:436`) |
 | [Nats/Service/Runtime.lean](../Nats/Service/Runtime.lean) | the transport-neutral responder runtime: the explicit transport operations and serving loops for a transport that supplies them (no package imports it) | `Ops` (`:87`), `answerOne` (`:168`), `serveOne` (`:231`), `Responder` (`:278`), `nextFault` (`:299`), `Responder.drain` (`:347`), `start` (`:433`) |
 | [Nats/Service/Invariants.lean](../Nats/Service/Invariants.lean) | the service gate blocks | `#assert_core_axioms` (`:17-281`), 38 names in 38 blocks, four of them wildcard-cover results (`:272,275,278,281`) |
@@ -322,16 +322,16 @@ domain-configured service setup and push/pull fetch route, JSB3 grouped
 non-explicit refusals, JSB4 ungrouped push `.none` dispatch and pull `.none`
 refusal, JSB5 ungrouped push `.all` cumulative order and refusals, JSB6
 `.working` exposure and refusal), and the queue, push-window,
-service-micro and dead-letter examples' builds and their fourteen live steps
-(JQ1; PW1 and PW1-CAP; SM1–SM7; and JDP1–JDP4, selectors `duplicate`,
+service-micro and dead-letter examples' builds and their twenty-four live steps
+(JQ1; PW1 and PW1-CAP; SM1–SM17; and JDP1–JDP4, selectors `duplicate`,
 `dead-letter`, `eviction` and `policy-boundary`) as separate steps
-(`scripts/check.sh:187-333`).
+(`scripts/check.sh:187-353`).
 The domain/prefix scenarios run against `nats-server` v2.15.3, pair observed
 configured subjects with same-run default-prefix controls, use static explicit
 accounts only for the mapped-prefix case, and claim no operator-plane account
 management or domain-token acknowledgement shape.
 The `leanin-nats-transport` contract drivers are listed explicitly: a partial selector
-list (full list: `scripts/check.sh:86-137,335-367`) — the plain tcp and ws
+list (full list: `scripts/check.sh:86-137,355-387`) — the plain tcp and ws
 channel and client selectors, the client `connection-handle` and `client-handle`
 selectors, the fetch run, the service `service`, `machine`, `drain`, `failure`
 and `service-handle` selectors, the dispatch `ar`, `ha`, `hc`, `hb`, `hw`, `hf`,
