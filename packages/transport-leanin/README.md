@@ -623,7 +623,7 @@ canonical writer. The pure core module `Nats/Headers/Builder.lean` (exported by
 
 The builder module is pure and performs no IO. The core suite carries 19 header
 checks in `NatsTest/Client/Headers.lean`, five of them for the builder and merge
-surface, inside the 657 registered `nats-test` checks.
+surface, inside the 664 registered `nats-test` checks.
 
 ## The connection, Client and Service handles
 
@@ -1449,10 +1449,15 @@ and are not wired into that default selector list.
 
 A JetStream transport adapter is present at
 `NatsTransport/LeanIn/JetStream.lean`: `publishWithAck` publishes one message
-with a `Nats-Msg-Id` header and returns the stream's classified
+with a `Nats-Msg-Id` header and an optional trailing per-message `Nats-TTL`
+(encoded by the shared `Nats.JetStream.Ttl` module through
+`Submit.publishHeaders?`) and returns the stream's classified
 acknowledgement, and `submit` subscribes the caller's application inbox,
-publishes the submission's work request, and joins the acknowledgement with the
-application's result under one absolute deadline. The adapter is not an
+validates the submission's header block (including any TTL) through
+`Submission.headers?` before subscribing or publishing, publishes the
+submission's work request, and joins the acknowledgement with the
+application's result under one absolute deadline; a retry keeps the submission
+and its TTL. The adapter is not an
 advertised route. It establishes no object route of its own, and this package
 exposes no reusable key-value or object host or builder.
 
@@ -1605,7 +1610,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 ```
 
 The driver is built in the package build step (`scripts/check.sh:94`) and its
-`cluster` selector runs in the slow block (`scripts/check.sh:375`,
+`cluster` selector runs in the slow block (`scripts/check.sh:383`,
 sandbox-skipped); the default selector loops are unchanged.
 
 The service driver's selectors are `service`, `machine`, `drain`, `failure`,
@@ -2019,7 +2024,9 @@ source-level observation rather than an axiom audit.
   `ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd` and `ec` run by default; the ten
   focused additions above are not wired into that default list. The JetStream
   transport adapter (`NatsTransport/LeanIn/JetStream.lean`) provides
-  `publishWithAck` and `submit`. Key-value and object/object-chunk are reached
+  `publishWithAck` (with an optional trailing per-message TTL) and `submit`
+  (validating the submission's header block, including any TTL, before
+  publishing). Key-value and object/object-chunk are reached
   only through the test-local hosts and brokers in
   `NatsTransportLeanInTest/ContractJetStream.lean`, not through a package host,
   broker or route. A compiled machine handler's `Capability.publish`,

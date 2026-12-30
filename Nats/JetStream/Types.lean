@@ -237,5 +237,41 @@ def ReplayPolicy.ofWire : String → Option ReplayPolicy
   | "original" => some .original
   | _ => none
 
+/-- How a consumer chooses which priority group receives deliveries.
+
+`none` disables priority groups, `overflow` spills deliveries to the next
+group when the preferred one is unavailable, `pinned_client` pins deliveries
+to one client until its pin expires, and `prioritized` prefers the first
+available group. -/
+inductive PriorityPolicy where
+  /-- Priority groups are disabled. -/
+  | none
+  /-- Spill deliveries to the next priority group when the preferred one is unavailable. -/
+  | overflow
+  /-- Pin deliveries to one client until its pin expires. -/
+  | pinnedClient
+  /-- Prefer the first available priority group. -/
+  | prioritized
+  deriving Repr, DecidableEq, BEq, Inhabited
+
+/-- The priority-policy spellings the server accepts, in protocol order. -/
+def PriorityPolicy.wireValues : List String :=
+  ["none", "overflow", "pinned_client", "prioritized"]
+
+/-- The protocol spelling of a priority policy. -/
+def PriorityPolicy.toWire : PriorityPolicy → String
+  | .none => "none"
+  | .overflow => "overflow"
+  | .pinnedClient => "pinned_client"
+  | .prioritized => "prioritized"
+
+/-- Read a priority policy from its protocol spelling. -/
+def PriorityPolicy.ofWire : String → Option PriorityPolicy
+  | "none" => some .none
+  | "overflow" => some .overflow
+  | "pinned_client" => some .pinnedClient
+  | "prioritized" => some .prioritized
+  | _ => Option.none
+
 end JetStream
 end Nats

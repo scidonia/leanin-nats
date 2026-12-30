@@ -45,11 +45,13 @@
   `Nats.JetStream.Kv.Client`.
 
   The expected-sequence header is the JetStream optimistic-concurrency header;
-  the operation header, the rollup and `Nats-TTL` are the KV layer's.  The
-  header block is built here and read back by the check suite through
-  `Headers.HeaderBlock.encode` and `Headers.parseHeaders`.
+  the operation header and the rollup are the KV layer's, and `Nats-TTL` is
+  encoded by the shared `Nats.JetStream.Ttl` module.  The header block is built
+  here and read back by the check suite through `Headers.HeaderBlock.encode`
+  and `Headers.parseHeaders`.
 -/
 import Nats.Headers
+import Nats.JetStream.Ttl
 import Nats.JetStream.Kv.Key
 import Nats.JetStream.Kv.Bucket
 
@@ -75,60 +77,17 @@ def rollupHeader : String := "Nats-Rollup"
 /-- The rollup value that keeps only the subject's latest message. -/
 def subjectRollup : String := "sub"
 
-/-- The header carrying a per-entry time-to-live for one stored message. -/
-def ttlHeader : String := "Nats-TTL"
-
-/-- The smallest per-entry TTL the server accepts, in nanoseconds (one second). -/
-def minTtlNs : Nat := 1000000000
-
-/-! ## Per-entry TTL -/
-
-/-- Encode a per-entry TTL as the server's Go-duration wire value.
-
-The server accepts a Go duration of at least one second (`1000000000`
-nanoseconds) and refuses anything shorter as an invalid per-message TTL
-(`400`, `10165`).  This encoding uses only the seconds unit: a whole-second
-value is `<seconds>s`; a fractional value is `<seconds>.<fraction>s`, where the
-fraction is the nine-digit nanosecond part with trailing zeros trimmed
-(`1000000000 → "1s"`, `1500000000 → "1.5s"`, `1000000001 → "1.000000001s"`,
-`60000000000 → "60s"`).  No other unit is emitted. -/
-def ttlWire? (ttlNs : Nat) : Except String String :=
-  if ttlNs < minTtlNs then
-    .error s!"a per-entry TTL is at least one second (1000000000 nanoseconds); \
-      got {ttlNs} nanoseconds"
-  else
-    let seconds := ttlNs / 1000000000
-    let remainder := ttlNs % 1000000000
-    if remainder == 0 then
-      .ok (toString seconds ++ "s")
-    else
-      let digits := (toString remainder).toList
-      let padded := List.replicate (9 - digits.length) '0' ++ digits
-      let trimmed := (padded.reverse.dropWhile (fun char => char == '0')).reverse
-      .ok (toString seconds ++ "." ++ String.ofList trimmed ++ "s")
-
-/-- The `Nats-TTL` header field for an optional TTL.
-
-No TTL is `none`; a TTL is encoded with `ttlWire?` and paired with the
-`Nats-TTL` name.  A refused TTL is the error `ttlWire?` reports. -/
-def ttlField? (ttlNs : Option Nat) : Except String (Option (View × View)) :=
-  match ttlNs with
-  | none => .ok none
-  | some ns =>
-    match ttlWire? ns with
-    | .error message => .error message
-    | .ok value => .ok (some (viewOfString ttlHeader, viewOfString value))
-
 /-- The header block a plain put carries for an optional TTL.
 
 A put without a TTL stays headerless, exactly as a put always was.  A put with
-a TTL carries exactly one field, `Nats-TTL` with the encoded duration.  A
-refused TTL is the error `ttlWire?` reports. -/
+a TTL carries exactly one field, `Nats-TTL` with the encoded duration from the
+shared `Nats.JetStream.Ttl` encoder.  A refused TTL is the error
+`Nats.JetStream.Ttl.wire?` reports. -/
 def putHeaders? (ttlNs : Option Nat) : Except String (Option Headers.HeaderBlock) :=
   match ttlNs with
   | none => .ok none
   | some ns =>
-    match ttlField? (some ns) with
+    match Ttl.field? (some ns) with
     | .error message => .error message
     | .ok none => .ok none
     | .ok (some ttl) => .ok (some { fields := [ttl] })
@@ -247,7 +206,7 @@ def headersWith? (mutation : Mutation) (ttlNs : Option Nat) :
   | some ns =>
     match mutation with
     | .create _ _ | .update _ _ _ =>
-      match ttlField? (some ns) with
+      match Ttl.field? (some ns) with
       | .error message => .error message
       | .ok none => .ok mutation.headers
       | .ok (some ttl) => .ok { fields := mutation.headers.fields ++ [ttl] }

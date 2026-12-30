@@ -12,34 +12,50 @@
 
   The `Option` members are overrides.  `none` means "no override", so it
   encodes by omitting the key, and an omitted or zero `max_deliver`,
-  `ack_wait`, `max_ack_pending`, `max_waiting`, `max_batch` or
-  `idle_heartbeat` decodes as `none`, leaving the server's contextual default
-  in place (unlimited deliveries, a 30-second ack wait for `all`/`explicit`,
-  the stream limit or 1000 for an acknowledged consumer subject to the
-  server's own caps, 512 waiting pulls for a pull consumer, and the server's
-  batch and heartbeat defaults).  A nonzero value, including the `-1`
-  unlimited sentinel of `max_deliver`, is kept as sent, so a decoded record
-  never carries a zero override.  A present `null` is a wrong-typed member and
-  is refused; only an absent key decodes as `none`.
+  `ack_wait`, `max_ack_pending`, `max_waiting`, `max_batch`,
+  `idle_heartbeat` or `priority_timeout` decodes as `none`, leaving the
+  server's contextual default in place (unlimited deliveries, a 30-second ack
+  wait for `all`/`explicit`, the stream limit or 1000 for an acknowledged
+  consumer subject to the server's own caps, 512 waiting pulls for a pull
+  consumer, and the server's batch, heartbeat and pinned-client timeout
+  defaults).  A nonzero value, including the `-1` unlimited sentinel of
+  `max_deliver`, is kept as sent, so a decoded record never carries a zero
+  override.  A present `null` is a wrong-typed member and is refused; only an
+  absent key decodes as `none`.  `pause_until` is the one optional string
+  override: an RFC 3339 timestamp kept as sent, or `none` when the consumer is
+  not paused.
 
-  The two array members default to empty and are omitted when empty: `backoff`
-  is a schedule of nonnegative nanosecond delays and `filter_subjects` is a
-  list of subject filters; a present `null`, a wrong-typed array or a
-  wrong-typed element is refused.  `flow_control` is the boolean flow-control
-  flag: an absent key decodes as `false` and it is written always, like the
-  policy members.  `idle_heartbeat` is the nanosecond heartbeat interval the
-  server requires alongside `flow_control: true`, with the same absent and
-  zero as `none` rule as the other durations.
+  The three array members default to empty and are omitted when empty:
+  `backoff` is a schedule of nonnegative nanosecond delays, `filter_subjects`
+  is a list of subject filters, and `priority_groups` is a list of priority
+  group names; a present `null`, a wrong-typed array or a wrong-typed element
+  is refused.  `flow_control` is the boolean flow-control flag: an absent key
+  decodes as `false` and it is written always, like the policy members.
+  `idle_heartbeat` is the nanosecond heartbeat interval the server requires
+  alongside `flow_control: true`, with the same absent and zero as `none`
+  rule as the other durations.
 
-  The three policy members are not optional in the record: an omitted
-  `ack_policy` decodes as `"none"`, `deliver_policy` as `"all"`, and
-  `replay_policy` as `"instant"`, which are the server's own defaults.  Each
-  policy value is one of the spellings this layer supports: `flow_control` is
-  an acknowledgement policy whose acknowledgements settle like `all`, and
-  `last_per_subject` is a delivery policy.  The server's `undefined`
-  compatibility spelling for `"all"` remains outside this model.  A spelling
-  outside the supported set is not a value of the policy, and the `FromJson`
-  instances this module defines reject it.
+  The four policy members are not optional in the record: an omitted
+  `ack_policy` decodes as `"none"`, `deliver_policy` as `"all"`,
+  `replay_policy` as `"instant"`, and `priority_policy` as `"none"`, which
+  are the server's own defaults.  Each policy value is one of the spellings
+  this layer supports: `flow_control` is an acknowledgement policy whose
+  acknowledgements settle like `all`, `last_per_subject` is a delivery
+  policy, and `priority_policy` is one of `none`, `overflow`, `pinned_client`
+  or `prioritized`.  The server's `undefined` compatibility spelling for
+  `"all"` remains outside this model.  A spelling outside the supported set is
+  not a value of the policy, and the `FromJson` instances this module defines
+  reject it.  `priority_policy: pinned_client` with no `priority_timeout` is
+  normalized by the server to its two-minute pinned TTL, which a subsequent
+  info response reports as `priority_timeout`; the decoder keeps whatever
+  value the server sent.
+
+  The server validates priority groups and policy contextually — a non-`none`
+  policy needs at least one group and refuses a `deliver_subject`, `none`
+  refuses groups and a positive timeout, and group names have a restricted
+  spelling.  Those rules are the broker's and are not repeated here, so a
+  configuration this module decodes and encodes faithfully reaches the server
+  and surfaces its refusal as an API error.
 
   Two policy values read differently than their names suggest.  `all` and
   `flow_control` acknowledgement are scoped to the consumer's sequence, not to
@@ -119,6 +135,16 @@ structure ConsumerConfig where
   flow_control : Bool := false
   /-- The idle heartbeat interval in nanoseconds; `none` omits the key. -/
   idle_heartbeat : Option Nat := none
+  /-- The RFC 3339 timestamp through which the consumer is paused; `none`
+  omits the key. -/
+  pause_until : Option String := none
+  /-- The priority group names; empty omits the key. -/
+  priority_groups : Array String := #[]
+  /-- How the consumer chooses a priority group; written always. -/
+  priority_policy : PriorityPolicy := .none
+  /-- How long a pinned client stays pinned, in nanoseconds; `none` omits the
+  key. -/
+  priority_timeout : Option Nat := none
   deriving Repr, DecidableEq, BEq
 
 /-! ## Policy JSON
@@ -165,6 +191,13 @@ instance : ToJson ReplayPolicy :=
 instance : FromJson ReplayPolicy :=
   ⟨policyFromJson "replay policy" ReplayPolicy.wireValues
     ReplayPolicy.ofWire⟩
+
+instance : ToJson PriorityPolicy :=
+  ⟨policyToJson PriorityPolicy.toWire⟩
+
+instance : FromJson PriorityPolicy :=
+  ⟨policyFromJson "priority policy" PriorityPolicy.wireValues
+    PriorityPolicy.ofWire⟩
 
 /-! ## Decoding and encoding -/
 
@@ -288,12 +321,12 @@ private def checkNames (name durableName : Option String) : Except String Unit :
 
 /-- Decode a configuration from a JSON value.
 
-No member is required.  The three policy members take the server's defaults
+No member is required.  The four policy members take the server's defaults
 when absent, every `Option` member decodes as its value or as `none` (with the
-six numeric limits treating absent and zero alike), the two array members
-default to empty, `flow_control` defaults to `false`, and the two name members
-must match when both are present.  A member this module does not model is
-ignored. -/
+numeric limits, `idle_heartbeat` and `priority_timeout` treating absent and
+zero alike), the three array members default to empty, `flow_control` defaults
+to `false`, and the two name members must match when both are present.  A
+member this module does not model is ignored. -/
 def ofJson? (json : Json) : Except String ConsumerConfig := do
   match json.getObj? with
   | .ok _ => pure ()
@@ -318,6 +351,10 @@ def ofJson? (json : Json) : Except String ConsumerConfig := do
   let maxBatch ← zeroAsNoneNat json "max_batch"
   let flowControl ← boolMember json "flow_control" false
   let idleHeartbeat ← zeroAsNoneNat json "idle_heartbeat"
+  let pauseUntil ← optionalString json "pause_until"
+  let priorityGroups ← stringsMember json "priority_groups"
+  let priorityPolicy : PriorityPolicy ← policyMember json "priority_policy" .none
+  let priorityTimeout ← zeroAsNoneNat json "priority_timeout"
   return {
     name := name
     durable_name := durableName
@@ -338,6 +375,10 @@ def ofJson? (json : Json) : Except String ConsumerConfig := do
     max_batch := maxBatch
     flow_control := flowControl
     idle_heartbeat := idleHeartbeat
+    pause_until := pauseUntil
+    priority_groups := priorityGroups
+    priority_policy := priorityPolicy
+    priority_timeout := priorityTimeout
   }
 
 /-- Decode a configuration from a JSON document. -/
@@ -351,8 +392,8 @@ private def field (key : String) (value : Option Json) : List (String × Json) :
   | some json => [(key, json)]
 
 /-- Encode a configuration as a JSON object.  A `none` member is omitted, which
-is the wire form of "no override", and the two array members are omitted when
-empty.  `flow_control` is always written. -/
+is the wire form of "no override", and the three array members are omitted when
+empty.  `flow_control` and `priority_policy` are always written. -/
 def toJson (config : ConsumerConfig) : Json :=
   Json.mkObj <|
     field "name" (config.name.map Lean.toJson) ++
@@ -374,7 +415,12 @@ def toJson (config : ConsumerConfig) : Json :=
       [("filter_subjects", Lean.toJson config.filter_subjects)]) ++
     field "max_batch" (config.max_batch.map Lean.toJson) ++
     [("flow_control", Lean.toJson config.flow_control)] ++
-    field "idle_heartbeat" (config.idle_heartbeat.map Lean.toJson)
+    field "idle_heartbeat" (config.idle_heartbeat.map Lean.toJson) ++
+    field "pause_until" (config.pause_until.map Lean.toJson) ++
+    (if config.priority_groups.isEmpty then [] else
+      [("priority_groups", Lean.toJson config.priority_groups)]) ++
+    [("priority_policy", Lean.toJson config.priority_policy)] ++
+    field "priority_timeout" (config.priority_timeout.map Lean.toJson)
 
 instance : ToJson ConsumerConfig := ⟨toJson⟩
 

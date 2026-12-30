@@ -69,7 +69,10 @@ check-supplied clock, so they exercise selected loop paths but do not prove
 generic runtime IO completion or settlement.
 `Nats.JetStream.Submit` is a separate pure classification, correlation and retry
 model used by the service caller and the LeanIn submit adapter
-(`packages/transport-leanin/NatsTransport/LeanIn/JetStream.lean`); it has no
+(`packages/transport-leanin/NatsTransport/LeanIn/JetStream.lean`); it also
+carries an optional per-message `Nats-TTL` through `Submission.ttlNs`,
+`Submission.headers?` and `publishHeaders?`, using the shared `Nats.JetStream.Ttl`
+encoder and refusing sub-second values before publishing. It has no
 audited theorem. The adapter is not an advertised route; its `submit` path is
 exercised by JS1–JS3 through `JetStreamServiceCaller` under the service's local
 `nats-server` v2.15.3 scenarios — service-composition coverage, not a dedicated
@@ -92,7 +95,7 @@ All three exist. A package is added when its work starts, not before.
 contracts from its directory
 (`nix develop -c bash -c 'cd packages/transport-leanin && lake build'`);
 `scripts/check.sh` builds its six contract drivers and runs a partial selector
-list (full list: `scripts/check.sh:86-137,355-387`), leaving its TLS and
+list (full list: `scripts/check.sh:86-137,363-395`), leaving its TLS and
 `wss://` selectors (including `tls-mtls`, `tls-server-name`,
 `tls-insecure-refused`, `tls-facts`, `tls-reload`, `wss-server-name`,
 `wss-mtls`, `tls-required`, `connection-tls-facts`, `client-tls-config` and
@@ -270,12 +273,15 @@ cases — unsupported-response refusal and listed-prefix control — run over a
 caller-supplied fake broker
 (`examples/jetstream-object/README.md`);
 `examples/jetstream-admin/` supplies the LeanIn host for the core administration
-client and fourteen contracts (AD1–AD14) over a stream lifecycle, a consumer
+client and eighteen contracts (AD1–AD18) over a stream lifecycle, a consumer
 lifecycle, the list/names pages, stream and consumer configuration breadth,
 direct get, message get and delete, stream purge by bounds and by subject filter,
 account info and limits over the default `$JS.API.INFO` route, consumer pause/resume
-with structured info, the domain-configured admin/direct-get/publish round trip
-AD13 and the static explicit-accounts mapped/imported prefix AD14 (no
+with structured info, the consumer priority/pause configuration round trip AD15,
+typed consumer priority-group info state AD16, general-publish `Nats-TTL` expiry,
+`max_age` bound and typed refusals AD17, stream subject transforms config and
+live transformed storage AD18, the domain-configured admin/direct-get/publish
+round trip AD13 and the static explicit-accounts mapped/imported prefix AD14 (no
 operator-plane/JWT/resolver management), each against an isolated `nats-server`
 v2.15.3 with JetStream enabled (AD11 with an explicit account-limits
 configuration, AD13 domain-configured, AD14 static explicit accounts;
@@ -333,7 +339,8 @@ core carries no socket; the examples map those seams onto the LeanIn transport
 service example likewise supplies the runtime loops' operations. The LeanIn
 submit adapter is a package module
 (`NatsTransport/LeanIn/JetStream.lean`); it compiles and drives the pure `Submit`
-model and is not an advertised route. Its `submit` path is exercised by JS1–JS3
+model — including the optional per-message `Nats-TTL` and its pre-exchange
+validation — and is not an advertised route. Its `submit` path is exercised by JS1–JS3
 through `JetStreamServiceCaller` under the service's local `nats-server` v2.15.3
 scenarios — service-composition coverage, not a dedicated adapter-package broker
 contract. The example packages' checks therefore build the KV, object and
@@ -420,8 +427,10 @@ a caller-supplied fake; JO12's three broker cases — missing-prefix refusal,
 stored-prefix-at-index-0 refusal with its index-1 control, and the
 untouched-prefix control — and its two fake-`Broker` cases —
 unsupported-response refusal and listed-prefix control), the administration
-example's build and fourteen contracts (AD1–AD14, including domain-configured
-AD13 and static explicit-accounts mapped/imported prefix AD14), the service
+example's build and eighteen contracts (AD1–AD18, including domain-configured
+AD13, static explicit-accounts mapped/imported prefix AD14, and the
+priority/pause configuration, priority-group info, general publish `Nats-TTL`
+and stream subject-transform scenarios AD15–AD18), the service
 example's build and nine live scenarios (JS1 push
 completion and acknowledgement, JS2 pull bounded window, JS3 failed-handler
 redelivery, JS4 pull failure exit, JS5 domain-configured service setup and

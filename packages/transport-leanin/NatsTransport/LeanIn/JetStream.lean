@@ -9,10 +9,14 @@ import LeanIn.Task.Error
 `publishWithAck` uses the client's bounded request: the session subscribes to a
 generated reply inbox and publishes the ordered header block in the same
 transition, so the `Nats-Msg-Id` header and the inbox the stream acknowledges
-on travel together.  That is the operation that carries a reply subject and a
-header block together; `Client.publish` also accepts an optional
-`headers : Option Nats.Headers.HeaderBlock := none` (`PUB` for `none` and
-`HPUB` for a present block), and this module changes neither client operation.
+on travel together.  The header block may also carry a typed per-message
+`Nats-TTL` duration, built by `Nats.JetStream.Submit.publishHeaders?`: the
+`Nats-Msg-Id` field stays first and `Nats-TTL` follows when present, and a
+sub-second TTL is refused before any exchange.  That is the operation that
+carries a reply subject and a header block together; `Client.publish` also
+accepts an optional `headers : Option Nats.Headers.HeaderBlock := none` (`PUB`
+for `none` and `HPUB` for a present block), and this module changes neither
+client operation.
 
 A submit has two answers on two inboxes.  `submit` subscribes the application
 inbox the caller supplied before publishing, starts the bounded request on the
@@ -77,22 +81,27 @@ private def remainingMs (deadline : Nat) : Task.EAsync ConnectionError Nat := do
   let now ← liftIO IO.monoMsNow
   return if deadline ≤ now then 0 else deadline - now
 
-/-- Publish one message with a `Nats-Msg-Id` header and return the stream's
-classified acknowledgement.
+/-- Publish one message with a `Nats-Msg-Id` header and an optional per-message
+`Nats-TTL`, and return the stream's classified acknowledgement.
 
-The acknowledgement arrives on the request's generated reply inbox, and the
-wait is bounded by `timeoutMs`.  The request operation's own settlement is the
-model's typed `PublishOutcome`: an acknowledgement, the deadline, a
+The header block is `Nats.JetStream.Submit.publishHeaders? messageId ttlNs`:
+`Nats-Msg-Id` first and `Nats-TTL` appended when `ttlNs` is present.  A refused
+TTL — shorter than one second — is returned as the inner error before any
+exchange.  The acknowledgement arrives on the request's generated reply inbox,
+and the wait is bounded by `timeoutMs`.  The request operation's own settlement
+is the model's typed `PublishOutcome`: an acknowledgement, the deadline, a
 no-responders status or a close.  A reply that is not a publish acknowledgement
 is an error text rather than a guessed outcome. -/
 def publishWithAck (client : Client) (subject : String) (payload : ByteArray)
-    (messageId : String) (timeoutMs : Nat := 5000) :
+    (messageId : String) (timeoutMs : Nat := 5000) (ttlNs : Option Nat := none) :
     Task.EAsync ConnectionError (Except String Nats.JetStream.Submit.PublishOutcome) := do
-  let headers := Nats.JetStream.Submit.messageIdHeaders messageId
-  match ← captureClient
-      (Client.request client subject payload (some timeoutMs) (some headers)) with
-  | .error error => throw error
-  | .ok result => pure (Nats.JetStream.Submit.publishOutcomeOfResult? result)
+  match Nats.JetStream.Submit.publishHeaders? messageId ttlNs with
+  | .error problem => pure (.error problem)
+  | .ok headers =>
+    match ← captureClient
+        (Client.request client subject payload (some timeoutMs) (some headers)) with
+    | .error error => throw error
+    | .ok result => pure (Nats.JetStream.Submit.publishOutcomeOfResult? result)
 
 /-- The text a client's typed failure reports beside a submit's answer. -/
 private def errorText (error : ConnectionError) : String :=
@@ -292,6 +301,7 @@ failure is reported beside the answer being returned. -/
 private def submitBody (clock : Runtime.Clock) (client : Client)
     (subscription : Subscription)
     (submission : Nats.JetStream.Submit.Submission)
+    (headers : Nats.Headers.HeaderBlock)
     (applicationInbox : String) (deadline : Nat) :
     Task.EAsync ConnectionError (Except String Nats.JetStream.Submit.SubmitResult) := do
   let budget ← remainingMs deadline
@@ -304,7 +314,7 @@ private def submitBody (clock : Runtime.Clock) (client : Client)
     (show Task.EAsync ConnectionError AcknowledgementSettlement from do
       let result ← captureClient
         (Client.request client submission.subject submission.payload (some budget)
-          (some submission.headers))
+          (some headers))
       let instant ← liftIO IO.monoMsNow
       match result with
       | .error error => throw error
@@ -333,11 +343,15 @@ private def submitBody (clock : Runtime.Clock) (client : Client)
 /-- Submit one message and wait for the application's result on the inbox the
 caller supplied.
 
-The application inbox is subscribed before the work is published, so a result
-that arrives while the stream's acknowledgement is still pending is held rather
-than missed.  The publication's `Nats-Msg-Id` header travels with it, so a retry
-that reuses the message id within the stream's duplicate window stores no second
-message.
+The submission's header block is validated by
+`Nats.JetStream.Submit.Submission.headers?` before the application inbox is
+subscribed or anything is published: a
+sub-second `Nats-TTL` is returned as the inner error with no subscription and no
+exchange.  The validated block carries the `Nats-Msg-Id` header and, when
+present, `Nats-TTL`; a retry that reuses the message id within the stream's
+duplicate window stores no second message.  The application inbox is subscribed
+before the work is published, so a result that arrives while the stream's
+acknowledgement is still pending is held rather than missed.
 
 The acknowledgement request and the application wait run concurrently under one
 absolute deadline of `timeoutMs`, started when the subscription is live.  Both
@@ -358,28 +372,31 @@ still attempted before it is rethrown. -/
 def submit (client : Client) (submission : Nats.JetStream.Submit.Submission)
     (applicationInbox : String) (timeoutMs : Nat := 5000) :
     Task.EAsync ConnectionError (Except String Nats.JetStream.Submit.SubmitResult) := do
-  let subscription ← Client.subscribe client applicationInbox
-  -- Match the effective subscribed subject, including any handle subject prefix.
-  let effectiveInbox := Subscription.subject subscription
-  let clock ← liveClock
-  let now ← liftIO IO.monoMsNow
-  let deadline := now + timeoutMs
-  let captured ← captureClient
-    (submitBody clock client subscription submission effectiveInbox deadline)
-  let cleanup ← withdrawApplication client subscription
-  match captured with
-  | .error error =>
-    -- The body's typed failure is the operation's failure.  A cleanup refusal
-    -- is attempted but cannot replace it: this channel carries one typed value.
-    throw error
-  | .ok (.error problem) =>
-    pure (.error (withCleanupContext problem cleanup))
-  | .ok (.ok settled) =>
-    match cleanup with
-    | none => pure (.ok settled)
-    | some failure =>
-      pure (.error
-        s!"the submit settled but withdrawing the application inbox failed: {failure}")
+  match Nats.JetStream.Submit.Submission.headers? submission with
+  | .error problem => pure (.error problem)
+  | .ok headers => do
+    let subscription ← Client.subscribe client applicationInbox
+    -- Match the effective subscribed subject, including any handle subject prefix.
+    let effectiveInbox := Subscription.subject subscription
+    let clock ← liveClock
+    let now ← liftIO IO.monoMsNow
+    let deadline := now + timeoutMs
+    let captured ← captureClient
+      (submitBody clock client subscription submission headers effectiveInbox deadline)
+    let cleanup ← withdrawApplication client subscription
+    match captured with
+    | .error error =>
+      -- The body's typed failure is the operation's failure.  A cleanup refusal
+      -- is attempted but cannot replace it: this channel carries one typed value.
+      throw error
+    | .ok (.error problem) =>
+      pure (.error (withCleanupContext problem cleanup))
+    | .ok (.ok settled) =>
+      match cleanup with
+      | none => pure (.ok settled)
+      | some failure =>
+        pure (.error
+          s!"the submit settled but withdrawing the application inbox failed: {failure}")
 
 end JetStream
 end LeanIn

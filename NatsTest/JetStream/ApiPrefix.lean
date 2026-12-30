@@ -135,7 +135,7 @@ private def workerConsumerBody : String :=
   "{\"ack_policy\":\"explicit\",\"ack_wait\":30000000000," ++
   "\"deliver_policy\":\"all\",\"durable_name\":\"worker\",\"flow_control\":false," ++
   "\"max_ack_pending\":100,\"max_deliver\":5,\"max_waiting\":512," ++
-  "\"name\":\"worker\",\"replay_policy\":\"instant\"}"
+  "\"name\":\"worker\",\"priority_policy\":\"none\",\"replay_policy\":\"instant\"}"
 
 /-- The exact compressed body of a create request for stream `ORDERS` and
 consumer `worker` carrying `consumerConfig`. -/

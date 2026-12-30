@@ -16,11 +16,11 @@
   rollup and delete does not" a property of the built bytes rather than of a
   token search.
 
-  The per-entry TTL checks pin the Go-duration seconds encoding and its
-  one-second refusal, the headerless put, the `Nats-TTL`-only put block, and
-  the create/update blocks that keep the expected-sequence field first and
-  append `Nats-TTL`; a delete or purge with a TTL is refused, and the
-  no-TTL mutation blocks stay their exact existing bytes.
+  The per-entry TTL checks pin the shared `Nats.JetStream.Ttl` Go-duration
+  seconds encoding and its one-second refusal, the headerless put, the
+  `Nats-TTL`-only put block, and the create/update blocks that keep the
+  expected-sequence field first and append `Nats-TTL`; a delete or purge with a
+  TTL is refused, and the no-TTL mutation blocks stay their exact existing bytes.
 
   The wildcard filter check drives accepted key patterns, including exact key
   patterns and `*`/`>` placements, through `Key.filter?` to their exact
@@ -56,6 +56,7 @@ import Nats.JetStream.Kv
 import Nats.JetStream.Kv.Client
 import Nats.JetStream.Kv.Purge
 import Nats.JetStream.Kv.Watch
+import Nats.JetStream.Ttl
 import NatsTest.Harness
 
 namespace NatsTest.JetStream.Kv
@@ -98,7 +99,7 @@ private def rollupField : View × View :=
 
 /-- The per-entry TTL field with a literal value. -/
 private def ttlFieldSpec (value : String) : View × View :=
-  (viewOfString ttlHeader, viewOfString value)
+  (viewOfString Ttl.header, viewOfString value)
 
 /-- Whether a block has no status, exactly the expected fields and wire text,
 and parses back to itself. -/
@@ -316,21 +317,21 @@ def ttlWireEncoding : IO Result :=
     , (60000000000, "60s")
     , (1200000000, "1.2s") ]
   let acceptedFailures := accepted.filterMap fun (ttlNs, expected) =>
-    match ttlWire? ttlNs with
+    match Ttl.wire? ttlNs with
     | .ok wire => if wire == expected then none else some s!"{ttlNs} -> {repr wire}"
     | .error message => some s!"{ttlNs} refused: {message}"
   let refused : List Nat := [0, 1, 500000000, 999999999]
   let refusedFailures := refused.filterMap fun ttlNs =>
-    match ttlWire? ttlNs with
+    match Ttl.wire? ttlNs with
     | .error message =>
       if message.contains "at least one second" &&
           message.contains "1000000000" then none
       else some s!"{ttlNs} refused with unrelated message: {message}"
     | .ok wire => some s!"{ttlNs} accepted as {repr wire}"
   check name
-    (minTtlNs == 1000000000 &&
+    (Ttl.minTtlNs == 1000000000 &&
       acceptedFailures.isEmpty && refusedFailures.isEmpty)
-    s!"min {minTtlNs}, accepted failures {repr acceptedFailures}, \
+    s!"min {Ttl.minTtlNs}, accepted failures {repr acceptedFailures}, \
       refused failures {repr refusedFailures}"
 
 /-- A put is headerless without a TTL, carries exactly `Nats-TTL` with one, and

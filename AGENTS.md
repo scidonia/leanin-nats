@@ -27,9 +27,11 @@ domain-configured; JO2 over a caller-supplied fake; JO12's three broker cases �
 missing-prefix refusal, stored-prefix-at-index-0 refusal with its index-1
 control, and the untouched-prefix control — and its two fake-`Broker` cases —
 unsupported-response refusal and listed-prefix control), the administration
-example's build and fourteen contracts (AD1–AD14, including the
-domain-configured AD13 and the static explicit-accounts mapped/imported prefix
-AD14), the service example's build and nine live scenarios (JS1 push completion
+example's build and eighteen contracts (AD1–AD18, including the
+domain-configured AD13, the static explicit-accounts mapped/imported prefix
+AD14, and the priority/pause configuration, priority-group info, general
+publish `Nats-TTL` and stream subject-transform scenarios AD15–AD18), the
+service example's build and nine live scenarios (JS1 push completion
 and acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4
 pull failure exit, JS5 domain-configured service setup and push/pull fetch
 route, JSB3 grouped non-explicit refusals, JSB4 ungrouped push `.none` dispatch
@@ -272,7 +274,7 @@ into. When a package adds a dependency, that dependency belongs in the flake's
 check inputs and in that package's manifest, never in the core.
 
 `packages/transport-leanin` runs in that gate: `scripts/check.sh` builds its six contract drivers and runs a partial selector
-list (full list: `scripts/check.sh:86-137,355-387`); its TLS and `wss://`
+list (full list: `scripts/check.sh:86-137,363-395`); its TLS and `wss://`
 selectors (including `tls-mtls`, `tls-server-name`, `tls-insecure-refused`,
 `tls-facts`, `tls-reload`, `wss-server-name`, `wss-mtls`, `tls-required`,
 `connection-tls-facts`, `client-tls-config` and `client-wss-config`), the client
@@ -484,7 +486,7 @@ says which instrument produced it.
   explicit accounts only (no operator-plane/JWT/resolver management), and
   observed domain ACK replies parsed as the 9-token v1 form so no domain-token
   ACK shape is claimed.
-- The core suite has 657 checks, including the 19 header checks
+- The core suite has 664 checks, including the 19 header checks
   (`NatsTest/Client/Headers.lean`) covering `HeaderBlock.fromPairs`, the
   exact-byte merge helpers and canonical encoding. The transport package's
   `connection-handle`, `client-handle` and `service-handle` selectors run in

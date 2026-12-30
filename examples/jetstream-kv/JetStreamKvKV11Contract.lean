@@ -40,6 +40,7 @@
 -/
 import JetStreamKvSupport
 import Nats.JetStream.Kv.Client
+import Nats.JetStream.Ttl
 
 open Lean
 open Nats.JetStream
@@ -202,7 +203,7 @@ private def headerField (name value : String) :
 /-- The `Nats-TTL` field with a literal value. -/
 private def ttlFieldSpec (value : String) :
     Nats.Wire.View × Nats.Wire.View :=
-  headerField ttlHeader value
+  headerField Nats.JetStream.Ttl.header value
 
 /-- The expected-sequence field with a literal value. -/
 private def expectedField (value : String) :

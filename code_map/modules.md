@@ -335,7 +335,7 @@ seed endpoints (`:1862`), known endpoints (`:1869`) and one endpoint per address
 `NatsTransportLeanInTest/ContractCluster.lean` (`runClusterAll`, `:2068`;
 selectors at `:2097-2101`) and its contract
 `packages/transport-leanin/tests/L8-client-cluster-failover.contract.md` carry
-CD1–CD5; `scripts/check.sh:94` builds the driver and `scripts/check.sh:375` runs
+CD1–CD5; `scripts/check.sh:94` builds the driver and `scripts/check.sh:383` runs
 the `cluster` selector in the slow block (sandbox-skipped).
 
 ## `Nats.Headers` — the `HMSG` header block, as views
@@ -634,14 +634,14 @@ table — not an alias.
 
 `Nats/JetStream/` holds the JetStream layer, its clients and its runtime for
 the JetStream phase: the configuration values, the administration exchanges, the
-direct-get exchange, the acknowledgement vocabulary, the consumer's
-acknowledgement bookkeeping, the pure delivery engine, the pure
-publish-acknowledgement and submit model, a pull consumer's request and typed
-outcomes, the receive machine that counts one batch, and the merged message-get,
-key-value and object-store models (with the object store's streaming chunk
-framer, incremental SHA-256 and transfer rules), the administration client, and
-the checked API root `ApiPrefix`, as values and functions; the object transfer
-seam's `Source` and `Sink` are caller-supplied `IO` callbacks.
+direct-get exchange, the acknowledgement vocabulary, the shared `Nats-TTL`
+encoder, the consumer's acknowledgement bookkeeping, the pure delivery engine,
+the pure publish-acknowledgement and submit model, a pull consumer's request and
+typed outcomes, the receive machine that counts one batch, and the merged
+message-get, key-value and object-store models (with the object store's streaming
+chunk framer, incremental SHA-256 and transfer rules), the administration client,
+and the checked API root `ApiPrefix`, as values and functions; the object
+transfer seam's `Source` and `Sink` are caller-supplied `IO` callbacks.
 The value and model modules open no socket, start no task and run no exchange; the
 three clients sequence an operation into caller-supplied callbacks and name no
 transport; the three runtime loops are IO over caller-supplied operations and name
@@ -665,18 +665,20 @@ module under `NatsTest/` is what puts them in a default build
 
 ### `Nats.JetStream.Types` — the policy values
 
-`Nats/JetStream/Types.lean` holds the seven closed sets of wire spellings a
+`Nats/JetStream/Types.lean` holds the eight closed sets of wire spellings a
 configuration carries: `RetentionPolicy` (`:28`), `StoragePolicy` (`:57`),
 `DiscardPolicy` (`:82`), `CompressionPolicy` (`:107`), `AckPolicy` (`:139`),
-`DeliverPolicy` (`:176`) and `ReplayPolicy` (`:219`). Each policy has
+`DeliverPolicy` (`:176`), `ReplayPolicy` (`:219`) and `PriorityPolicy` (`:246`).
+Each policy has
 `wireValues`, the accepted spellings in protocol order, `toWire` and `ofWire`, so
 a caller compares against the protocol's string rather than a Lean constructor
 name. `CompressionPolicy` spells `none` and `s2`; `AckPolicy` includes
 `flowControl` with the wire spelling `flow_control` (`:151`), whose
 acknowledgements settle like `all`; `DeliverPolicy` includes `lastPerSubject`
-with the wire spelling `last_per_subject` (`:193-194`). The module imports
-nothing: it holds no `Lean.Data.Json`, which is what lets the consumer model
-import it without a JSON library (`:10-16`).
+with the wire spelling `last_per_subject` (`:193-194`); `PriorityPolicy` spells
+`none`, `overflow`, `pinned_client` and `prioritized` (`:258-260`). The module
+imports nothing: it holds no `Lean.Data.Json`, which is what lets the consumer
+model import it without a JSON library (`:10-16`).
 
 The sets are the spellings this layer supports, not every value a server accepts.
 `DeliverPolicy` still omits the server's `undefined` compatibility spelling for
@@ -685,72 +687,99 @@ The sets are the spellings this layer supports, not every value a server accepts
 configuration modules that own a policy's JSON define its `ToJson` and `FromJson`
 instances, which wrap `toWire` and `ofWire`.
 
+### `Nats.JetStream.Ttl` — the shared `Nats-TTL` encoder
+
+`Nats/JetStream/Ttl.lean` is the single encoder shared by general JetStream
+publishes and KV writes. It defines `header` (`:29`, `"Nats-TTL"`), `minTtlNs`
+(`:33`, one second in nanoseconds), `wire?` (`:43`) and `field?` (`:62`).
+`wire?` accepts a duration of at least one second and renders decimal seconds
+with a trimmed nanosecond fraction (`1s`, `1.5s`, `1.000000001s`), refusing a
+shorter value with the one-second error text; `field?` maps `none` to no field
+and a present duration through `wire?` paired with the header name. The server's
+`never` sentinel, the stream's `allow_msg_ttl` permission and the `max_age`
+interaction stay broker rules. The module imports only `Nats.Wire`.
+
 ### `Nats.JetStream.Config.Stream` — a stream's configuration
 
-`StreamConfig` (`:271`) holds the modeled stream settings with the wire object's field
+`StreamConfig` (`:337`) holds the modeled stream settings with the wire object's field
 names: `name`, `subjects`, `retention`, `storage`, the five signed limits
 `max_consumers`/`max_msgs`/`max_msgs_per_subject`/`max_bytes`/`max_msg_size` (with
 `-1` the unlimited sentinel), `max_age`, `discard`, `num_replicas`, `no_ack`,
 `duplicate_window`, the direct-access booleans `allow_direct`, `mirror_direct` and
-`allow_msg_ttl` (`:302`, `:304`, `:306`), `mirror` (`:308`), `sources` (`:310`),
-`republish` (`:312`), `metadata` (`:314`), `placement` (`:316`) and `compression`
-(`:318`). Durations are integer nanoseconds, and the replica key is `num_replicas`,
-not `replicas` (`:13-17`).
+`allow_msg_ttl` (`:368`, `:370`, `:372`), `mirror` (`:374`), `sources` (`:376`),
+`republish` (`:378`), `subject_transform` (`:381`), `metadata` (`:383`),
+`placement` (`:385`) and `compression` (`:387`). Durations are integer
+nanoseconds, and the replica key is `num_replicas`, not `replicas` (`:13-17`).
 
-The nested records are `StreamSource` (`:143`) — required `name`, optional
-`filter_subject`/`opt_start_seq`/`opt_start_time`, with the server's
-`subject_transforms`, `external` and `consumer` source members skipped whole —
-`Republish` (`:186`) — required `src` and `dest`, `headers_only` defaulting to
-`false` — and `Placement` (`:224`) — optional `cluster` and a `tags` array.
-`metadata` is a JSON object of string values, decoded in deterministic key order;
-a wrong-typed object or non-string value is refused. Their `ToJson`/`FromJson`
-instances (`:254-264`) wrap the per-record encoders and decoders.
+The nested records are `SubjectTransform` (`:160`) — required `src` (`:162`) and
+`dest` (`:164`), with `ofJson?` (`:171`) and `toJson` (`:181`) — `StreamSource`
+(`:200`) — required `name`, optional
+`filter_subject`/`opt_start_seq`/`opt_start_time` and `subject_transforms`
+(`:211`) defaulting to empty, with `external` and `consumer` source members
+skipped whole — `Republish` (`:252`) — required `src` and `dest`, `headers_only`
+defaulting to `false` — and `Placement` (`:290`) — optional `cluster` and a
+`tags` array. `metadata` is a JSON object of string values, decoded in
+deterministic key order; a wrong-typed object or non-string value is refused.
+Their `ToJson`/`FromJson` instances (`:320-330`) wrap the per-record encoders and
+decoders.
 
-`StreamConfig.ofJson?` (`:512`) requires only `name`; a member it does not model is
+`StreamConfig.ofJson?` (`:581`) requires only `name`; a member it does not model is
 skipped whole, while a modeled member of the wrong type is a typed error. An absent
 or empty `subjects` becomes `[name]` only for an ordinary stream: a stream with a
 `mirror` or nonempty `sources` keeps `#[]`, because the server refuses a mirror
 with nonempty subjects and omits `subjects` for mirror and source streams
-(`:519-530`). The policy members default to `limits`, `file`, `old` and `none`
-(`CompressionPolicy`) (`:531-539`, `:559`); the signed limits normalize a zero to
-`-1` (`limitMember`, `:438`), `num_replicas` normalizes a zero to `1` (`natMember`,
-`:447`), and `max_age` defaults to `0`. `allow_direct`, `mirror_direct` and
-`allow_msg_ttl` default to `false`; `mirror`, `republish` and `placement` default
-to `none`; `sources` and `metadata` default to empty. An absent or zero
-`duplicate_window` decodes as `defaultDuplicateWindow` (`:418`), two minutes,
-clamped to a shorter nonzero `max_age` by `duplicateWindowDefault` (`:424`); an
-explicit nonzero window above a nonzero `max_age` is refused (`:545-550`).
-`toJson` (`:594`) writes every modeled member, with `subjects`, the three
-direct-access booleans and `compression` always present; `mirror`/`republish`/
-`placement` are omitted when `none`, and `sources`/`metadata` when empty.
+(`:588-599`). The policy members default to `limits`, `file`, `old` and `none`
+(`CompressionPolicy`) (`:600-608`, `:630`); the signed limits normalize a zero to
+`-1` (`limitMember`, `:507`), `num_replicas` normalizes a zero to `1` (`natMember`,
+`:516`), and `max_age` defaults to `0`. `allow_direct`, `mirror_direct` and
+`allow_msg_ttl` default to `false`; `mirror`, `republish`, `subject_transform`
+and `placement` default to `none`; `sources` and `metadata` default to empty. An
+absent or zero `duplicate_window` decodes as `defaultDuplicateWindow` (`:487`),
+two minutes, clamped to a shorter nonzero `max_age` by `duplicateWindowDefault`
+(`:493`); an explicit nonzero window above a nonzero `max_age` is refused
+(`:617-618`). `toJson` (`:667`) writes every modeled member, with `subjects`, the
+three direct-access booleans and `compression` always present;
+`mirror`/`republish`/`subject_transform`/`placement` are omitted when `none`,
+`sources`/`metadata` when empty, and each source's `subject_transforms` when
+empty.
 
-The policy `FromJson` instances (`:346-370`) accept exactly the policy's
+The policy `FromJson` instances (`:399-443`) accept exactly the policy's
 `wireValues`; an unsupported spelling is refused with the accepted list named.
 
 ### `Nats.JetStream.Config.Consumer` — a consumer's configuration
 
-`ConsumerConfig` (`:75`) holds the modeled consumer settings: `name` and
-`durable_name` as `Option String`, the three policy members `ack_policy`,
-`deliver_policy` and `replay_policy`, the other optional settings
-`opt_start_seq`, `opt_start_time`, `ack_wait`, `max_deliver`, `filter_subject`,
-`deliver_subject`, `deliver_group`, `max_ack_pending` and `max_waiting`, the
-array members `backoff` and `filter_subjects` (`:111`, `:113`), the pull batch
-bound `max_batch` (`:116`), the always-written boolean `flow_control` (`:119`) and
-`idle_heartbeat` (`:121`).
+`ConsumerConfig` (`:91`) holds the modeled consumer settings: `name` and
+`durable_name` as `Option String`, the four policy members `ack_policy`,
+`deliver_policy`, `replay_policy` and `priority_policy`, the other optional
+settings `opt_start_seq`, `opt_start_time`, `ack_wait`, `max_deliver`,
+`filter_subject`, `deliver_subject`, `deliver_group`, `max_ack_pending`,
+`max_waiting`, `pause_until` (`:140`) and `priority_timeout` (`:147`), the array
+members `backoff`, `filter_subjects` and `priority_groups` (`:127`, `:129`,
+`:142`), the pull batch bound `max_batch` (`:132`), the always-written boolean
+`flow_control` (`:135`) and `idle_heartbeat` (`:137`).
 
-`ConsumerConfig.ofJson?` (`:297`) requires no member. The policies default to
-`none`, `all` and `instant`; an absent `Option` member is `none`; and the six
-numeric limits — `max_deliver`, `ack_wait`, `max_ack_pending`, `max_waiting`,
-`max_batch` and `idle_heartbeat` — decode a present zero as `none` as well,
-leaving the server's contextual default in place. `backoff` and `filter_subjects`
-default to empty and refuse a present `null`, wrong-typed array or wrong-typed
-element; `flow_control` defaults to `false`; a present `null` is a wrong-typed
-member rather than `none`. The two name members must agree when both are present
-(`checkNames`, `:280`). `toJson` (`:356`) omits every `none` member, which is the
-wire form of no override, omits empty `backoff`/`filter_subjects`, and always
-writes `flow_control` and the three policies. The policy `FromJson` instances
-(`:151-166`) accept the supported spellings including `flow_control` and
-`last_per_subject`, and refuse `undefined`; an unsupported spelling is a refusal.
+`ConsumerConfig.ofJson?` (`:330`) requires no member. The policies default to
+`none`, `all`, `instant` and `none` (`priority_policy`, written always); an
+absent `Option` member is `none`; and the seven numeric limits — `max_deliver`,
+`ack_wait`, `max_ack_pending`, `max_waiting`, `max_batch`, `idle_heartbeat` and
+`priority_timeout` — decode a present zero as `none` as well, leaving the server's
+contextual default in place (a `pinned_client` policy with no timeout normalizes
+on the server to two minutes, which a later info response reports).
+`pause_until` is an optional RFC 3339 string kept as sent. `backoff`,
+`filter_subjects` and `priority_groups` default to empty and refuse a present
+`null`, wrong-typed array or wrong-typed element; `flow_control` defaults to
+`false`; a present `null` is a wrong-typed member rather than `none`. The two
+name members must agree when both are present (`checkNames`, `:313`). `toJson`
+(`:397`) omits every `none` member, which is the wire form of no override, omits
+empty `backoff`/`filter_subjects`/`priority_groups`, and always writes
+`flow_control` and the four policies. The policy `FromJson` instances
+(`:174-200`) accept the supported spellings including `flow_control`,
+`last_per_subject` and the four priority policies, and refuse `undefined`; an
+unsupported spelling is a refusal. The broker validates priority-group context
+(a non-`none` policy needs a group and no `deliver_subject`, `none` refuses
+groups and a positive timeout, and group names follow the server's alphabet and
+length rule); those rules surface as API errors rather than being repeated in
+the decoder.
 A queue group's cumulative acknowledgement crosses its members: the server
 settles every pending delivery at or below the acknowledgement's consumer
 sequence across the whole group, so one member's acknowledgement can settle a
@@ -839,42 +868,47 @@ error first and strict success, type and `purged` members.
 Every subject and request builder takes an optional trailing `ApiPrefix`
 (default `$JS.API`), so the subjects here are the default routes. Under that
 default the subjects are `$JS.API.CONSUMER.CREATE.{stream}.{consumer}`, `.INFO`,
-`.DELETE` and `.PAUSE` (`:88-106`), and both final tokens must be `Nats.isToken`
-(`subject?`, `:78`); `CONSUMER.LIST.{stream}` and `.NAMES.{stream}` (`:124`,
-`:130`) address only the stream. `CreateRequest.make?` (`:183`) refuses a body
+`.DELETE` and `.PAUSE` (`:92-110`), and both final tokens must be `Nats.isToken`
+(`subject?`, `:82`); `CONSUMER.LIST.{stream}` and `.NAMES.{stream}` (`:128`,
+`:134`) address only the stream. `CreateRequest.make?` (`:187`) refuses a body
 whose `stream_name` differs from the subject's stream, and a configuration whose
-`name` or `durable_name` names another consumer; the body (`:196`) is exactly
+`name` or `durable_name` names another consumer; the body (`:200`) is exactly
 `{stream_name, config, action:"create"}`, carrying the widened `ConsumerConfig`.
 The info and delete bodies are the empty object, and `ConsumerInfo` decodes the
-same configuration through the shared decoder. `InfoRequest.make?` (`:215`) takes
-the optional trailing prefix and its `body` (`:221`) is empty.
-`PauseRequest.make?` (`:323`) builds one
-`$JS.API.CONSUMER.PAUSE.{stream}.{consumer}` request and its `body` (`:331`)
+same configuration through the shared decoder. `InfoRequest.make?` (`:219`) takes
+the optional trailing prefix and its `body` (`:225`) is empty.
+`PauseRequest.make?` (`:327`) builds one
+`$JS.API.CONSUMER.PAUSE.{stream}.{consumer}` request and its `body` (`:335`)
 writes `{"pause_until": <RFC 3339 text>}` when present and `{}` when absent (the
 resume request).
 
-`ListRequest` (`:235`) and `NamesRequest` (`:260`) carry an optional paging
-`offset`, omitted when absent; `make?` (`:247`, `:272`) builds the stream-addressed
-subject and `body` (`:253`, `:278`) emits the present offset. `ListResult` (`:673`)
-decodes a `consumer_list_response` into `ConsumerListResponse` (`:551`), each entry
+`ListRequest` (`:239`) and `NamesRequest` (`:264`) carry an optional paging
+`offset`, omitted when absent; `make?` (`:251`, `:276`) builds the stream-addressed
+subject and `body` (`:257`, `:282`) emits the present offset. `ListResult` (`:734`)
+decodes a `consumer_list_response` into `ConsumerListResponse` (`:612`), each entry
 a `ConsumerInfo`, with the page's `total`, `offset` and `limit`; `NamesResult`
-(`:714`) decodes a `consumer_names_response` into `ConsumerNamesResponse` (`:564`),
+(`:775`) decodes a `consumer_names_response` into `ConsumerNamesResponse` (`:625`),
 whose `consumers` are names.
 
-`SequenceInfo` (`:449`) is `consumer_seq`, `stream_seq` and an optional
-`last_active`. `ConsumerInfo` (`:478`) is the consumer description both create and
-info return: `stream_name`, `name`, `created`, `config`, `delivered`, `ack_floor`,
-`num_ack_pending`, `num_redelivered`, `num_waiting`, `num_pending` and `ts`, plus
-optional `paused : Bool` (`:503`, absent as `false`) and `pause_remaining : Option
-Nat` (`:507`, absent as `none`, present values decoded strictly); the
-configuration's own `pause_until` member stays unmodeled. The response decoders use
-the same envelope rule as the stream ones — string `type`, error first, then the
+`SequenceInfo` (`:465`) is `consumer_seq`, `stream_seq` and an optional
+`last_active`. `PriorityGroupState` (`:498`) is one reported priority-group entry:
+a required `group : String` (`:500`), optional `pinned_client_id : Option String`
+(`:502`) and optional `pinned_ts : Option String` (`:504`), decoded strictly by
+`ofJson?` (`:513`) with an absent member as `none` and a `null` or wrong-typed
+present member refused. `ConsumerInfo` (`:530`) is the consumer description both
+create and info return: `stream_name`, `name`, `created`, `config`, `delivered`,
+`ack_floor`, `num_ack_pending`, `num_redelivered`, `num_waiting`, `num_pending`
+and `ts`, plus optional `paused : Bool` (`:555`, absent as `false`),
+`pause_remaining : Option Nat` (`:559`, absent as `none`, present values decoded
+strictly) and `priority_groups : Array PriorityGroupState` (`:563`, absent as
+empty and present entries decoded strictly). The response decoders use the same
+envelope rule as the stream ones — string `type`, error first, then the
 operation's literal `consumer_create_response`, `consumer_info_response`,
 `consumer_list_response`, `consumer_names_response`, `consumer_delete_response` or
-`consumer_pause_response` (`envelope`, `:588`) — and a delete response (`:576`)
-carries `success`. `PauseResponse` (`:790`) carries `paused`, `pause_until` and
-optional `pause_remaining` nanoseconds; `PauseResult` (`:800`) decodes the
-`io.nats.jetstream.api.v1.consumer_pause_response` type with `ofJson?` (`:819`),
+`consumer_pause_response` (`envelope`, `:649`) — and a delete response (`:637`)
+carries `success`. `PauseResponse` (`:851`) carries `paused`, `pause_until` and
+optional `pause_remaining` nanoseconds; `PauseResult` (`:861`) decodes the
+`io.nats.jetstream.api.v1.consumer_pause_response` type with `ofJson?` (`:880`),
 error first and strict paused/timestamp/remaining members.
 
 ### `Nats.JetStream.Api.Msg` — the stream-message delete exchange
@@ -1115,14 +1149,15 @@ the stream members a bucket decides (`BucketStreamConfig`, `:74`; `streamName`,
 `:159`; `streamConfig`, `:170`). `BucketInfo` (`:108`) carries the
 filtered per-subject counts, and `BucketStatus` (`:122`) with
 `BucketInfo.status` (`:147`) projects messages, bytes, the configured history
-depth (preserving `-1`), last sequence and those counts. `Kv.Operation` (`:142`)
-is `DEL` or `PURGE`, `Mutation` (`:162`) is a create, update, delete or purge,
-and `Mutation.subject?` (`:211`) and `Mutation.headers` (`:224`) name the
+depth (preserving `-1`), last sequence and those counts. `Kv.Operation` (`:101`)
+is `DEL` or `PURGE`, `Mutation` (`:121`) is a create, update, delete or purge,
+and `Mutation.subject?` (`:170`) and `Mutation.headers` (`:183`) name the
 publish: a create or update carries `Nats-Expected-Last-Subject-Sequence`, a
 delete carries `KV-Operation: DEL`, and a purge carries `KV-Operation: PURGE`
-with `Nats-Rollup: sub`. The `Nats-TTL` header is encoded by `ttlWire?` (`:95`)
-with a one-second minimum, and `Mutation.headersWith?` (`:243`) adds it beside
-the expected-sequence header while refusing it on a marker. `Kv.Purge`
+with `Nats-Rollup: sub`. The `Nats-TTL` header is encoded by the shared
+`Nats.JetStream.Ttl` module (`Nats/JetStream/Ttl.lean:29,33,43,62`), and
+`Mutation.headersWith?` (`:202`) adds it beside the expected-sequence header
+while refusing it on a marker. `Kv.Purge`
 (`Nats/JetStream/Kv/Purge.lean`) models the bucket purge: `BucketPurgeRequest`
 (`:61`) with `make?` (`:78`, taking an optional trailing `ApiPrefix`) and the
 `{"filter":"$KV.<bucket>.>"}` body (`:87`),
@@ -1130,34 +1165,34 @@ and `BucketPurgeResult` (`:98`) with `ofJsonString?` (`:169`) for the success,
 `success:false`, error and malformed outcomes.
 
 `Kv.Client` is the transport-neutral client. `Exchange`
-(`Nats/JetStream/Kv/Client.lean:131`) is one bounded request/reply, `Host`
-(`:149`) supplies `request` and `pullBatch`, and `Client` (`:173`) holds a host,
-the deadline its requests carry and `apiPrefix : ApiPrefix := .default` (`:179`).
+(`Nats/JetStream/Kv/Client.lean:132`) is one bounded request/reply, `Host`
+(`:150`) supplies `request` and `pullBatch`, and `Client` (`:174`) holds a host,
+the deadline its requests carry and `apiPrefix : ApiPrefix := .default` (`:180`).
 Every API request subject derives from `client.apiPrefix` (`$JS.API` by default,
 or a configured domain or remapped prefix), while the KV data publishes stay
 `$KV.<bucket>...`. One typed error type per operation keeps the
-client's own outcome apart from the transport's message — `CreateError` (`:186`),
-`MutationError` (`:200`), `GetError` (`:237`) with `Missing` (`:229`),
-`ConsumerError` (`:261`), `NextError` (`:284`), `HistoryError` (`:309`),
-`KeysError` (`:333`), `BucketInfoError` (`:354`), `UpdateBucketError` (`:395`)
-and `DeleteBucketError` (`:416`), with `PurgeBucketError` (`:437`) for a bucket
-purge and `UpdateSettings` (`:373`). `createBucket` (`:570`), `put` (`:653`),
-`createIfAbsent` (`:674`), `compareAndUpdate` (`:692`), `delete` (`:707`),
-`purge` (`:722`), `get` (`:779`), `keyExists` (`:815`) and `purgeBucket`
-(`:1212`) are request/reply exchanges or publishes; the mutations take an
-optional `ttlNs`. `bucketInfo` (`:1061`) reads the stream with filtered,
+client's own outcome apart from the transport's message — `CreateError` (`:187`),
+`MutationError` (`:201`), `GetError` (`:238`) with `Missing` (`:230`),
+`ConsumerError` (`:262`), `NextError` (`:285`), `HistoryError` (`:310`),
+`KeysError` (`:334`), `BucketInfoError` (`:355`), `UpdateBucketError` (`:396`)
+and `DeleteBucketError` (`:417`), with `PurgeBucketError` (`:438`) for a bucket
+purge and `UpdateSettings` (`:374`). `createBucket` (`:571`), `put` (`:655`),
+`createIfAbsent` (`:676`), `compareAndUpdate` (`:694`), `delete` (`:709`),
+`purge` (`:724`), `get` (`:781`), `keyExists` (`:817`) and `purgeBucket`
+(`:1214`) are request/reply exchanges or publishes; the mutations take an
+optional `ttlNs`. `bucketInfo` (`:1063`) reads the stream with filtered,
 offset-paged `STREAM.INFO` requests and collects the per-subject counts,
-`bucketStatus` (`:1084`) projects that result through `BucketInfo.status`,
-`updateBucket` (`:1113`) reads the current configuration and resubmits it with
+`bucketStatus` (`:1086`) projects that result through `BucketInfo.status`,
+`updateBucket` (`:1115`) reads the current configuration and resubmits it with
 only the requested history, max age and storage replaced, and `deleteBucket`
-(`:1167`) removes the stream and its consumers. `history` (`:1499`) reads a
+(`:1169`) removes the stream and its consumers. `history` (`:1501`) reads a
 key's revisions through a caller-named ephemeral pull consumer, one no-wait
-single-message pull per revision; `keys` (`:1623`) and `keyRevisions` (`:1643`)
+single-message pull per revision; `keys` (`:1625`) and `keyRevisions` (`:1645`)
 share the bounded bucket read, and the latter folds the pure `KeyState` into
 each live key's latest put sequence (a key delete leaves a marker that reads
 `Missing.deleted`, a key purge leaves a rolled-up `PURGE` marker, and a bucket
 purge removes every message and marker so keys read as never written);
-`watch` (`:1663`), `watchNext` (`:1687`) and `stopWatch` (`:1701`) create,
+`watch` (`:1665`), `watchNext` (`:1689`) and `stopWatch` (`:1703`) create,
 advance and stop a watch whose `Target` is a key, a pattern or the bucket.
 `Kv.Watch` is the pure model those deliveries are classified into: `Target`
 (`Nats/JetStream/Kv/Watch.lean:45`) with `filter?` (`:65`), `Kind` is put,
@@ -1290,7 +1325,8 @@ update or delete, and no request passthrough.
 
 The closed operation set is eighteen operations. Streams: `createStream` (`:193`)
 sends the complete `StreamConfig` — including the modeled mirror and sources,
-republish, direct-access flags, metadata, placement and compression — and returns
+republish, subject transforms, direct-access flags, metadata, placement and
+compression — and returns
 `StreamCreateResponse` with its `did_create`; `infoStream` (`:209`) takes the
 optional `StreamInfoRequest` and returns `StreamInfoResponse`; `updateStream`
 (`:234`) resubmits the complete configuration and returns the applied
@@ -1303,7 +1339,8 @@ Consumers: `createConsumer` (`:403`) sends one
 `$JS.API.CONSUMER.CREATE.{stream}.{consumer}` request (the default prefix; every
 operation passes `client.apiPrefix` so a configured prefix moves the route) and
 returns `ConsumerInfo`; `infoConsumer` (`:419`) returns the same structured
-description, including `paused`/`pause_remaining`; `pauseConsumer` (`:460`) sends
+description, including `paused`/`pause_remaining` and typed `priority_groups`;
+`pauseConsumer` (`:460`) sends
 `{"pause_until": pauseUntil}` and `resumeConsumer` (`:475`) sends `{}` on
 `$JS.API.CONSUMER.PAUSE.{stream}.{consumer}`, both returning `PauseResponse`;
 `deleteConsumer` (`:485`) returns `ConsumerDeleteResponse`; `listConsumers`
@@ -1367,18 +1404,23 @@ message or accepted a settlement.
 ### `Nats.JetStream.Submit` — publish acknowledgement and submit state
 
 `Nats/JetStream/Submit.lean` is the pure classification, correlation and retry
-state for publish acknowledgements and application results. `Receipt` (`:73`)
+state for publish acknowledgements and application results. `Receipt` (`:97`)
 classifies a decoded `PubAckResult` as stored, duplicate or refused, keeping the
-stream and sequence; `publishOutcomeOfResult?` (`:143`) turns a bounded request's
-settled result into the typed `PublishOutcome`. `messageIdHeaders` (`:56`) writes the
-`Nats-Msg-Id` field, `messageIdOf` (`:62`) reads it, and `Attempt.retry` (`:196`) keeps a
-submission's message id while changing only its inbox, so a retry is the identity
-the stream's duplicate window deduplicates on. `Attempt.step` (`:266`) settles a
-bounded publish attempt from one event, and `Route` (`:296`) keeps the application
+stream and sequence; `publishOutcomeOfResult?` (`:167`) turns a bounded request's
+settled result into the typed `PublishOutcome`. `messageIdHeaders` (`:66`) writes
+the `Nats-Msg-Id` field, `publishHeaders?` (`:76`) writes it first and appends
+the `Nats-TTL` field from the shared `Nats.JetStream.Ttl` encoder when a TTL is
+given, `messageIdOf` (`:86`) reads the message id, and `Attempt.retry` (`:224`)
+keeps a submission — its message id and any TTL — while changing only its inbox,
+so a retry is the identity the stream's duplicate window deduplicates on.
+`Submission` (`:179`) carries the optional `ttlNs` (`:189`) and `headers?`
+(`:197`) builds its header block or refuses a sub-second TTL before any publish.
+`Attempt.step` (`:294`) settles a
+bounded publish attempt from one event, and `Route` (`:324`) keeps the application
 inbox and the two settlements apart: an acknowledgement never settles the
 application outcome and an application result never settles the acknowledgement;
-`Route.step` (`:333`) and
-`Route.result?` (`:371`) compose them into the joined `SubmitResult`. `Window`
+`Route.step` (`:361`) and
+`Route.result?` (`:399`) compose them into the joined `SubmitResult`. `Window`
 folds acknowledgements into the store count a caller can inspect.
 
 **Left to other layers.** This model has no theorem: its classification,
@@ -1896,7 +1938,7 @@ parser and error path: name/SemVer/prefix/queue-group validation and refusal
 order, default and configured `queue_group` encoding, `parseServiceError`
 positive and negative controls, `formatErrorHeaders`/`serviceErrorResponse`/
 `errorResponse` binding, and error-tolerant counters at handler return including
-the `respondWithPublish` path — inside the ten-group, 657-check `nats-test`
+the `respondWithPublish` path — inside the ten-group, 664-check `nats-test`
 tally. The LeanIn package's `service` checks exercise its own service routes
 over that model against a broker or a loopback peer (see
 [boundaries](boundaries.md)).
@@ -2070,12 +2112,12 @@ check passed.
 | `NatsTest/Client/Request.lean` | 8 | `:233` | the opening `SUB`/`PUB`, the header-bearing opening's `SUB`-then-`HPUB` order, matching answer and timeout, late response and timeout, 503, close settlements |
 | `NatsTest/Client/Session.lean` | 24 | `:923` | invalid commands, typed handshake refusals, malformed and fatal frames, reports and drops, drain and deadline, caller close, dequeue, blocked-arrival drops, header-bearing publish and request, a header answer settling on the request inbox, an aliased answer settling its own request, queued and settled messages keeping their frames |
 | `NatsTest/Recovery.lean` | 28 | `:194` | an established loss under the defaults, `allowReconnect := false` and a drain's precedence; attempt accounting through the default sixtieth and a negative budget; a retry-eligible failed start with and without `retryOnFailedConnect`; the plaintext and TLS jitter bounds, the wait and deadline; the pending-writer threshold at, below and above; and the replay plan's subscription-first order with each absent step omitted |
-| `NatsTest/JetStream/StreamConfig.lean` | 20 | `:657` | literal server-shaped stream JSON, omitted and zero-sentinel defaults, the mirror/source subjects rule beside an ordinary-stream control, nested mirror/sources/republish/placement round trips, metadata, direct-access flags and compression, policy spellings including `CompressionPolicy` and refusals, canonical re-encoding |
-| `NatsTest/JetStream/ConsumerConfig.lean` | 15 | `:520` | literal consumer JSON, canonical re-encoding, policy defaults and spellings including `flow_control` and `last_per_subject`, zero sentinels, push versus pull names, the name relation, the backoff/filter-subjects/max-batch/flow-control/idle-heartbeat members, and refusals including `undefined` |
+| `NatsTest/JetStream/StreamConfig.lean` | 21 | `:841` | literal server-shaped stream JSON, omitted and zero-sentinel defaults, the mirror/source subjects rule beside an ordinary-stream control, nested mirror/sources/republish/subject-transform/placement round trips, metadata, direct-access flags and compression, policy spellings including `CompressionPolicy` and refusals, canonical re-encoding |
+| `NatsTest/JetStream/ConsumerConfig.lean` | 19 | `:689` | literal consumer JSON, canonical re-encoding, policy defaults and spellings including `flow_control`, `last_per_subject` and the four priority policies, zero sentinels, push versus pull names, the name relation, the backoff/filter-subjects/max-batch/flow-control/idle-heartbeat members, `pause_until`, `priority_groups`, `priority_policy` and `priority_timeout`, and refusals including `undefined` |
 | `NatsTest/JetStream/ApiPrefix.lean` | 19 | `:588` | default/domain/custom prefix validation and refusal messages paired with exact accepted prefixes, leaf subject and request builders (`Stream`, `Consumer`, `Msg`, `Direct`, `Get`, `Account`, `Kv.Purge`) over default/domain/custom prefixes with exact subjects and unchanged bodies, default preservation, and configured-name/configuration refusals |
 | `NatsTest/JetStream/Ack.lean` | 14 | `:240` | v1/v2 acknowledgement subjects and their refusals, exact body bytes, `PubAck` field binding and the `UInt16` boundary |
-| `NatsTest/JetStream/StreamApi.lean` | 23 | `:733` | stream administration subjects, request bodies and name refusals, expanded-config create/update bodies and info decode, typed success and error responses, `did_create`, the purge subject, request bodies and the `seq`+`keep` refusal, and the purge response decode |
-| `NatsTest/JetStream/ConsumerApi.lean` | 16 | `:703` | consumer administration subjects and their refusals, the exact create body, typed success and error responses, the pause subject/request bodies, the pause response decode, and `ConsumerInfo` pause fields present and absent |
+| `NatsTest/JetStream/StreamApi.lean` | 23 | `:743` | stream administration subjects, request bodies and name refusals, expanded-config create/update bodies and info decode, typed success and error responses, `did_create`, the purge subject, request bodies and the `seq`+`keep` refusal, and the purge response decode |
+| `NatsTest/JetStream/ConsumerApi.lean` | 17 | `:772` | consumer administration subjects and their refusals, the exact create body, typed success and error responses, the pause subject/request bodies, the pause response decode, and `ConsumerInfo` pause and typed `priority_groups` fields present and absent |
 | `NatsTest/JetStream/Consumer.lean` | 12 | `:195` | scripted ack-pending transitions under each policy including `flow_control` settling like `all`, redelivery refresh, well-formedness of the scripted states |
 | `NatsTest/JetStream/Fetch.lean` | 13 | `:325` | the request's encoded member set with absent optionals omitted, a literal server-shaped decode, tolerated unknown members, wrong-typed and malformed refusals with same-input acceptances, the batch floor on both the decoder and the encoder, status classification with an unknown code kept, the heartbeat's nonterminal decision, a statusless delivery, and the batch shape |
 | `NatsTest/JetStream/FetchReceive.lean` | 7 | `:161` | arrival order across a batch, an over-count delivery dropped, the idle heartbeat's inertness, a terminal status recorded with later deliveries not retained, a status header recorded instead of a message, the tight bound at batch one, and the list-valued batch view |
@@ -2084,26 +2126,26 @@ check passed.
 | `NatsTest/JetStream/Account.lean` | 8 | `:433` | the `$JS.API.INFO` subject and empty `{}` request body, literal 2.15.3 responses with `-1` limits and optional domain/inflight, required-member and wrong-type refusals paired with valid decodes, error-first envelopes, success type and malformed refusals |
 | `NatsTest/JetStream/Admin.lean` | 28 | `:1619` | deterministic fake-`Host` checks for every new client operation: exact subjects and bodies for message get/delete, purge, account info/limits and pause/resume, selector and name refusals before any exchange, `notDeleted` on `success: false`, `apiError` retaining the whole error, `malformed`/`request`/`transport` separation, `infoConsumer`'s extended structured view, and every operation's exact configured `$JS.X.API` route with byte-identical default `$JS.API` subjects, payloads and deadlines, plus the omitted-`apiPrefix` default |
 | `NatsTest/JetStream/Direct.lean` | 7 | `:441` | the direct-get subject, selector/body combinations and their refusals, a literal success response decode with optional metadata headers and retained headers, duplicate-key last-occurrence binding, malformed-message refusals, and the 404/408/204/other status outcomes |
-| `NatsTest/JetStream/Kv.lean` | 21 | `:1583` | the key grammar's refusals beside valid keys and the wildcard filter grammar, the bucket's stream mapping including `allow_msg_ttl`, the exact header block a create, update, delete and purge carries beside the `Nats-TTL` wire encoding and combination, the mutation's subject, the bucket-purge request, response decode and client outcomes, the bucket-status projection, the entry key reduction and key-state fold, the key-existence and key-revision mappings, and the configured-prefix client route set with unchanged `$KV` data subjects, payloads, headers, deadlines and pulls plus the omitted-`apiPrefix` default |
+| `NatsTest/JetStream/Kv.lean` | 21 | `:1584` | the key grammar's refusals beside valid keys and the wildcard filter grammar, the bucket's stream mapping including `allow_msg_ttl`, the exact header block a create, update, delete and purge carries beside the `Nats-TTL` encoding from the shared `Ttl` module and its combination, the mutation's subject, the bucket-purge request, response decode and client outcomes, the bucket-status projection, the entry key reduction and key-state fold, the key-existence and key-revision mappings, and the configured-prefix client route set with unchanged `$KV` data subjects, payloads, headers, deadlines and pulls plus the omitted-`apiPrefix` default |
 | `NatsTest/JetStream/Object.lean` | 15 | `:1146` | the metadata round trip and its encodings, the zero-time placeholder beside a nonzero in-memory value, omitted optionals, refusals paired with an accepted document, metadata and chunk subjects across the padding boundaries, the chunk boundary, an assembled-content digest over two chunks, and NIST's digest vectors; incremental SHA-256 over split shapes beside the one-shot digest with reordered/dropped-byte controls; streaming chunk framing sizes, reconstruction and buffer bound with wrong-size and missing-`finish` controls; upload chunk records, rejected out-of-order/oversized/empty chunks and derived metadata; resume selection by index and per-chunk digest with unknown/mispositioned/mismatched refusals; chunk-info validation accepting a valid listing and an empty object while refusing wrong count, subject, non-increasing sequences, indices and sizes; and the configured-prefix client routes and request payloads/deadlines with unchanged `$O` data subjects, payloads and headers, plus the omitted-`apiPrefix` default |
 | `NatsTest/JetStream/Delivery.lean` | 14 | `:320` | literal acknowledgement addresses and times: an acknowledgement, a term and max-deliver exhaustion each settle their delivery and attempt contiguous floor advancement; an earlier active pending delivery blocks the advance; a never-delivered numeric gap is skipped; a negative acknowledgement, a working acknowledgement and an ordinary expiry keep the delivery pending; and `flow_control` settles like `all` |
-| `NatsTest/JetStream/Submit.lean` | 6 | `:304` | publish-acknowledgement classification of stored, duplicate and refused receipts; an attempt settling only on its exact inbox; deadline, no-responders and close outcomes; retry identity and the duplicate-window store count; route correlation keeping the two settlements apart |
+| `NatsTest/JetStream/Submit.lean` | 7 | `:374` | publish-acknowledgement classification of stored, duplicate and refused receipts; an attempt settling only on its exact inbox; deadline, no-responders and close outcomes; retry identity keeping the TTL and the duplicate-window store count; ordered `Nats-Msg-Id`/`Nats-TTL` publish headers with sub-second refusals; route correlation keeping the two settlements apart |
 | `NatsTest/JetStream/RuntimePush.lean` | 14 | `:1751` | the push loop's scripted subscribe, flush, delivery, handler dispatch and settlement: settlement only after the handler returns, the time carried by negative and working decisions, term and no-address deliveries, a refused settlement, a raising handler's withdrawal, a redelivery while its handler runs, `.none` dispatch without settlement, the cumulative acknowledgement withheld behind an earlier unfinished delivery, `flow_control` settling like `all`, the grouped non-explicit and `.none`/cumulative finite-`maxAckPending` refusals before any transport call, and the bounded-window cumulative publication order |
 | `NatsTest/JetStream/RuntimeFlow.lean` | 11 | `:1325` | flow-control and idle-heartbeat replies, the control reply withheld until accepted work finishes, the deferred retry's ticket, the liveness stall, ordered mode's gap refusal, a reply batch not overlapped by a later one, and the `flow_control` acknowledgement policy withholding the reply |
 | `NatsTest/JetStream/RuntimePull.lean` | 19 | `:1287` | the bounded window's fill and free-capacity fetch, the window slot held through the settlement, deadline and transport-end draining, a raising handler's negative acknowledgement, a redelivery after a negative acknowledgement starting a fresh handler, and an in-flight redelivery republished on its refreshed subject |
 | `NatsTest/JetStream/Service.lean` | 16 | `:1011` | grouped explicit-ack push binding subscriptions and settlements, the no-group control, forwarding a `.working` outcome as one working settlement without a terminal ack or term, grouped non-explicit refusals, ungrouped `.none` dispatch and refusal, `.flowControl` and `.all` finite-`maxAckPending` refusals, ungrouped `.all` cumulative settlement, pull non-explicit refusal before fetch, `.working` exposure and withholding under `.all` and refusal under `.none`, and the delivery policy's explicit-binding validation before transport |
 | `NatsTest/Service.lean` | 22 | `:961` | exact and wildcard requests copying inbound headers into their pending entries, the handler callback receiving them, `completeWith` projecting the answer's response, no-answer completion, a response relation's positive and negative controls, wildcard fulfillment and completion preserving every typed response, the service error formatter binding exactly its two fields with no status line and no other field, name/SemVer/prefix/queue-group build validation and refusal order, default and configured `queue_group` encoding, `parseServiceError` positive and negative controls, `formatErrorHeaders`/`serviceErrorResponse`/`errorResponse` binding, and error-tolerant counters at handler return including the `respondWithPublish` path |
 
-657 checks are registered in total, 311 of them in the JetStream group's
+664 checks are registered in total, 318 of them in the JetStream group's
 twenty-two check modules (twenty-three imports including the compile-only
-`Umbrellas`) — 20 stream config, 15 consumer config, 19 API prefix, 14 acknowledgement, 23
-stream administration, 16 consumer administration, 12 consumer transitions, 13
+`Umbrellas`) — 21 stream config, 19 consumer config, 19 API prefix, 14 acknowledgement, 23
+stream administration, 17 consumer administration, 12 consumer transitions, 13
 pull request and status, 7 fetch receive, 6 message get, 7 stream message delete,
 8 account info, 28 administration client, 7 direct get, 21 KV, 15 object, 14
-delivery, 6 submit, 14 runtime push, 11 runtime flow, 19 runtime pull and 16
+delivery, 7 submit, 14 runtime push, 11 runtime flow, 19 runtime pull and 16
 service binding. The per-group entries in the table above are their registered
 counts: 31 wire, 32 `INFO`, 66 auth, 87 machine, 13 cluster, 65 client-model,
-28 recovery, 311 JetStream, 2 JWT handshake and 22 service, totaling 657 in ten
+28 recovery, 318 JetStream, 2 JWT handshake and 22 service, totaling 664 in ten
 groups, including the `NatsTest.Recovery` group's 28 checks. The live
 domain/prefix evidence is scoped to `nats-server` v2.15.3: the mapped-prefix
 case uses static explicit accounts only (no operator/JWT/resolver plane), a

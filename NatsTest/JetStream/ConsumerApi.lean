@@ -25,7 +25,9 @@
   says, wrong types and wrongly typed or missing members are refused, and a
   success control decodes in the same run.  The consumer info decode is also
   checked with its `paused` and `pause_remaining` members present, absent and
-  wrongly typed beside the existing structured fields.
+  wrongly typed beside the existing structured fields, and with its
+  `priority_groups` member absent, present as typed `PriorityGroupState`
+  entries and wrongly typed.
 
   The response decodes are driven by literal server-shaped JSON whose members
   all carry distinct values, including distinct `delivered` and `ack_floor`
@@ -346,20 +348,28 @@ private def infoJsonWith (tail : String) : String :=
   "{\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\"," ++
   infoMembersJson ++ tail ++ "}"
 
+/-- The typed priority-group state an info response reports: one pinned group
+and the wire members the server emits for it. -/
+private def infoPriorityGroupsJson : String :=
+  ",\"priority_groups\":[{\"group\":\"auditors\"," ++
+    "\"pinned_client_id\":\"client-9\"," ++
+    "\"pinned_ts\":\"2026-11-29T13:00:02Z\"}]"
+
 /-- A server-shaped info response reporting an unpaused consumer, a present
-`paused: false` member beside an absent `pause_remaining`, and a
-`priority_groups` member this layer does not model. -/
+`paused: false` member beside an absent `pause_remaining`, and a typed
+`priority_groups` array. -/
 private def infoResponseJson : String :=
-  infoJsonWith ",\"paused\":false,\"priority_groups\":[]"
+  infoJsonWith (",\"paused\":false" ++ infoPriorityGroupsJson)
 
 /-- A server-shaped info response reporting a paused consumer with a
 remaining duration beside the existing structured fields. -/
 private def infoPausedJson : String :=
-  infoJsonWith ",\"paused\":true,\"pause_remaining\":5000000000,\"priority_groups\":[]"
+  infoJsonWith (",\"paused\":true,\"pause_remaining\":5000000000" ++
+    infoPriorityGroupsJson)
 
 /-- A server-shaped info response that omits both pause members. -/
 private def infoUnpausedAbsentJson : String :=
-  infoJsonWith ",\"priority_groups\":[]"
+  infoJsonWith infoPriorityGroupsJson
 
 /-- The response `infoResponseJson` decodes to. -/
 private def infoExpected : InfoResult :=
@@ -377,7 +387,11 @@ private def infoExpected : InfoResult :=
       num_redelivered := 5
       num_waiting := 7
       num_pending := 11
-      ts := "2026-11-29T13:00:01.000000002Z" }
+      ts := "2026-11-29T13:00:01.000000002Z"
+      priority_groups :=
+        #[{ group := "auditors"
+            pinned_client_id := some "client-9"
+            pinned_ts := some "2026-11-29T13:00:02Z" }] }
 
 /-- An info response binds its stream and consumer names, creation time,
 configuration, delivery positions, counters and response time to their own
@@ -425,6 +439,61 @@ def infoPauseFields : IO Result :=
       string paused {stringPaused}, numeric paused {numericPaused}, \
       string remaining {stringRemaining}, negative remaining {negativeRemaining}, \
       bool remaining {boolRemaining}"
+
+/-- A consumer info response decodes `priority_groups` as typed group states:
+an absent member is empty, a present array decodes each entry's required
+`group` and optional pinned members (including the server's zero-time pin
+timestamp), and wrongly typed or missing members are refused while the same
+decoder accepts valid entries in the same run. -/
+def infoPriorityGroups : IO Result :=
+  let name :=
+    "a consumer info response decodes priority_groups as typed entries, defaults absent to empty and refuses malformed entries"
+  let absent := (InfoResult.ofJsonString? (infoJsonWith ",\"paused\":false")).toOption
+  let expectedAbsent : InfoResult :=
+    match infoExpected with
+    | .ok info => .ok { info with priority_groups := #[] }
+    | .error error => .error error
+  let groupJson :=
+    ",\"priority_groups\":[" ++
+      "{\"group\":\"g1\",\"pinned_ts\":\"0001-01-01T00:00:00Z\"}," ++
+      "{\"group\":\"g2\",\"pinned_client_id\":\"client-9\"," ++
+        "\"pinned_ts\":\"2026-11-29T13:00:02Z\"}," ++
+      "{\"group\":\"g3\"}]"
+  let groupsPresent := (InfoResult.ofJsonString? (infoJsonWith groupJson)).toOption
+  let expectedGroups : InfoResult :=
+    match infoExpected with
+    | .ok info =>
+      .ok { info with
+        priority_groups :=
+          #[{ group := "g1", pinned_ts := some "0001-01-01T00:00:00Z" },
+            { group := "g2", pinned_client_id := some "client-9",
+              pinned_ts := some "2026-11-29T13:00:02Z" },
+            { group := "g3" }] }
+    | .error error => .error error
+  let malformed : List String :=
+    [ ",\"priority_groups\":null"
+    , ",\"priority_groups\":\"g1\""
+    , ",\"priority_groups\":[\"g1\"]"
+    , ",\"priority_groups\":[null]"
+    , ",\"priority_groups\":[{}]"
+    , ",\"priority_groups\":[{\"group\":1}]"
+    , ",\"priority_groups\":[{\"group\":null}]"
+    , ",\"priority_groups\":[{\"group\":\"g1\",\"pinned_client_id\":1}]"
+    , ",\"priority_groups\":[{\"group\":\"g1\",\"pinned_client_id\":null}]"
+    , ",\"priority_groups\":[{\"group\":\"g1\",\"pinned_ts\":1}]"
+    , ",\"priority_groups\":[{\"group\":\"g1\",\"pinned_ts\":null}]" ]
+  let refused := malformed.all fun tail =>
+    (InfoResult.ofJsonString? (infoJsonWith tail)).toOption.isNone
+  let accepted :=
+    (InfoResult.ofJsonString? infoResponseJson).isOk &&
+      (InfoResult.ofJsonString? (infoJsonWith groupJson)).isOk
+  check name
+    (absent == some expectedAbsent &&
+      groupsPresent == some expectedGroups && refused && accepted)
+    s!"absent matches {absent == some expectedAbsent}, \
+      present matches {groupsPresent == some expectedGroups}, \
+      refused {malformed.map fun tail => (InfoResult.ofJsonString? (infoJsonWith tail)).toOption.isNone}, \
+      accepted {accepted}"
 
 /-- A server-shaped delete response reporting a deletion. -/
 private def deleteResponseJson : String :=
@@ -711,6 +780,7 @@ def run : IO (List Result) := do
   let createResult ← createResponse
   let infoResult ← infoResponse
   let infoPause ← infoPauseFields
+  let infoGroups ← infoPriorityGroups
   let deleteResult ← deleteResponse
   let pauseResult ← pauseResponse
   let pauseBad ← pauseErrorsAndMalformed
@@ -718,7 +788,7 @@ def run : IO (List Result) := do
   let error ← errorResponses
   let badInput ← malformed
   return [subject, subjectRefused, create, createRefused, info, delete,
-    pause, createResult, infoResult, infoPause, deleteResult, pauseResult,
-    pauseBad, otherType, error, badInput]
+    pause, createResult, infoResult, infoPause, infoGroups, deleteResult,
+    pauseResult, pauseBad, otherType, error, badInput]
 
 end NatsTest.JetStream.ConsumerApi
