@@ -49,6 +49,9 @@ structure ConnectionSpec where
   port : Nat := 4222
   /-- The credential `CONNECT` carries, when there is one. -/
   credential : Option Nats.Connection.Credential := none
+  /-- The signer that answers the greeting's nonce, needed when the credential
+  is a seeded JWT. -/
+  signer : Nats.Auth.Signer := Nats.Connection.noSigner
   /-- The account context the driver declares for system-only guards. -/
   context : Nats.Sys.Context := .unspecified
   /-- The token the core builds request and collect inboxes from. -/
@@ -102,6 +105,7 @@ def withClient (spec : ConnectionSpec)
         { host := spec.host
           port := port
           credential := spec.credential
+          signer := spec.signer
           inboxId := spec.inboxId
           connectTimeoutMs := spec.connectTimeoutMs } with
     | .error error => return .error error.message

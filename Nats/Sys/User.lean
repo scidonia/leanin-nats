@@ -6,9 +6,15 @@
   (`server/events.go`) and every account has a service import mapping
   `$SYS.REQ.USER.INFO` to `$SYS.REQ.USER.<account>.INFO`, so a system or
   non-system connection can ask `$SYS.REQ.USER.INFO` for its own user
-  information.  The handler (`userInfoReq`) answers from the request
-  connection's own identity and ignores the targeted subject's `<user>` token:
-  `$SYS.REQ.USER.<user>.INFO` is a valid subject form, not an impersonation.
+  information.  The handler (`userInfoReq`) answers from the
+  `Nats-Request-Info` header that the account service import injects, which
+  is why `$SYS.REQ.USER.INFO` reports the requesting connection's own user
+  and account.  A direct publish to `$SYS.REQ.USER.<user>.INFO` bypasses that
+  import: the system account's internal subscription answers it with a typed
+  `UserInfo` whose `user` and `account` are empty and whose optional members
+  are absent, while a non-system account has no interest in the wildcard
+  subject and gets no reply.  The targeted subject form is still a valid
+  publishable subject, not an impersonation.
   Both requests carry an empty body.
 
   The reply is a `ServerAPIResponse` envelope `{"server": ServerInfo, "data":
@@ -49,9 +55,11 @@ def userInfoSubject : String := "$SYS.REQ.USER.INFO"
 
 /-- The targeted subject form `$SYS.REQ.USER.<user>.INFO`.
 
-The server handler answers from the requesting connection's own request info
-and ignores the `<user>` token, so this builder only checks that the token is a
-single subject token; it does not claim to select another user. -/
+The builder only checks that the token is a single subject token.  In
+nats-server v2.15.3 a direct request on this form does not carry the
+service-import `Nats-Request-Info` header, so the system-account handler
+answers with an empty `user` and `account` and a non-system account has no
+interest; it never selects or impersonates the named user. -/
 def userInfoForSubject? (user : String) : Except String String := do
   let token ← requireToken "user" user
   pure s!"$SYS.REQ.USER.{token}.INFO"
@@ -263,10 +271,14 @@ def userInfo {transportError : Type} (client : Client transportError) :
 `$SYS.REQ.USER.<user>.INFO`.
 
 The user token is validated as one subject token before any exchange, checked
-through `userInfoForSubject?`; the server answers from the requesting
-connection's own request info and ignores the token, so this is not an
-impersonation.  The request body is empty and the helper is allowed from every
-account context. -/
+through `userInfoForSubject?`; the request body is empty and the helper is
+allowed from every account context.  The server's v2.15.3 handler only
+populates identity from the `Nats-Request-Info` header injected by the account
+service import, which a direct publish to this form bypasses: from the system
+account the reply is a typed `UserInfo` with empty `user` and `account` and no
+optional members, and from a non-system account the request has no responder.
+This helper therefore does not fetch the named user's identity; use
+`userInfo` for the requesting connection's own identity. -/
 def userInfoFor {transportError : Type} (client : Client transportError)
     (user : String) : IO (Except (Error transportError) UserInfo) := do
   match userInfoForSubject? user with

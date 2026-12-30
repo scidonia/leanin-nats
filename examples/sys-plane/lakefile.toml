@@ -16,6 +16,10 @@ path = "../.."
 name = "leanin-nats-transport"
 path = "../../packages/transport-leanin"
 
+[[require]]
+name = "leanin-nats-auth-nkey"
+path = "../../packages/auth-nkey"
+
 [[lean_lib]]
 name = "TransportBridge"
 
@@ -36,4 +40,16 @@ moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 [[lean_exe]]
 name = "sys-plane-sp6-contract"
 root = "SysPlaneSP6Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "sys-plane-sp7-contract"
+root = "SysPlaneSP7Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "sys-plane-sp8-contract"
+root = "SysPlaneSP8Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "sys-plane-sp9-contract"
+root = "SysPlaneSP9Contract"
 moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
