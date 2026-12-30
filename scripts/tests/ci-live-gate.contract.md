@@ -27,19 +27,19 @@ invokes:
 - `$root/examples/auth-nkey/.lake/build/bin/nats-auth-nkey-flow-contract`;
 - `$root/packages/auth/scripts/test.sh`;
 - `$root/examples/<name>/scripts/test.sh` for `auth-nkey`, `jetstream-echo`,
-  `jetstream-kv`, `jetstream-object`, `jetstream-admin`, `jetstream-service`,
-  `jetstream-queue`, `jetstream-push-window`, `service-micro`, and
-  `jetstream-dlq`.
+  `jetstream-kv`, `jetstream-object`, `jetstream-admin`, `sys-plane`,
+  `jetstream-service`, `jetstream-queue`, `jetstream-push-window`,
+  `service-micro`, and `jetstream-dlq`.
 
 Every directory `scripts/check.sh` changes into exists in the fixture root:
 `packages/transport-leanin`, `packages/auth`, `packages/auth-nkey`, and the
 `examples/*` directories for `auth-nkey`, `echo`, `jetstream-echo`,
-`jetstream-kv`, `jetstream-object`, `jetstream-admin`, `jetstream-service`,
-`jetstream-queue`, `jetstream-push-window`, `service-micro`, and
-`jetstream-dlq`. The system `timeout`, `grep`, `sed`, `date`, and `bash` remain
-on `PATH` after the fixture `bin` directory. `NATS_LEAN_SLOW`,
-`NATS_LEAN_LIVE_TIMEOUT`, and `NATS_LEAN_BROKER_READY_TIMEOUT` are unset for the
-runs.
+`jetstream-kv`, `jetstream-object`, `jetstream-admin`, `sys-plane`,
+`jetstream-service`, `jetstream-queue`, `jetstream-push-window`,
+`service-micro`, and `jetstream-dlq`. The system `timeout`, `grep`, `sed`,
+`date`, and `bash` remain on `PATH` after the fixture `bin` directory.
+`NATS_LEAN_SLOW`, `NATS_LEAN_LIVE_TIMEOUT`, and `NATS_LEAN_BROKER_READY_TIMEOUT`
+are unset for the runs.
 
 ### Mock shape
 
@@ -60,7 +60,7 @@ and `CI=true`.
 
 The `CI=true`, sandbox-unset run exits `0`; its captured output contains no line
 matching `(^|[[:space:]])skipped( in CI)?:`; and the parsed invocation ledger
-records exactly the expected live step set (81 records), binding each
+records exactly the expected live step set (94 records), binding each
 invocation name/path to its arguments:
 
 - the auth-nkey flow-contract binary
@@ -71,7 +71,8 @@ invocation name/path to its arguments:
 - `examples/jetstream-echo/scripts/test.sh` with no arguments, `JE2`, and `JE3`;
 - `examples/jetstream-kv/scripts/test.sh` with `KV1`–`KV14`;
 - `examples/jetstream-object/scripts/test.sh` with `JO1`–`JO14`;
-- `examples/jetstream-admin/scripts/test.sh` with `AD1`–`AD14`;
+- `examples/jetstream-admin/scripts/test.sh` with `AD1`–`AD22`;
+- `examples/sys-plane/scripts/test.sh` with `SP5`–`SP9`;
 - `examples/jetstream-service/scripts/test.sh` with `JS1`–`JS5` and `JSB3`–`JSB6`;
 - `examples/jetstream-queue/scripts/test.sh` with `JQ1`;
 - `examples/jetstream-push-window/scripts/test.sh` with `PW1` and `PW1-CAP`;
@@ -120,7 +121,10 @@ the parsed ledger observes 79 of 81 records, lacking both
 control assertions pass. Both failures are at the scenario's own `Then`, not at
 a setup error. The earlier red at `61cabaebc4486372886d20e070b668e7ece8f7f6`
 with 69 of 71 observed records (the same two missing records) remains a valid
-historical base observation recorded before the ADR32 merge existed.
+historical base observation recorded before the ADR32 merge existed. The current
+merged expectation is 94 records (AD15–AD22 and SP5–SP9 were added after that
+base); the 81-record observation above describes the historical `653d6ce` base
+only.
 
 ### Paths
 

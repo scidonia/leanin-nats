@@ -4,8 +4,8 @@
 # selectors, the auth-nkey pure, flow and live checks, and every example
 # package's build and live scenarios: echo; jetstream-echo (JE1–JE3); the
 # fourteen JetStream KV scenarios (KV1–KV14); the fourteen JetStream object
-# scenarios (JO1–JO14); the eighteen JetStream administration scenarios
-# (AD1–AD18); the JetStream service scenarios (JS1–JS5 and JSB3–JSB6; JSB1 and
+# scenarios (JO1–JO14); the twenty-two JetStream administration scenarios
+# (AD1–AD22); the JetStream service scenarios (JS1–JS5 and JSB3–JSB6; JSB1 and
 # JSB2 are focused non-gate selectors); the queue scenario (JQ1); the push-window
 # scenarios (PW1 and PW1-CAP); the service-micro scenarios (SM1–SM17); the
 # dead-letter scenarios (JDP1–JDP4), and the sys-plane example's scenarios (SP5–SP9).
