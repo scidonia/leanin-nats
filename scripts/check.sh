@@ -283,6 +283,8 @@ live "examples/jetstream-admin: multi-chunk stream snapshot and restore round tr
 
 live "examples/jetstream-admin: snapshot and restore typed errors for unknown streams, existing streams and corrupt or truncated chunk sources (AD20)" bash examples/jetstream-admin/scripts/test.sh AD20
 
+live "examples/jetstream-admin: domain-configured snapshot and restore API prefix, server-returned chunk subjects and default-prefix control (AD21)" bash examples/jetstream-admin/scripts/test.sh AD21
+
 step "examples/jetstream-service: build"
 (cd examples/jetstream-service && lake build)
 
