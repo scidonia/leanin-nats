@@ -274,8 +274,8 @@ the theorem state the property a reader had in mind.
 
 ## 2. What is checked
 
-664 checks are registered across ten groups and run by `nats-test`
-(`NatsTest/Main.lean:22-38`): 31 wire (`NatsTest/Wire.lean:303`), 32 `INFO`
+779 checks are registered across eleven groups and run by `nats-test`
+(`NatsTest/Main.lean:23-36`): 31 wire (`NatsTest/Wire.lean:303`), 32 `INFO`
 (`NatsTest/Info.lean:202`), 66 credentials (`NatsTest/Auth.lean:694`), 87 machine
 (`NatsTest/Connection.lean:1161`), 13 cluster (`NatsTest/Cluster.lean:157`),
 65 client-model checks
@@ -287,14 +287,16 @@ administration, 12 consumer transitions, 13 pull request and status, 7 fetch
 receive, 6 message get, 7 stream message delete, 8 account info, 28 administration
 client, 7 direct get, 21 KV, 15 object, 14 delivery, 7 submit, 14
 runtime push, 11 runtime flow, 19 runtime pull and 16 service binding — 2 JWT
-handshake checks (`NatsTest/JwtHandshake.lean:98`) and 22 service checks
-(`NatsTest/Service.lean:961`).
+handshake checks (`NatsTest/JwtHandshake.lean:98`), 22 service checks
+(`NatsTest/Service.lean:961`) and 115 system-plane checks
+(`NatsTest/Sys.lean:7-20`) — 23 shared, 44 server monitoring, 28 account
+monitoring and 20 control/claims/user.
 Each drives a public function with literal bytes, JSON or a scripted state and
 asserts on the exact value or the ordered effects; none opens a socket, reads a
 file or consults a wall clock, and the runtime checks use check-supplied operations,
 fakes and clocks rather than a broker. The per-group entries above are their
-registered counts, totaling 664 in ten groups, including the `NatsTest.Recovery`
-group's 28 checks.
+registered counts, totaling 779 in eleven groups, including the `NatsTest.Recovery`
+group's 28 checks and the system-plane group's 115.
 
 The service model now has its own group. `NatsTest/Service.lean` drives the pure
 `Nats.Service.Session` from the public side with literal header blocks and payloads:
@@ -312,6 +314,26 @@ positive and negative controls, `formatErrorHeaders`/`serviceErrorResponse`/
 the `respondWithPublish` path. Those are model checks, not transport observations;
 the LeanIn package's service driver observes its own service routes over the same
 core session models against a broker or a loopback peer.
+
+The system-plane layer has its own group. `NatsTest/Sys/Common.lean` (23 checks),
+`NatsTest/Sys/ServerMonitor.lean` (44), `NatsTest/Sys/AccountMonitor.lean` (28)
+and `NatsTest/Sys/ControlClaimsUser.lean` (20) drive the public `Nats.Sys`
+models, option writers, strict decoders, context guards, error taxonomy and
+request/broadcast operations over literal nats-server v2.15.3-shaped JSON and
+deterministic fake `Host` values. Its live evidence is the example
+`examples/sys-plane`: `scripts/test.sh` SP5–SP9 run five native drivers against
+loopback nats-server v2.15.3 brokers (four on the static system-account broker;
+SP8 on a generated operator + FULL directory resolver broker), recorded in
+`examples/sys-plane/tests/SP5`–`SP9`. The live-versus-pure coverage in
+`examples/sys-plane/README.md` states what is not claimed live: targeted
+`ROUTEZ`/`GATEWAYZ`/`LEAFZ` and nonzero-duration `PROFILEZ` server endpoints
+are pure-decode/option checks; an empty `Connz` whose Go nil slice marshals as
+`connections: null` is refused by the strict decoder, so `PING.CONNZ` is live
+only from the connected APP account; `CLAIMS.DELETE` is pure-only because the
+fixture mints no self-signed generic JWT, and lookup `none` requires a valid
+absent account public key; and a direct targeted `$SYS.REQ.USER.<user>.INFO`
+from the system account returns the observed v2.15.3 empty identity while a
+non-system account has no interest.
 
 Checking establishes a different thing from proving. A check covers the bytes it
 passes; a theorem covers every input its statement quantifies over. The two are kept
@@ -481,7 +503,11 @@ The core library does not provide these, and no theorem is about them:
   `TransportLeanin.Config`; `Tls.startOn` and `Tls.readPrefaceOn` accept any
   `LeanIn.Net.Transport` handle, while `Tls.start`, `Tls.readPreface` and
   `Tls.readPrefaceUntil` stay `PinnedClient` wrappers. The package supplies the
-  carrier and adds no second protocol or service model. Its five service entry
+  carrier and adds no second protocol or service model. Its client handle's
+  bounded `Client.collect` (with `Connection.Internal.collect` forwarding to
+  the worker engine) publishes one request with a `COLLECT.<inboxId>.<counter>`
+  reply inbox and collects replies until the deadline or an empty-payload
+  terminator, withdrawing the inbox on every path. Its five service entry
   points — `Nats.Transport.LeanIn.Service.start`, `startWildcard`,
   `startMachine`, `startQueueGroup` and `startMachineQueueGroup` — take a
   `Service` handle created by `Connection.service` and register durable
@@ -615,7 +641,7 @@ The core library does not provide these, and no theorem is about them:
   (`packages/transport-leanin/tests/L8-client-cluster-failover.contract.md`,
   `cluster` selector over a two-node `nats-server` 2.15.3 cluster and controlled
   loopback peers, `tcp` only) are the boundary evidence; `scripts/check.sh:94`
-  builds the standalone cluster driver and `scripts/check.sh:383` runs its
+  builds the standalone cluster driver and `scripts/check.sh:396` runs its
   `cluster` selector in the slow block.
 - **Request/reply through a connection.** The `Nats.Connection` caller commands are
   exactly `publish`, `subscribe`, `unsubscribe`, `flush` and `close`
@@ -917,6 +943,19 @@ established loss and replays retained state through the shared
 is in the tree through the package's `Tls.Config` client identity pair and its
 loopback contracts, not beyond them)
 (`docs/architecture.md`, "Phases").
+- **A system-plane broker or operator implementation.** `Nats/Sys/` supplies
+  the transport-neutral client and typed models for nats-server v2.15.3's
+  system-account request/reply plane; it does not implement the server's
+  handlers, mint or sign a JWT, manage an operator, account or resolver store,
+  or subscribe to advisory events (`$SYS.ACCOUNT.*.CONNECT`/`DISCONNECT` or
+  similar). `CLAIMS.DELETE` accepts a caller-supplied signed generic JWT and
+  mints none; the example fixture generates operator and account material with
+  `nats auth` under a temporary directory and removes it. The SP5–SP9 live
+  scenarios and contract documents record the observed nats-server v2.15.3
+  behavior and the live/pure-only split, including the empty-`Connz`
+  `connections: null` refusal, the valid-absent-key lookup requirement and the
+  direct targeted user-info empty-identity behavior; no theorem covers the
+  system-plane modules.
 
 ## 5. What no theorem here says
 
@@ -1001,7 +1040,9 @@ model-to-runtime composition.
   it once while a build reports it twice. The
   check counts are the registered checks under `NatsTest/`: 31 wire, 32 `INFO`,
   66 credentials, 87 machine, 13 cluster, 65 client-model, 28 recovery, 318
-  JetStream, 2 JWT handshake and 22 service, totaling 664 across ten groups
+  JetStream, 2 JWT handshake, 22 service and 115 system-plane, totaling 779
+  across eleven groups (the 115 split 23 shared, 44 server monitoring, 28
+  account monitoring and 20 control/claims/user)
   (`nix develop -c lake build nats-test`, then `nix develop -c
   .lake/build/bin/nats-test` prints one line per check); the
   JetStream subtotal of 318 is the number the twenty-two run modules under

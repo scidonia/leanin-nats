@@ -11,23 +11,29 @@ Everything described here is pure data and functions, except a service handler's
 `Nats.JetStream.Service.run` (the binding over the push and pull loops),
 `Nats.JetStream.Service.Policy.run` (the dedupe store's `IO` behind a mutex),
 `Nats.Service.Micro.build` with its injectable `Clock`, the JetStream runtime's
-three `IO` loops, and the three JetStream clients' caller-supplied callbacks.
+three `IO` loops, the three JetStream clients' caller-supplied callbacks, and the
+`Nats.Sys` `Host` callbacks (one request exchange and one bounded collection).
 Neither the protocol, the cluster pool, the client model, the JetStream value and model modules,
-the policy `Model` and `Invariants`, nor the micro encoders name `IO`, read a
+the policy `Model` and `Invariants`, the `Nats.Sys` models, option writers and
+strict decoders, nor the micro encoders name `IO`, read a
 clock, spawn a thread, open a socket or touch a file (`Nats/Wire.lean:1-22`, `Nats/Auth.lean:1-35`,
 `Nats/Cluster.lean:1-16`, `Nats/Connection.lean:1-59`, `Nats/Headers.lean:1-29`, `Nats/Headers/Builder.lean:1-8`,
 `Nats/Client/Session.lean:1-78`, `Nats/Service/Session.lean:1-43`,
 `Nats/JetStream/Consumer.lean:1-29`, `Nats/JetStream/Delivery.lean:1-67`,
-`Nats/JetStream/Submit.lean:1-45`, `Nats/JetStream/Ttl.lean:1-19`). In the core,
+`Nats/JetStream/Submit.lean:1-45`, `Nats/JetStream/Ttl.lean:1-19`,
+`Nats/Sys/Common.lean:1-42`). In the core,
 `IO` appears in a handler's `respond` and `respondWithPublish` fields, in the
 transport-neutral responder runtime, `Nats/Service/Runtime.lean`, which is
 mapped below and is not in `Nats.lean`'s import graph, in the transport-neutral
-`Nats/JetStream/Runtime/Push.lean`, `Flow.lean` and `Pull.lean`, and in the
+`Nats/JetStream/Runtime/Push.lean`, `Flow.lean` and `Pull.lean`, in the
 `Host` and `Broker` callbacks the KV, object and administration clients are given,
-beside the object client's identifier for one put. The KV and administration
+in the `Nats.Sys` `Host` callbacks, beside the object client's identifier for
+one put. The KV and administration
 `Host`s perform bounded request/reply exchanges (the KV host also a bounded pull),
 and the object `Broker` seam is a request, a publish, an acknowledged `publishAck`
-and a bounded `pullBatch`.
+and a bounded `pullBatch`. The system-plane `Host` is a request exchange and a
+bounded collection (`Nats/Sys/Common.lean:585-598`); the LeanIn host lives in
+`examples/sys-plane/SysPlaneSupport.lean` and `TransportBridge.lean`.
 Other `IO` lives in the
 checks under `NatsTest/` and in the optional packages under `packages/`; the packages
 are outside this map's scope.
@@ -76,6 +82,7 @@ the earlier HTTP-client/H2 and W3/adapter surfaces and adds #260 server H2 start
 | [Nats/JetStream/Service/Policy.lean](../Nats/JetStream/Service/Policy.lean) | the explicit-acknowledgement delivery policy over a binding: bounded dedupe, bounded retry with a delay and dead-letter publication, with a pure log `Model` and a by-name `Invariants` | `Config` (`:124`), `Policy` (`:176`), `run` (`:312`); `Log.record_bounded` (`Nats/JetStream/Service/Policy/Invariants.lean:96`), `Log.record_lookup_self` (`:103`), `Log.record_lookup_other` (`:114`), registration (`:165-168`) |
 | [Nats/Service/Micro.lean](../Nats/Service/Micro.lean) | the ADR-32 micro discovery surface: a definition configuring the discovery prefix and queue group, an injectable clock, build validation returning typed `BuildError` values, the three discovery encoders and return-time endpoint counters, and the error-tolerant `build` | `Endpoint` (`:78`), `Definition` (`:93`), `Clock` (`:116`), `EndpointStats` (`:147`), `BuildError` (`:172`), `Micro` (`:205`), `encodePing` (`:262`), `encodeInfo` (`:284`), `encodeStats` (`:316`), `build` (`:660`) |
 | [Nats/JetStream/Invariants.lean](../Nats/JetStream/Invariants.lean) | the JetStream gate blocks | `#assert_core_axioms` (`:21-27`), six names in one block; the delivery theorem is also audited beside its model (`Nats/JetStream/Invariants/Delivery.lean:983-984`) |
+| [Nats/Sys/](../Nats/Sys/) | the system-account request/reply layer for nats-server v2.15.3: `Nats/Sys/Common.lean` (shared strict decoders, envelope classification, `Context` guard, typed `Error`, `Host`/`Client` request and bounded collection), `Nats/Sys/Server/Monitor.lean` (all fifteen server endpoint subjects, option writers, response decoders and broadcast/targeted helpers), `Nats/Sys/Account/Monitor.lean` (six account endpoints, `PING` subjects and helpers, `NSUBS`), `Nats/Sys/Server/Control.lean` (`KICK`/`LDM`/`RELOAD`), `Nats/Sys/Claims.lean` (`UPDATE`/`LIST`/`DELETE`/`PACK`, account `LOOKUP`/`UPDATE`), `Nats/Sys/User.lean` (`USER.INFO` and targeted form), and `Nats/Sys.lean` (umbrella imported by `Nats.lean:37`) | `ServerInfo` (`Nats/Sys/Common.lean:325`), `Client.broadcast` (`:879`), `ServerEndpoint` (`Nats/Sys/Server/Monitor.lean:148`), `serverTargetVarz` (`:2882`), `AccountEndpoint` (`Nats/Sys/Account/Monitor.lean:87`), `accountNsubs` (`:514`), `kick` (`Nats/Sys/Server/Control.lean:178`), `packClaims` (`Nats/Sys/Claims.lean:493`), `userInfo` (`Nats/Sys/User.lean:266`) |
 | [Nats/Service/Handler.lean](../Nats/Service/Handler.lean) | a subject-keyed handler, its contract, the proof-carrying typed answer its `IO` work returns, the service error header formatter, the typed service-error parser and the error response helpers | `Response` (`:58`), `formatErrorHeaders` (`:76`), `ServiceError` (`:85`), `ServiceErrorParseError` (`:99`), `parseServiceError` (`:159`), `serviceErrorResponse` (`:182`), `errorResponse` (`:188`), `Contract` (`:198`), `Answer` (`:212`), `Handler` (`:225`), `answer_satisfies_contract` (`:249`) |
 | [Nats/Service/Session.lean](../Nats/Service/Session.lean) | the responder session: pending entries, the total transition and the lifecycle | `Request` (`:66`), `Pending` (`:86`), `State` (`:128`), `step` (`:237`), `Session.publishes` (`:436`) |
 | [Nats/Service/Runtime.lean](../Nats/Service/Runtime.lean) | the transport-neutral responder runtime: the explicit transport operations and serving loops for a transport that supplies them (no package imports it) | `Ops` (`:87`), `answerOne` (`:168`), `serveOne` (`:231`), `Responder` (`:278`), `nextFault` (`:299`), `Responder.drain` (`:347`), `start` (`:433`) |
@@ -135,6 +142,15 @@ imports a transport.
 `Nats.lean`: no package currently imports it, so the root library carries
 no serving loop; a handler's `respond` and `respondWithPublish` fields are the only
 `IO` in its import graph.
+`Nats/Sys` is a separate transport-neutral layer imported by `Nats.lean:37`:
+its leaves import `Lean.Data.Json`, `Nats.Request`, `Nats.Headers`,
+`Nats.Subject`, `Nats.Auth` and `Nats.JetStream.Api.Error`, and import no
+transport or package; the `examples/sys-plane` host maps its callbacks onto the
+LeanIn transport, its `tests/` carry `SP1`–`SP9`, and its five live drivers run
+against loopback `nats-server` v2.15.3 brokers. The pure system-plane checks
+live in `NatsTest/Sys/` (23 shared, 44 server monitoring, 28 account monitoring
+and 20 control/claims/user in the `Sys` group of `nats-test`, inside the 779
+registered checks).
 `Nats/JetStream/Service.lean` composes the push and pull loops and is outside the
 root too; its `Policy` adds the dedupe store and deliberately does not import its
 `Invariants`, so the shipped path carries no proof dependency; and `Nats/Service/Micro`
@@ -333,13 +349,13 @@ refusal, JSB5 ungrouped push `.all` cumulative order and refusals, JSB6
 service-micro and dead-letter examples' builds and their twenty-four live steps
 (JQ1; PW1 and PW1-CAP; SM1–SM17; and JDP1–JDP4, selectors `duplicate`,
 `dead-letter`, `eviction` and `policy-boundary`) as separate steps
-(`scripts/check.sh:187-361`).
+(`scripts/check.sh:187-374`).
 The domain/prefix scenarios run against `nats-server` v2.15.3, pair observed
 configured subjects with same-run default-prefix controls, use static explicit
 accounts only for the mapped-prefix case, and claim no operator-plane account
 management or domain-token acknowledgement shape.
 The `leanin-nats-transport` contract drivers are listed explicitly: a partial selector
-list (full list: `scripts/check.sh:86-137,363-395`) — the plain tcp and ws
+list (full list: `scripts/check.sh:86-137,376-408`) — the plain tcp and ws
 channel and client selectors, the client `connection-handle` and `client-handle`
 selectors, the fetch run, the service `service`, `machine`, `drain`, `failure`
 and `service-handle` selectors, the dispatch `ar`, `ha`, `hc`, `hb`, `hw`, `hf`,
