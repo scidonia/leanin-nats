@@ -667,16 +667,22 @@ original eleven model modules, now `StreamConfig` (21), `ConsumerConfig` (19),
 message-delete model `Msg` (7), the account-info model `Account` (8), the
 administration client's fake-host checks `Admin` (28), the direct-get model
 `Direct` (7), `Delivery` (14), `Submit` (7), the three scripted runtime checks —
-`RuntimePush` (14), `RuntimeFlow` (11) and `RuntimePull` (19) — and the binding
-module `Service` (16). The service model's group drives the
+`RuntimePush` (14), `RuntimeFlow` (11) and `RuntimePull` (19) — the binding
+module `Service` (16), the snapshot/restore wire checks `SnapshotApi` (16) and
+the snapshot/restore client's fake-host checks `SnapshotClient` (21). The
+service model's group drives the
 pure transition with literal header
 blocks and payloads, and each audited service result also has a witness beside it.
-The KV, object and administration clients' LeanIn bridges are not among them:
+The KV, object, administration and snapshot/restore clients' LeanIn bridges are
+not among them:
 their exchanges are exercised by the example packages' contracts, which run
-against a broker or a caller-supplied fake, and the administration client's
+against a broker or a caller-supplied fake; the administration client's
 operation mappings are also checked over a deterministic fake `Host` in
-`Admin` (28); `ApiPrefix` and each client's configured-prefix check pin the
-prefix derivation over literal values and fake hosts.
+`Admin` (28), and the snapshot/restore client's request, acknowledgement,
+restore and bounded-receive paths are checked over a deterministic fake
+`Snapshot.Host` in `SnapshotClient` (21); `ApiPrefix` and each client's
+configured-prefix check pin the prefix derivation over literal values and fake
+hosts.
 The 664 and 318 figures are the registered check counts (`nix develop -c lake
 build nats-test`, then `nix develop -c .lake/build/bin/nats-test` prints one
 line per check), and the JetStream subtotal is the sum of that group's
