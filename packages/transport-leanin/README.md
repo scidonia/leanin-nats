@@ -178,8 +178,8 @@ byte routes keep their own chunk and suffix semantics.
 The WebSocket connection layer is `WebSocketLeanin` from `sc-http-lean`'s
 sibling `packages/websocket-leanin` package over `packages/transport-leanin`,
 all pinned by this package's Lake requirements at revision
-`e51a749c06958cfa45f1b640d670bad9dcec1b6e` (annotated tag object
-`4797719f7087b36223473b8bc3f15ea368e286a1`, the `v0.34.3` release commit) and
+`fa1034d25435b1f7f0cae1ead1d8fc0f149908b0` (annotated tag object
+`2b4cad14c54c363a599429e3ad9f8c34c8ca9c3c`, the `v0.36.0` release commit) and
 resolved in `lake-manifest.json`:
 
 - `http` from `https://github.com/scidonia/sc-http-lean.git` at that revision
@@ -190,9 +190,9 @@ resolved in `lake-manifest.json`:
   `packages/websocket-leanin`.
 
 The pin read-backs agree on that resolution: `flake.lock`'s `sc-http-lean`
-node carries `rev`/`original.rev` `e51a749c06958cfa45f1b640d670bad9dcec1b6e`
-with `narHash` `sha256-DUKaRIW7UBQyCzyPygL1xWczxQN1SiN6HTexwVjgV40=` and
-`lastModified` `1798480421`; the three Lake `require` lines and
+node carries `rev`/`original.rev` `fa1034d25435b1f7f0cae1ead1d8fc0f149908b0`
+with `narHash` `sha256-Tb9Czu7LKYEnuCSYSQvHR42IAsfdhQ7m2JH//vRpAnU=` and
+`lastModified` `1798588924`; the three Lake `require` lines and
 `lake-manifest.json` entries carry the same commit as `rev`/`inputRev` with
 their sub-directories, and all eleven `examples/*/lake-manifest.json` carry
 the same three inherited entries with the same `leanin`, `sc_tls` v0.9.0 and
@@ -256,13 +256,16 @@ delivery, the `Pinned.finally` teardown cleanup fix, readiness and lookahead,
 blocking-pool `Deque` FIFO, `Io.shutdown` join/finish semantics, eager fast
 paths and async lowering; the selector counts and gates remain preserved.
 
-sc-http-lean v0.34.3 is an additive API-only LeanIn v0.36.0 adoption (single
-commit `Adopt LeanIn v0.36.0`; only manifests/lakefiles/docs/bench contract
-shape changed; no public HTTP/client API change; no production source
-adaptation; sc_tls v0.9.0 unchanged), moves the pin for `http`,
+sc-http-lean v0.36.0 moves the pin for `http`,
 `«transport-leanin»` and `«websocket-leanin»` with the compile cone
-source-compatible and no nats-relevant API change; it adopts LeanIn v0.36.0,
-carries #251's end-to-end
+source-compatible and no nats-relevant API change, with no compatibility shim
+and no production source adaptation (sc_tls v0.9.0 unchanged); it carries the
+earlier HTTP-client/H2 and W3/adapter surfaces and adds #260's server H2
+start/complete telemetry and `HttpOtel.ServerH2StartAdapter`, #261's client
+`CallOptions`/parenting/lifecycle token/destination-role redaction, and #262's
+unified H1/h2c and TLS H1/H2 streaming-sink routes — opt-in/inert or
+client-facade surfaces not adopted here (no feature adoption). It carries
+#251's end-to-end
 HTTP/3 client benchmark (loopback-only), #252's explicit client protocol policy
 (auto negotiation never selects or probes H3; H3 is opt-in) and #254's
 `TransportQuic` congestion-write retry and congestion-refusal retry, carries
@@ -382,7 +385,7 @@ v0.9.0 adds `Tls.Server`, the server-mode record session (`AlpnPolicy` with
 `Tls` via `public import Tls.Server`), available and not adopted. This
 package's `Tls.lean` still drives `Tls.Session` for `tls://`, and
 `WebSocketLeanin`/`TransportLeanin` drives the same session for `wss://`.
-Available in sc-http-lean v0.34.3 and not adopted (deferred migrations): H2
+Available in sc-http-lean v0.36.0 and not adopted (deferred migrations): H2
 non-retaining client streaming (#240, `TransportLeanin` client streaming with
 `retainBody := false`), the adaptive HTTPS `.negotiate` ALPN backend (#241),
 server-side TLS (#238, `packages/http-server-leanin`), the H1 streaming-sink
@@ -1767,7 +1770,7 @@ directly required `sc_tls` v0.9.0 session and its `openssl` bridge for the
 verified direct `tls://` route; sc-http-lean's `WebSocketLeanin` over
 `TransportLeanin` (which drives the same `sc_tls` v0.9.0 session with the
 mapped `caFile`, `clientCertFile`/`clientKeyFile` and `tlsServerName` override
-for `wss://`) at pinned rev `e51a749c…` for the WebSocket dial, HTTP
+for `wss://`) at pinned rev `fa1034d2…` for the WebSocket dial, HTTP
 Upgrade, RFC 6455 framing and message reassembly, message/fragment bounds,
 ping/pong, close handshake and close-code parsing. OpenSSL makes the trust,
 chain and host-name decisions, and the contracts observe the refusals and the
@@ -1904,7 +1907,7 @@ source-level observation rather than an axiom audit.
 
 ## Limits
 
-- **Pinned `WebSocketLeanin` v0.34.3 interface constraints.** The pinned client
+- **Pinned `WebSocketLeanin` v0.36.0 interface constraints.** The pinned client
   supplies W1 write admission, close fencing and `Config.closeTimeout`, W2's
   canonical `Http.WebSocket.Session` core and W3's additive client surface; the
   adapter adopts one send mailbox per connection (`openMailbox`,
@@ -2077,5 +2080,5 @@ source-level observation rather than an axiom audit.
   `Connection.startOn` takes the worker executor and an optional greeting-clock
   override, with no fetch or recovery clock.
 - The WebSocket route has no claim beyond the pinned sc-http-lean revision
-  `e51a749c…`: the tests observe loopback brokers and controlled peers, not a
+  `fa1034d2…`: the tests observe loopback brokers and controlled peers, not a
   remote server, a proxy, a trust store or another `WebSocketLeanin` revision.
