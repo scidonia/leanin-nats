@@ -687,7 +687,10 @@ The core library does not provide these, and no theorem is about them:
   with `ConsumerInfo`'s optional `paused`/`pause_remaining` fields and typed
   `priority_groups` entries, `STREAM.MSG.DELETE`, and the
   `$JS.API.INFO` account-info exchange (2.15.3 has no `$JS.API.ACCOUNT.INFO` or
-  `$JS.API.ACCOUNT.LIMITS` subject) — the direct-get request subject,
+  `$JS.API.ACCOUNT.LIMITS` subject), the stream snapshot and restore exchanges —
+  `StreamSubject.snapshot?`/`restore?`, `SnapshotRequest`/`RestoreRequest`,
+  `SnapshotResult`/`RestoreResult` and `StreamState.empty`/`toJson` — the
+  direct-get request subject,
   selector/body and raw response decoder, the
   acknowledgement subject parser and acknowledgement bodies, the shared
   `Nats.JetStream.Ttl` encoder, the publish acknowledgement, the consumer's
@@ -701,24 +704,33 @@ The core library does not provide these, and no theorem is about them:
   resume-selection and chunk-info rules. The runtime modules `Runtime/Push.lean`,
   `Flow.lean` and `Pull.lean` are transport-neutral IO loops over caller-supplied
   operations; they name no concrete transport, and `Nats.lean` does not import
-  them. The three clients — `Kv.Client`, `Object.Client` and `Admin.Client` —
-  sequence an operation into caller-supplied callbacks and import no transport;
+  them. The four clients — `Kv.Client`, `Object.Client`, `Admin.Client` and
+  `Snapshot.Client` — sequence an operation into caller-supplied callbacks and
+  import no transport;
   the KV client covers the bucket lifecycle and status, per-entry TTL writes,
   wildcard pattern watches, bucket purge, key existence and key revisions beside
   enumeration and history; the object client's `Broker` seam is a request, a
   publish, an acknowledged `publishAck` and a bounded `pullBatch` (with its
-  streaming `Source`/`Sink` callbacks beside it), and the
+  streaming `Source`/`Sink` callbacks beside it); the
   administration client's `Host` is one bounded request/reply exchange per
   request, with a listing's pages
-  aggregated from the server-reported `offset + limit`; its operation subjects,
+  aggregated from the server-reported `offset + limit`, and its operation subjects,
   bodies, response mappings and error separation are checked in the group over a
-  deterministic fake `Host`, and its live outcomes are carried by the example
-  contracts. Each of the three clients carries `apiPrefix : ApiPrefix := .default`
+  deterministic fake `Host`, with its live outcomes carried by the example
+  contracts; and the snapshot/restore client's `Host` is a bounded request/reply
+  exchange, a publish and a subscribe returning a `Subscription` with a bounded
+  `nextWithin` and an `unsubscribe`, with its request, acknowledgement, restore,
+  bounded-receive, error-separation and exactly-once-release paths checked over a
+  deterministic fake `Snapshot.Host` and its live outcomes carried by AD19–AD21.
+  Each of the four clients carries `apiPrefix : ApiPrefix := .default`
   (the object client's `create` takes that trailing parameter), and the LeanIn
   `Client.Config` carries the same field for `Client.fetch`; configured prefixes
   change only JetStream API/fetch request subjects, while KV `$KV...`/object
-  `$O...` data subjects, payloads, headers and acknowledgement handling stay
-  unchanged. The runtime's checks drive scripted operations and fakes rather
+  `$O...` data subjects, payloads, headers, acknowledgement handling and
+  server-returned snapshot ack/restore-deliver subjects stay unchanged. The
+  snapshot/restore client and its example adapter add no change to
+  `packages/transport-leanin`: the bounded receive runs on the example bridge's
+  existing subscription runtime. The runtime's checks drive scripted operations and fakes rather
   than a broker, and no theorem establishes its IO completion or settlement;
   `Submit` has no theorem. No check in the group contacts a broker; the LeanIn
   package carries `Client.fetch`, `publishWithAck` and the submit adapter
@@ -758,14 +770,17 @@ The core library does not provide these, and no theorem is about them:
   fake-`Broker` cases — unsupported-response refusal and listed-prefix control;
   object resume over generic filtered `STREAM.INFO` and `STREAM.MSG.GET` since
   the observed server has no dedicated object-store resume endpoint), the
-  administration example's eighteen contracts (AD1–AD18: stream and consumer
+  administration example's twenty-one contracts (AD1–AD21: stream and consumer
   lifecycle, list and names, stream and consumer configuration breadth, direct
   get, message get and delete, stream purge by bounds and by subject filter,
   account info and limits, consumer pause/resume with structured consumer info,
   the consumer priority/pause configuration round trip AD15 with typed broker
   refusals, the typed priority-group info state AD16, the general-publish
-  `Nats-TTL` expiry, `max_age` and refusal observations AD17, and stream subject
-  transforms with live transformed storage AD18, the domain-configured round
+  `Nats-TTL` expiry, `max_age` and refusal observations AD17, stream subject
+  transforms with live transformed storage AD18, the multi-chunk snapshot and
+  restore round trip AD19, the typed snapshot/restore errors and subscription
+  release AD20, and the domain-configured snapshot/restore prefix with
+  verbatim server-returned chunk subjects AD21, the domain-configured round
   trip AD13 and the static explicit-accounts mapped/imported prefix AD14 — no
   operator-plane, JWT or resolver management is claimed), the service example's
   five command-line scenarios (JS1 push

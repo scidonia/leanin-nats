@@ -27,10 +27,12 @@ domain-configured; JO2 over a caller-supplied fake; JO12's three broker cases �
 missing-prefix refusal, stored-prefix-at-index-0 refusal with its index-1
 control, and the untouched-prefix control — and its two fake-`Broker` cases —
 unsupported-response refusal and listed-prefix control), the administration
-example's build and eighteen contracts (AD1–AD18, including the
+example's build and twenty-one contracts (AD1–AD21, including the
 domain-configured AD13, the static explicit-accounts mapped/imported prefix
-AD14, and the priority/pause configuration, priority-group info, general
-publish `Nats-TTL` and stream subject-transform scenarios AD15–AD18), the
+AD14, the priority/pause configuration, priority-group info, general publish
+`Nats-TTL` and stream subject-transform scenarios AD15–AD18, and the
+snapshot/restore round-trip, typed-error and domain-prefix scenarios AD19–AD21),
+the
 service example's build and nine live scenarios (JS1 push completion
 and acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4
 pull failure exit, JS5 domain-configured service setup and push/pull fetch
@@ -480,16 +482,23 @@ says which instrument produced it.
 - **JetStream API addressing.** `Nats.JetStream.ApiPrefix` is the checked API
   root (`default` `$JS.API`, `ofDomain?` `$JS.<domain>.API` for one subject
   token, `ofPrefix?` for any dotted-token root); `Admin.Client`, `Kv.Client`,
-  `Object.Client` (and `Object.Client.create`) and the LeanIn `Client.Config`
+  `Object.Client` (and `Object.Client.create`), `Snapshot.Client` and the LeanIn
+  `Client.Config`
   carry `apiPrefix : ApiPrefix := .default`, and every API subject builder takes
   an optional trailing `apiPrefix`. The LeanIn `Client.Config.apiPrefix` addresses
   `CONSUMER.MSG.NEXT` fetch requests while the application `subjectPrefix` stays
   application-only; KV `$KV...`/object `$O...` data subjects, payloads, headers
-  and acknowledgement parsing stay unchanged. Live domain/prefix evidence is
+  and acknowledgement parsing stay unchanged, and the snapshot/restore client's
+  server-returned `$JS.SNAPSHOT.ACK...` reply subjects and
+  `$JS.SNAPSHOT.RESTORE...` deliver subject are used verbatim rather than rebuilt
+  from the prefix. Live domain/prefix evidence is
   scoped to `nats-server` v2.15.3; the mapped-prefix scenario uses static
-  explicit accounts only (no operator-plane/JWT/resolver management), and
-  observed domain ACK replies parsed as the 9-token v1 form so no domain-token
-  ACK shape is claimed.
+  explicit accounts only (no operator-plane/JWT/resolver management), observed
+  domain `$JS.ACK` replies parsed as the 9-token v1 form so no domain-token
+  `$JS.ACK` shape is claimed, and AD21 observes the domain-configured snapshot
+  and restore requests on `$JS.AD21DOM.API.STREAM.SNAPSHOT.<stream>` and
+  `$JS.AD21DOM.API.STREAM.RESTORE.<stream>` mapped to `$JS.API.STREAM.*` with
+  unprefixed `$JS.SNAPSHOT.*` chunk subjects.
 - The core suite has 664 checks, including the 19 header checks
   (`NatsTest/Client/Headers.lean`) covering `HeaderBlock.fromPairs`, the
   exact-byte merge helpers and canonical encoding. The transport package's

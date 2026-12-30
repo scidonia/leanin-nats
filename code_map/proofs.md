@@ -487,7 +487,7 @@ the command directly, but the default build does not import it: its block
    `throwError`, so the module — and therefore `lake build` — fails (`:70-81`).
 
 Because it is an elaborator command, it runs when a module listing names is elaborated,
-and `Nats.lean:14`, `Nats.lean:26`, `Nats.lean:28` and `Nats.lean:31` import the four
+and `Nats.lean:14`, `Nats.lean:26`, `Nats.lean:28` and `Nats.lean:32` import the four
 gate modules, so the default library build cannot skip any of them. A gate that no
 default target imported would be inert; this one is in the default target. The command
 takes names, not a module, so each audited theorem is listed explicitly in one of the
@@ -656,7 +656,7 @@ No theorem in this repository bridges to a LeanIn axiom or states a LeanIn
 model result, so `#assert_core_axioms` is not extended: the core package
 declares no LeanIn dependency (`lakefile.toml`; `lake-manifest.json` packages
 list empty), `Nats` and `NatsTest` import no LeanIn module, and the gate modules
-are imported at `Nats.lean:14`, `:26`, `:28` and `:31`. The transport package's
+are imported at `Nats.lean:14`, `:26`, `:28` and `:32`. The transport package's
 only theorems are two private helpers, `lookupBundle_subject` and
 `wildcard_mem_handlers_of_handlersFor`
 (`packages/transport-leanin/NatsTransport/LeanIn/Service.lean:666-678,794-799`),

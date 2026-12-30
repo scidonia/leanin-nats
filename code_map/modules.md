@@ -641,16 +641,18 @@ table — not an alias.
 
 `Nats/JetStream/` holds the JetStream layer, its clients and its runtime for
 the JetStream phase: the configuration values, the administration exchanges, the
-direct-get exchange, the acknowledgement vocabulary, the shared `Nats-TTL`
+snapshot and restore exchanges, the direct-get exchange, the acknowledgement
+vocabulary, the shared `Nats-TTL`
 encoder, the consumer's acknowledgement bookkeeping, the pure delivery engine,
 the pure publish-acknowledgement and submit model, a pull consumer's request and
 typed outcomes, the receive machine that counts one batch, and the merged
 message-get, key-value and object-store models (with the object store's streaming
-chunk framer, incremental SHA-256 and transfer rules), the administration client,
-and the checked API root `ApiPrefix`, as values and functions; the object
-transfer seam's `Source` and `Sink` are caller-supplied `IO` callbacks.
+chunk framer, incremental SHA-256 and transfer rules), the administration and
+snapshot/restore clients, and the checked API root `ApiPrefix`, as values and
+functions; the object transfer seam's `Source` and `Sink` are caller-supplied `IO`
+callbacks.
 The value and model modules open no socket, start no task and run no exchange; the
-three clients sequence an operation into caller-supplied callbacks and name no
+four clients sequence an operation into caller-supplied callbacks and name no
 transport; the three runtime loops are IO over caller-supplied operations and name
 no concrete transport. Beside the base layer sit `Nats.JetStream.Service` — the
 binding of one handler to one consumer's push or pull mode, with its
@@ -658,13 +660,14 @@ result-before-settlement order — and `Nats.JetStream.Service.Policy`, which ad
 bounded dedupe, retry and dead letter over a binding through the pure `Model` and
 the by-name `Invariants`; the service namespace also holds `Nats.Service.Micro`,
 the ADR-32 discovery surface. All three are outside `Nats.lean`'s import graph.
-`Nats.lean:29-30` imports the two administration leaves, and
-`Nats.lean:31-36` imports the group's axiom gate and the top-level `Delivery`,
-`Submit`, `Get`, `Kv` and `Object` modules, so `Get`'s and the administration
-leaves' JSON is in the root's closure along with the stream/consumer configuration
-records, while the three clients, the KV watch, the object metadata, chunk and
-transfer modules, the message-delete and account-info leaves, the direct-get
-leaf, and the runtime loops are not. The two
+`Nats.lean:29-30` imports the two administration leaves, `Nats.lean:31` imports
+the snapshot/restore client, and `Nats.lean:32-37` imports the group's axiom gate
+and the top-level `Delivery`, `Submit`, `Get`, `Kv` and `Object` modules, so
+`Get`'s and the administration leaves' JSON and the snapshot/restore wire shapes
+are in the root's closure along with the stream/consumer configuration records,
+while the KV, object and administration clients, the KV watch, the object
+metadata, chunk and transfer modules, the message-delete and account-info leaves,
+the direct-get leaf, and the runtime loops are not. The two
 umbrellas, `Nats/JetStream/Config.lean` (`:13-16`) and `Nats/JetStream/Api.lean`
 (`:15-20`), import their leaves and add no definitions; the compile-only coverage
 module under `NatsTest/` is what puts them in a default build
@@ -829,46 +832,67 @@ publish acknowledgement all decode their failure through this one type.
 Every subject and request builder takes an optional trailing `ApiPrefix`
 (default `$JS.API`), so the subjects here are the default routes. Under that
 default the per-stream subjects are `$JS.API.STREAM.CREATE.{stream}`,
-`.INFO.{stream}`, `.UPDATE.{stream}`, `.DELETE.{stream}` and `.PURGE.{stream}`
-(`:83-110`), built by the private `StreamSubject.subject?` (`:74`), which derives
-`apiPrefix.subject` and refuses a stream name that is not one `Nats.isToken`; the
-account-wide `$JS.API.STREAM.LIST` and `.NAMES` (`:115`, `:121`) address no
-stream. `CreateRequest.make?` (`:181`) also refuses a configuration whose `name`
-names another stream, and its `body` (`:189`) is that configuration's JSON;
-`UpdateRequest` (`:204`) carries the same complete `StreamConfig` JSON (`:224`).
-`InfoRequest.body` (`:251`) sends the empty object when the request carries no
+`.INFO.{stream}`, `.UPDATE.{stream}`, `.DELETE.{stream}`, `.PURGE.{stream}`,
+`.SNAPSHOT.{stream}` and `.RESTORE.{stream}` (`:96-137`), built by the private
+`StreamSubject.subject?` (`:87`), which derives `apiPrefix.subject` and refuses
+a stream name that is not one `Nats.isToken`; the account-wide
+`$JS.API.STREAM.LIST` and `.NAMES` (`:142`, `:148`) address no stream.
+`CreateRequest.make?` (`:208`) also refuses a configuration whose `name` names
+another stream, and its `body` (`:216`) is that configuration's JSON;
+`UpdateRequest` (`:231`) carries the same complete `StreamConfig` JSON (`:251`).
+`InfoRequest.body` (`:278`) sends the empty object when the request carries no
 options, or an object with only the present `deleted_details`, `subjects_filter`
-and `offset` members. `DeleteRequest.body` (`:345`) sends the empty object.
-`StreamPurgeRequest.make?` (`:374`) builds one `$JS.API.STREAM.PURGE.{stream}`
+and `offset` members. `DeleteRequest.body` (`:372`) sends the empty object.
+`StreamPurgeRequest.make?` (`:401`) builds one `$JS.API.STREAM.PURGE.{stream}`
 request, refusing a non-token stream and refusing `seq` together with `keep`, and
-its `body` (`:389`) emits only the present `seq`, `filter` and `keep` members
+its `body` (`:416`) emits only the present `seq`, `filter` and `keep` members
 (unsigned decimals for `seq`/`keep`). The create/info/update responses decode
 `config` through the shared `StreamConfig` decoder, so the widened configuration
 members pass through.
 
-`ListRequest` (`:274`) and `NamesRequest` (`:302`) carry an optional paging
+`ListRequest` (`:301`) and `NamesRequest` (`:329`) carry an optional paging
 `offset` and an optional subject `filter` under the protocol's `subject` member;
-`make?` (`:288`, `:316`) builds the account-wide subject and `body` (`:295`,
-`:323`) emits only the present members. `ListResult` (`:787`) decodes a
-`stream_list_response` into `StreamListResponse` (`:575`): each entry is a stream
+`make?` (`:315`, `:343`) builds the account-wide subject and `body` (`:322`,
+`:350`) emits only the present members. `ListResult` (`:948`) decodes a
+`stream_list_response` into `StreamListResponse` (`:736`): each entry is a stream
 description without a per-entry `type`, and the page carries `total`, `offset` and
-`limit`. `NamesResult` (`:828`) decodes a `stream_names_response` into
-`StreamNamesResponse` (`:588`), whose `streams` are names; the clustered `missing`
+`limit`. `NamesResult` (`:989`) decodes a `stream_names_response` into
+`StreamNamesResponse` (`:749`), whose `streams` are names; the clustered `missing`
 and `offline` lists are ignored.
 
-Every response must carry a string `type` (`envelope`, `:648`). A present `error`
-decides the failure before the type is compared (`CreateResult.ofJson?`, `:683`),
+Every response must carry a string `type` (`envelope`, `:809`). A present `error`
+decides the failure before the type is compared (`CreateResult.ofJson?`, `:844`),
 because a pre-dispatch failure can carry a generic system-response type. Otherwise
 the `type` must be the operation's own literal and the success members are decoded.
-`StreamState` (`:483`) carries the message and byte counts, first and last
-sequence, consumer count and first/last timestamps. The create response (`:601`)
+`StreamState` (`:510`) carries the message and byte counts, first and last
+sequence, consumer count and first/last timestamps; `StreamState.empty` (`:551`)
+is the zero state with Go's zero `time.Time` timestamps and `StreamState.toJson`
+(`:563`) encodes the seven modeled members so a state round-trips through
+`ofJson?` and can be submitted in a restore body. The create response (`:762`)
 carries `config`, `created`, `state`, `ts` and an optional `did_create` that means
-`false` when absent. The info response (`:618`) adds `total`, `offset` and `limit`;
-the delete response (`:636`) carries `success`. `StreamPurgeResponse` (`:907`)
+`false` when absent. The info response (`:779`) adds `total`, `offset` and `limit`;
+the delete response (`:797`) carries `success`. `StreamPurgeResponse` (`:1068`)
 carries `success` and the `purged` message count — the server has no bytes member
-on 2.15.3 — and `PurgeResult` (`:915`) decodes the
-`io.nats.jetstream.api.v1.stream_purge_response` type with `ofJson?` (`:935`),
+on 2.15.3 — and `PurgeResult` (`:1076`) decodes the
+`io.nats.jetstream.api.v1.stream_purge_response` type with `ofJson?` (`:1096`),
 error first and strict success, type and `purged` members.
+
+`SnapshotRequest` (`:597`) carries the subject, `deliver_subject`, `no_consumers`,
+optional `chunk_size` and `window_size` and `jsck`; its `make?` (`:619`) refuses
+a non-token stream and a delivery subject that is not one `Nats.isPublishSubject`
+(reserved destinations remain the server's refusal), and its `body` (`:631`)
+always writes `deliver_subject` and writes the other members only when set or
+true, matching the server's `omitempty` tags. `RestoreRequest` (`:655`) carries
+the subject, `config` and `state`; its `make?` (`:671`) refuses a non-token stream
+and a configuration whose `name` differs from the stream, and its `body` (`:679`)
+writes `{"config": ..., "state": ...}`. `SnapshotResult` (`:1124`) and
+`RestoreResult` (`:1170`) decode
+`io.nats.jetstream.api.v1.stream_snapshot_response` (`config`, `state`) and
+`stream_restore_response` (`deliver_subject`) through `ofJson?` (`:1144`, `:1189`),
+error first and with the operation's exact success type; the final restore reply
+reuses `CreateResult`. The snapshot and restore subjects respect `apiPrefix`,
+while the server-returned acknowledgement reply subjects and restore
+`deliver_subject` are used verbatim by the client.
 
 ### `Nats.JetStream.Api.Consumer` — consumer administration
 
@@ -1371,7 +1395,44 @@ clustered response can omit a missing or offline entry while still counting it i
 `total` (`collectStreams`, `:325`; `collectConsumers`, `:524`). A page whose
 `offset + limit` does not advance past the requested offset is `malformed` rather
 than a loop that never ends. The client stays outside `Nats.lean`'s imports, and
-`examples/jetstream-admin/` supplies the LeanIn host.
+`examples/jetstream-admin/` supplies the LeanIn hosts.
+
+### `Nats.JetStream.Snapshot` — stream snapshot and restore client
+
+`Nats/JetStream/Snapshot.lean` is the transport-neutral snapshot/restore client
+and is imported by `Nats.lean` at `:31`. `Arrival` (`:93`) reports `message`,
+`silent` or `ended` from a bounded receive; `Exchange` (`:108`) is one bounded
+request/reply exchange; `Subscription transportError` (`:123`) pairs a bounded
+`nextWithin` with an `unsubscribe`; `Host transportError` (`:138`) supplies
+`request`, `publish` and `subscribe`; and `Client transportError` (`:160`) holds
+the host, `timeoutMs := 5000` and `apiPrefix := .default`. `Error transportError`
+(`:184`) keeps `invalidRequest`, `request`, `transport`, `malformed`, `apiError`,
+`protocolStatus` and `incomplete` distinct, with `Incomplete` (`:171`) naming
+`.timedOut timeoutMs` or `.ended`. `SnapshotOptions` (`:203`),
+`SnapshotCompletion` (`:218`), `RestoreOptions` (`:234`) and `RestoreCompletion`
+(`:245`) carry the options and results, and `snapshotStream` (`:371`) and
+`restoreStream` (`:452`) run the two protocols.
+
+The protocol follows nats-server v2.15.3. `snapshotStream` subscribes to the
+caller's validated delivery subject before sending one snapshot request under
+`client.apiPrefix`, decodes the direct response or `ApiError`, and receives each
+chunk within `client.timeoutMs`: a reply-bearing chunk is acknowledged with an
+empty payload on the exact server reply subject, a reply-less trailing partial
+chunk is valid and unacked, and an empty terminal payload with absent headers or
+status `204` succeeds while any other status becomes `.protocolStatus`. The
+client does not parse the archive or verify checksums: v2.15.3 accepts and
+forwards `jsck` and its v2 snapshot verifies each record's checksum while reading,
+so a checksum or abort failure arrives as a direct `ApiError` or a terminal `500`
+status. `restoreStream` sends one restore request with `config` and `state`,
+decodes the server-generated `deliver_subject`, sends each chunk and the final
+empty terminator as bounded requests on that exact subject, treats an empty chunk
+reply as the flow acknowledgement and a non-empty `stream_create_response` error
+envelope as `.apiError`, and decodes the final reply as `CreateResult`. Request
+routes follow `apiPrefix`; server-returned ack and restore-deliver subjects are
+never rebuilt from it, and a domain-configured live run observes them without a
+domain prefix. After a successful snapshot subscribe the subscription is released
+exactly once on every exit path with the primary error preserved, and no
+acknowledgement, chunk or terminator is published after a failure.
 
 ### `Nats.JetStream.Delivery` — the delivery and acknowledgement engine
 
@@ -1552,7 +1613,7 @@ The module imports the connection gate for the audit command, the consumer model
 three result modules, the fetch receive result and the delivery engine's result
 module (`:11-17`), then registers six
 theorem names at `:21-27`.
-`Nats.lean:31` imports it, so the default library build audits them with the same
+`Nats.lean:32` imports it, so the default library build audits them with the same
 allowlist and report as the other gates. The delivery theorem is also audited beside
 its model (`Nats/JetStream/Invariants/Delivery.lean:983-984`), so a build reports it
 twice; the [proof map](proofs.md#the-jetstream-model-results) counts it once and
@@ -2060,7 +2121,7 @@ There is no module sweep; every audited theorem is named in one of the lists, an
 gate runs because `Nats.lean:14` imports this module, `Nats.lean:26` imports
 `Nats.Client.Invariants`, whose nine blocks add the client model's 38 names,
 `Nats.lean:28` imports `Nats.Service.Invariants`, whose 38 blocks add the service
-gate's 38 names, and `Nats.lean:31` imports `Nats.JetStream.Invariants`, whose one
+gate's 38 names, and `Nats.lean:32` imports `Nats.JetStream.Invariants`, whose one
 block adds the six JetStream names. The delivery theorem is also audited beside its
 model, so a build reports that one twice. It is described in detail in
 [proofs.md](proofs.md#the-axiom-gate-c20).
@@ -2132,6 +2193,8 @@ check passed.
 | `NatsTest/JetStream/Msg.lean` | 7 | `:238` | the message-delete subject and name refusal, the exact body with `seq` always and `no_erase` only when true, the success decode, error-first envelopes retaining the whole `ApiError`, the success type literal and malformed refusals |
 | `NatsTest/JetStream/Account.lean` | 8 | `:433` | the `$JS.API.INFO` subject and empty `{}` request body, literal 2.15.3 responses with `-1` limits and optional domain/inflight, required-member and wrong-type refusals paired with valid decodes, error-first envelopes, success type and malformed refusals |
 | `NatsTest/JetStream/Admin.lean` | 28 | `:1619` | deterministic fake-`Host` checks for every new client operation: exact subjects and bodies for message get/delete, purge, account info/limits and pause/resume, selector and name refusals before any exchange, `notDeleted` on `success: false`, `apiError` retaining the whole error, `malformed`/`request`/`transport` separation, `infoConsumer`'s extended structured view, and every operation's exact configured `$JS.X.API` route with byte-identical default `$JS.API` subjects, payloads and deadlines, plus the omitted-`apiPrefix` default |
+| `NatsTest/JetStream/SnapshotApi.lean` | 16 | `:548` | stream snapshot and restore subjects under default, domain and remapped prefixes with non-token refusals, the exact compressed snapshot request body with each option present or omitted and non-publish deliver-subject refusals, the restore request body and stream/config-name refusal, snapshot and restore response decoding with error-first precedence, wrong type and malformed refusals, `StreamState.empty`/`toJson` round trip, and existing purge/create/info controls |
+| `NatsTest/JetStream/SnapshotClient.lean` | 20 | `:1423` | deterministic fake-`Snapshot.Host` checks for the snapshot request, subscribe-before-request order, acknowledgement on the exact server reply subject with an empty payload while the reply-less trailing chunk is unacked, absent/204 terminal success and non-204 protocol statuses, malformed chunk and reply shapes, bounded receive timeout/ended distinct from error and malformed, direct/chunk/final error classification and stop-before-send, verbatim server deliver subject and prefixed request routes, exactly-once subscription release with primary-failure precedence, zero-chunk restore, and an existing admin purge control |
 | `NatsTest/JetStream/Direct.lean` | 7 | `:441` | the direct-get subject, selector/body combinations and their refusals, a literal success response decode with optional metadata headers and retained headers, duplicate-key last-occurrence binding, malformed-message refusals, and the 404/408/204/other status outcomes |
 | `NatsTest/JetStream/Kv.lean` | 21 | `:1584` | the key grammar's refusals beside valid keys and the wildcard filter grammar, the bucket's stream mapping including `allow_msg_ttl`, the exact header block a create, update, delete and purge carries beside the `Nats-TTL` encoding from the shared `Ttl` module and its combination, the mutation's subject, the bucket-purge request, response decode and client outcomes, the bucket-status projection, the entry key reduction and key-state fold, the key-existence and key-revision mappings, and the configured-prefix client route set with unchanged `$KV` data subjects, payloads, headers, deadlines and pulls plus the omitted-`apiPrefix` default |
 | `NatsTest/JetStream/Object.lean` | 15 | `:1146` | the metadata round trip and its encodings, the zero-time placeholder beside a nonzero in-memory value, omitted optionals, refusals paired with an accepted document, metadata and chunk subjects across the padding boundaries, the chunk boundary, an assembled-content digest over two chunks, and NIST's digest vectors; incremental SHA-256 over split shapes beside the one-shot digest with reordered/dropped-byte controls; streaming chunk framing sizes, reconstruction and buffer bound with wrong-size and missing-`finish` controls; upload chunk records, rejected out-of-order/oversized/empty chunks and derived metadata; resume selection by index and per-chunk digest with unknown/mispositioned/mismatched refusals; chunk-info validation accepting a valid listing and an empty object while refusing wrong count, subject, non-increasing sequences, indices and sizes; and the configured-prefix client routes and request payloads/deadlines with unchanged `$O` data subjects, payloads and headers, plus the omitted-`apiPrefix` default |
