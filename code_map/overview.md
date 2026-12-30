@@ -99,7 +99,7 @@ the earlier HTTP-client/H2 and W3/adapter surfaces and adds #260 server H2 start
 | [Nats/Connection/Invariants/DeliveryOwnership.lean](../Nats/Connection/Invariants/DeliveryOwnership.lean) | the connection delivery carries the message's views | `deliver_emits_exact_views_after_sub_lookup` (`:9`) |
 | [Nats/Connection/Invariants.lean](../Nats/Connection/Invariants.lean) | the axiom gate command and connection registrations | `#assert_core_axioms` (`:48`), its thirteen registrations (`:85-219`) |
 | [Nats/Client/Invariants/](../Nats/Client/Invariants/) | theorems about the client model | the gated client-model and ownership results; `QueueOwnership.deliverTo_queue_retains_exact_msg` (`QueueOwnership.lean:37`), `RequestOwnership.deliverTo_request_settlement_preserves_msg` (`RequestOwnership.lean:29`) |
-| [NatsTest/](../NatsTest/Harness.lean) | the checks | `NatsTest.check` (`NatsTest/Harness.lean:18`), one `run` per module, `main` (`NatsTest/Main.lean:22`) |
+| [NatsTest/](../NatsTest/Harness.lean) | the checks | `NatsTest.check` (`NatsTest/Harness.lean:18`), one `run` per module, `main` (`NatsTest/Main.lean:23`) |
 
 The import graph runs one way from bytes to the session. `Nats.Info` imports
 `Nats.Wire`, `Nats.Auth` imports `Nats.Info`, `Nats.Connection` imports
@@ -111,7 +111,7 @@ the facade. The service model's modules take only the wire, subject and header t
 `Nats/Service/Handler` imports `Nats/Wire`, `Nats/Subject` and `Nats/Headers`,
 and `Nats/Service/Session` imports the handler and `Nats/Headers`, so the
 responder side holds no connection and no client session.
-`Nats.lean:10-36` imports the core modules together with the four invariant roots,
+`Nats.lean:10-37` imports the core modules together with the four invariant roots,
 including `Nats.Cluster` at `:15` and `Nats.Headers.Builder` at `:17` so the root
 library exports them. `Nats.Cluster` imports nothing: it is pure data and total
 functions over addresses and pools, consumed by the LeanIn transport. The
@@ -345,7 +345,9 @@ JS2 pull bounded window, JS3 failed-handler redelivery, JS4 pull failure exit, J
 domain-configured service setup and push/pull fetch route, JSB3 grouped
 non-explicit refusals, JSB4 ungrouped push `.none` dispatch and pull `.none`
 refusal, JSB5 ungrouped push `.all` cumulative order and refusals, JSB6
-`.working` exposure and refusal), and the queue, push-window,
+`.working` exposure and refusal), the system-plane example's build and five
+live scenarios (SP5 server monitoring, SP6 account monitoring, SP7 server
+control, SP8 account claims, SP9 user info), and the queue, push-window,
 service-micro and dead-letter examples' builds and their twenty-four live steps
 (JQ1; PW1 and PW1-CAP; SM1–SM17; and JDP1–JDP4, selectors `duplicate`,
 `dead-letter`, `eviction` and `policy-boundary`) as separate steps
@@ -370,8 +372,8 @@ failover selector (`cluster`, CD1–CD5) and the service `tls` selector are
 the slow set under `scripts/check-slow.sh`. `nix flake check` sets
 `NATS_LEAN_SANDBOX=1`, so its sandboxed run performs the gate's explicit build
 steps and the pure checks and prints `skipped` for each live step; the workspace
-gate runs those steps. A live step whose script builds its example (the KV and
-object examples) is skipped whole.
+gate runs those steps. A live step whose script builds its example (the KV,
+object and system-plane examples) is skipped whole.
 The check workflow (`.github/workflows/check.yml`) runs two parallel jobs:
 `sandbox` runs `nix flake check --print-build-logs`, and `live` runs the
 workspace gate as `env -u NATS_LEAN_SANDBOX nix develop -c bash scripts/check.sh`

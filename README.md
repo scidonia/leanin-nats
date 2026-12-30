@@ -467,7 +467,7 @@ build, those peers and those fixtures, not a promise about other versions,
 proxies or trust stores. In the
 core package, the responder's serving `IO` lives in a transport-neutral runtime
 `Nats/Service/Runtime.lean:1-459` and in a handler's `respond` field; that
-runtime is outside `Nats.lean`'s import graph (`Nats.lean:10-36`). No package
+runtime is outside `Nats.lean`'s import graph (`Nats.lean:10-37`). No package
 currently imports it. `packages/transport-leanin` serves the core's service
 session models through its `Nats.Transport.LeanIn.Service` routes with five
 entry points — `start` and `startMachine` for exact subject keys,

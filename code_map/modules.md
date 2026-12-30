@@ -334,11 +334,11 @@ adds `Connection.Config.seeds` (`:267`) after `endpoint` and exposes the lane-fr
 `Connection.serverPool` (`:395`) and `Connection.currentEndpoint?` (`:404`).
 `Dispatch.lean` keeps `WorkerEngine.Config.seeds` (`:528`), resolves effective
 seed endpoints (`:1862`), known endpoints (`:1869`) and one endpoint per address
-(`:2014`), publishes the known list and attached endpoint through `RouteState`
-(`:1919`) behind a mutex slot (`:2300`), observes the advertised list at
-`:2511`, and selects the cyclic next known server (`:2028`) from initial retry
-(`:5035`), established recovery (`:3866`) and failed replacement attempts
-(`:3840`); caller close/drain stay terminal. The standalone driver
+(`:2018`), publishes the known list and attached endpoint through `RouteState`
+(`:1919`) behind a mutex slot (`:2304`), observes the advertised list at
+`:2515`, and selects the cyclic next known server (`:2032`) from initial retry
+(`:5039`), established recovery (`:3870`) and failed replacement attempts
+(`:3844`); caller close/drain stay terminal. The standalone driver
 `NatsTransportLeanInTest/ContractCluster.lean` (`runClusterAll`, `:2068`;
 selectors at `:2097-2101`) and its contract
 `packages/transport-leanin/tests/L8-client-cluster-failover.contract.md` carry
@@ -1779,8 +1779,8 @@ the `ServerEnvelope`. No transport is imported.
 `$SYS.REQ.ACCOUNT.<account>.<WIRE>` and rejects a non-token account;
 `accountPingStatzSubject` (`:152`), `accountPingConnzSubject` (`:160`) and
 `accountNsubsSubject` (`:163`) are the three fixed subjects.
-`AccountStatzOptions.toJson` (`:175`) and `NsubsRequest.toJson`/`validate`
-(`:205`,`:226`) write the exact request bodies — the NSUBS body carries `acc`
+`AccountStatzOptions.toJson` (`:187`) and `NsubsRequest.toJson`/`validate`
+(`:216`,`:226`) write the exact request bodies — the NSUBS body carries `acc`
 and `subject` and omits the server's base64 `queue` member. `AccountStat`
 (`:240`), `AccountStatz` (`:297`) and `AccountDetail` (`:336`, the
 `<account>.JSZ` reply rather than `JSInfo`) decode strictly; `NsubsResult`
@@ -1798,7 +1798,7 @@ imports `Lean.Data.Json`, `Nats.JetStream.Api.Error`, `Nats.Sys.Common` and
 
 `Nats/Sys/Server/Control.lean` supplies `kickSubject?` (`:49`), `ldmSubject?`
 (`:53`) and `reloadSubject?` (`:58`) with server-id token validation;
-`KickRequest.toJson` (`:65`) and `LdmRequest.toJson` (`:82`) encode `{"cid":n}`
+`KickRequest.toJson` (`:73`) and `LdmRequest.toJson` (`:90`) encode `{"cid":n}`
 and `ReloadRequest` (`:100`) is the filter-only `EventFilterOptions`.
 `ControlResult` (`:110`) with `decode`/`ofJson?`/`ofJsonString?` (`:125-139`)
 accepts the success envelope with absent `data` and classifies a present error

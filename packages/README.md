@@ -31,7 +31,7 @@ It also holds a transport-neutral responder runtime,
 record; no package in this tree imports it. The session is pure; the runtime is
 where serving happens in `IO`, and a handler's `respond` and `respondWithPublish`
 fields are the model's `IO` hooks. The runtime is not in `Nats.lean`'s import graph
-(`Nats.lean:10-36`), so a consumer of the pure model does not pull it in. It
+(`Nats.lean:10-37`), so a consumer of the pure model does not pull it in. It
 adds no second copy of the model's
 semantics: each inbound message becomes a `Nats.Service.Request` for
 `Nats.Service.Session.step` under the model mutex, the handler's `respond` runs
