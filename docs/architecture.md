@@ -33,7 +33,7 @@ graph TD
   request["Nats.Request · settlement"] --> session
   machine --> session
   msg --> session
-  js["Nats.JetStream · pure values and models, Delivery and Submit, Get, the KV, object and administration clients, the transport-neutral Runtime Push/Flow/Pull loops, and the Service binding with its Policy, not on the session path"]
+  js["Nats.JetStream · pure values and models, Delivery and Submit, Get, the KV, object, administration and snapshot/restore clients, the transport-neutral Runtime Push/Flow/Pull loops, and the Service binding with its Policy, not on the session path"]
   js -.-> adapters["examples/jetstream-kv, -object, -admin, -service · LeanIn adapters for the clients and the runtime loops"]
   wire --> svc["Nats.Service · contract, IO handler answer, pure responder session"]
   svc --> runtime["Nats.Service.Runtime · admits under the model mutex, forks the handler, completes, publishes"]

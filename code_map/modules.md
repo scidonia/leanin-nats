@@ -1640,8 +1640,8 @@ delivery engine, and a batch or a decoded get response stops at the values retai
 carrying any of them is a client's business. The LeanIn package adds the one-shot
 primitives — `Client.fetch` and `publishWithAck` — and a submit adapter that
 compiles and drives the pure `Submit` model, while the example bridges carry the
-KV, object and administration clients' exchanges and the runtime loops'
-operations. The runtime loops themselves are mapped above. No check in this group
+KV, object, administration and snapshot/restore clients' exchanges and the
+runtime loops' operations. The runtime loops themselves are mapped above. No check in this group
 contacts a broker, so nothing here establishes a server's response to any JetStream
 exchange, and the runtime checks establish scripted operation effects rather than IO
 completion or settlement.
