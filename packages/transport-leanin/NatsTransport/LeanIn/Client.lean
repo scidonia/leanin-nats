@@ -538,6 +538,21 @@ def fetch (client : Client) (stream consumer : String)
     (Connection.Internal.fetch (connectionOf client) stream consumer request timeoutMs
       (configOf client).apiPrefix)
 
+/-- Publish one request on a subject with a reply inbox and collect every reply
+delivered to that inbox for up to `timeoutMs`, stopping at the first
+empty-payload reply when `stopOnEmpty` is set.
+
+The handle's subject prefix is applied to `subject`; the generated reply inbox
+is this client's `COLLECT` namespace and is never prefixed. -/
+def collect (client : Client) (subject : String) (payload : ByteArray)
+    (timeoutMs : Nat := 5000) (stopOnEmpty : Bool := false) :
+    LeanIn.Task.EAsync ConnectionError (Array Nats.Msg) := do
+  ensureOpen client
+  let effectiveSubject := prefixSubject (configOf client).subjectPrefix subject
+  raceClose client
+    (Connection.Internal.collect (connectionOf client) effectiveSubject payload
+      timeoutMs stopOnEmpty)
+
 /-- Register a durable handler on the calling worker's connection: subscribe
 the subject on the connection's session and run `handler` on the connection's
 worker, one message at a time in subscription order. The returned registration
