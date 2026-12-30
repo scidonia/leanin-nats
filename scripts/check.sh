@@ -281,6 +281,8 @@ live "examples/jetstream-admin: stream subject transforms config and live transf
 
 live "examples/jetstream-admin: multi-chunk stream snapshot and restore round trip (AD19)" bash examples/jetstream-admin/scripts/test.sh AD19
 
+live "examples/jetstream-admin: snapshot and restore typed errors for unknown streams, existing streams and corrupt or truncated chunk sources (AD20)" bash examples/jetstream-admin/scripts/test.sh AD20
+
 step "examples/jetstream-service: build"
 (cd examples/jetstream-service && lake build)
 

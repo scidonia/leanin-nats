@@ -22,6 +22,7 @@
 #   AD17               general publish Nats-TTL expiry, max_age and refusals: JetStreamAdminAD17Contract.lean
 #   AD18               stream subject transforms config and live storage: JetStreamAdminAD18Contract.lean
 #   AD19               multi-chunk snapshot/restore round-trip: JetStreamAdminAD19Contract.lean
+#   AD20               snapshot/restore typed errors and subscription release: JetStreamAdminAD20Contract.lean
 #
 # The broker is `nats-server -js` with a store directory under this run's
 # temporary directory, listening on a kernel-chosen loopback port.  The script
@@ -42,7 +43,7 @@
 #
 # Run from the flake's shell:
 #
-#   nix develop -c bash examples/jetstream-admin/scripts/test.sh [AD2|AD3|AD4|AD5|AD6|AD7|AD8|AD9|AD10|AD11|AD12|AD13|AD14|AD15|AD16|AD17|AD18|AD19]
+#   nix develop -c bash examples/jetstream-admin/scripts/test.sh [AD2|AD3|AD4|AD5|AD6|AD7|AD8|AD9|AD10|AD11|AD12|AD13|AD14|AD15|AD16|AD17|AD18|AD19|AD20]
 set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -70,8 +71,9 @@ case "$selector" in
   AD17) driver="JetStreamAdminAD17Contract.lean"; target="jetstream-admin-ad17-contract" ;;
   AD18) driver="JetStreamAdminAD18Contract.lean"; target="jetstream-admin-ad18-contract" ;;
   AD19) driver="JetStreamAdminAD19Contract.lean"; target="jetstream-admin-ad19-contract" ;;
+  AD20) driver="JetStreamAdminAD20Contract.lean"; target="jetstream-admin-ad20-contract" ;;
   *)
-    echo "unknown scenario selector '$selector': expected AD1, AD2, AD3, AD4, AD5, AD6, AD7, AD8, AD9, AD10, AD11, AD12, AD13, AD14, AD15, AD16, AD17, AD18 or AD19" >&2
+    echo "unknown scenario selector '$selector': expected AD1, AD2, AD3, AD4, AD5, AD6, AD7, AD8, AD9, AD10, AD11, AD12, AD13, AD14, AD15, AD16, AD17, AD18, AD19 or AD20" >&2
     exit 2
     ;;
 esac
