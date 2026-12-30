@@ -36,9 +36,9 @@ pin, fetched once into this package's own `.lake/packages` directory outside
 Nix. -/
 require «leanin-nats» from "../.."
 
-/-! The shared `sc-http-lean` tree (v0.34.3, annotated tag object
-`4797719f7087b36223473b8bc3f15ea368e286a1`, peeled commit
-`e51a749c06958cfa45f1b640d670bad9dcec1b6e`) is pinned at one revision and
+/-! The shared `sc-http-lean` tree (v0.36.0, annotated tag object
+`2b4cad14c54c363a599429e3ad9f8c34c8ca9c3c`, peeled commit
+`fa1034d25435b1f7f0cae1ead1d8fc0f149908b0`) is pinned at one revision and
 consumed as three packages: the root `http` package, plus the sibling
 `«transport-leanin»` and `«websocket-leanin»` sub-packages that carry the
 RFC 6455 WebSocket client (`WebSocketLeanin`) over the LeanIn HTTP carrier.
@@ -48,11 +48,11 @@ shared `sc_tls` TLS session pin. Each sub-directory requirement materializes
 the full sc-http-lean tree into its own `.lake/packages` directory, where its
 sibling path requirements (`http` at `../..` and `«transport-leanin»` at
 `../transport-leanin`) resolve inside that checked-out tree. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "e51a749c06958cfa45f1b640d670bad9dcec1b6e"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "fa1034d25435b1f7f0cae1ead1d8fc0f149908b0"
 
-require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "e51a749c06958cfa45f1b640d670bad9dcec1b6e" / "packages/transport-leanin"
+require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "fa1034d25435b1f7f0cae1ead1d8fc0f149908b0" / "packages/transport-leanin"
 
-require «websocket-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "e51a749c06958cfa45f1b640d670bad9dcec1b6e" / "packages/websocket-leanin"
+require «websocket-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "fa1034d25435b1f7f0cae1ead1d8fc0f149908b0" / "packages/websocket-leanin"
 
 /-! `sc_tls` is the shared verified TLS session the LeanIn carrier's TLS paths
 use. LeanIn v0.36.0 declares no `sc_tls` dependency of its own, so this package
