@@ -15,3 +15,4 @@ import NatsTest.Cluster
 import NatsTest.Client
 import NatsTest.Recovery
 import NatsTest.JwtHandshake
+import NatsTest.Sys

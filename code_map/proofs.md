@@ -691,13 +691,15 @@ data and does not enter C30's payload-limit statement. C35's fixed member list i
 (`NatsTest/Auth.lean:298`) exercises the same payload.
 
 C31's other half is structural: the three separate sample-assertion modules are gone,
-and the suite is one entry point over one harness. `NatsTest/Main.lean:8-18` imports
-the ten check groups — wire, `INFO`, auth, the machine, the cluster pool, the client
-model, JetStream, the JWT handshake and the service model — and
-`NatsTest/Main.lean:23-34` runs them.
-`NatsTest.JetStream` imports twenty-three check modules — twenty-two that run and
-the compile-only umbrella (`NatsTest/JetStream.lean:7-29`) — and its `run` calls
-each run module's checks (`:34-60`); the client model is six modules under
+and the suite is one entry point over one harness. `NatsTest/Main.lean:8-19` imports
+the eleven check groups — wire, `INFO`, auth, the machine, the cluster pool, the client
+model, recovery, JetStream, the JWT handshake, the service model and the
+system-plane group — and `NatsTest/Main.lean:23-36` runs them. `Nats.lean:31`
+imports the snapshot/restore client and `Nats.lean:38` imports the `Nats.Sys`
+umbrella.
+`NatsTest.JetStream` imports twenty-five check modules — twenty-four that run and
+the compile-only umbrella (`NatsTest/JetStream.lean:7-31`) — and its `run` calls
+each run module's checks (`:36-64`); the client model is six modules under
 `NatsTest.Client`.
 
 ## The fixed `INFO` object and the credentials payload (C35–C36)

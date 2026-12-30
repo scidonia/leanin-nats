@@ -35,3 +35,4 @@ import Nats.JetStream.Submit
 import Nats.JetStream.Get
 import Nats.JetStream.Kv
 import Nats.JetStream.Object
+import Nats.Sys

@@ -42,7 +42,11 @@ and pull `.none` refusal, JSB5 ungrouped push `.all` cumulative order and
 refusals, JSB6 `.working` exposure and refusal), the queue, push-window,
 service-micro and dead-letter examples' builds, and their twenty-four live steps —
 JQ1; PW1 and PW1-CAP; SM1–SM17; and JDP1–JDP4, whose selectors are `duplicate`,
-`dead-letter`, `eviction` and `policy-boundary`; JSB1 and JSB2 remain focused
+`dead-letter`, `eviction` and `policy-boundary`; the system-plane example's
+build and five live scenarios (SP5 server monitoring, SP6 account monitoring,
+SP7 server control, SP8 account claims against an operator + FULL directory
+resolver broker, and SP9 user info, each against a loopback `nats-server`
+v2.15.3); JSB1 and JSB2 remain focused
 library-caller scenarios, not gate steps. `nix flake check` sets
 `NATS_LEAN_SANDBOX=1`, so
 its sandboxed run performs the gate's explicit build steps and the pure checks,
@@ -125,7 +129,7 @@ sc-http-lean's `WebSocketLeanin` (`packages/websocket-leanin` over
 `2b4cad14c54c363a599429e3ad9f8c34c8ca9c3c`; `flake.lock` node read-back holds
 `narHash` `sha256-Tb9Czu7LKYEnuCSYSQvHR42IAsfdhQ7m2JH//vRpAnU=` and
 `lastModified` `1798588924`, the three Lake requirements and the package and
-eleven example manifests carry that same `rev`/`inputRev`): the package's Lake requirements
+twelve example manifests carry that same `rev`/`inputRev`): the package's Lake requirements
 name `http` plus the sub-directory requirements `«transport-leanin»`
 (`packages/transport-leanin`) and `«websocket-leanin»`
 (`packages/websocket-leanin`) at that revision, and `flake.nix` stages the full
@@ -281,7 +285,7 @@ into. When a package adds a dependency, that dependency belongs in the flake's
 check inputs and in that package's manifest, never in the core.
 
 `packages/transport-leanin` runs in that gate: `scripts/check.sh` builds its six contract drivers and runs a partial selector
-list (full list: `scripts/check.sh:86-137,363-395`); its TLS and `wss://`
+list (full list: `scripts/check.sh:86-137,384-416`); its TLS and `wss://`
 selectors (including `tls-mtls`, `tls-server-name`, `tls-insecure-refused`,
 `tls-facts`, `tls-reload`, `wss-server-name`, `wss-mtls`, `tls-required`,
 `connection-tls-facts`, `client-tls-config` and `client-wss-config`), the client
@@ -399,7 +403,8 @@ says which instrument produced it.
   flow contract and live script, the echo and JetStream example builds and their
   contract steps — including the service example's JS1–JS5 and JSB3–JSB6 and the
   queue, push-window, service-micro and dead-letter examples' JQ1, PW1/PW1-CAP,
-  SM1–SM17 and JDP1–JDP4 — are run by `scripts/check.sh`, as is the
+  SM1–SM17 and JDP1–JDP4, and the system-plane example's SP5–SP9 — are run by
+  `scripts/check.sh`, as is the
   `leanin-nats-transport`
   package: its six contract drivers are explicit in the script rather than
   derived, and its plain TCP/WebSocket channel and client selectors, fetch run,
@@ -468,7 +473,7 @@ says which instrument produced it.
   JetStream echo builds and the JetStream examples' contract steps (the service
   example's build and JS1–JS5 and JSB3–JSB6, and the queue, push-window,
   service-micro and dead-letter examples' builds and JQ1, PW1/PW1-CAP, SM1–SM17
-  and JDP1–JDP4), and
+  and JDP1–JDP4, and the system-plane example's build and SP5–SP9), and
   the LeanIn package's explicit contract drivers and default selectors; LeanIn's
   channel and client TLS/`wss://` selectors (including the mTLS, server-name,
   insecure-refusal, facts, reload, `tls_required` and TLS/WSS configuration
@@ -513,9 +518,21 @@ says which instrument produced it.
   it. The bound is scoped to nats-server v2.15.3's clamps; AD22 is its live
   evidence (default window over more than 64 chunks and the bounded-read
   timeout/recheck leg) beside AD19–AD21.
-- The core suite has 664 checks, including the 19 header checks
+- **System-plane layer.** `Nats/Sys/` is transport-neutral: typed server and
+  account monitoring, server control, account claims and user info models and
+  strict decoders are pure, its `Host`/`Client` take caller-supplied `IO`
+  callbacks, and `Nats.lean` imports `Nats.Sys`. The 115 pure checks in
+  `NatsTest/Sys/` (23 shared, 44 server monitoring, 28 account monitoring and
+  20 control/claims/user) and the `examples/sys-plane` SP5–SP9 live scenarios
+  against a loopback `nats-server` v2.15.3 cover the surface; `examples/sys-plane/README.md`
+  records the live-versus-pure coverage and the documented limitations
+  (pure-only `ROUTEZ`/`GATEWAYZ`/`LEAFZ` and nonzero-duration `PROFILEZ`,
+  empty `Connz` `connections: null`, `CLAIMS.DELETE` and valid-absent-key
+  lookup, and the targeted `$SYS.REQ.USER.<user>.INFO` empty identity).
+- The core suite has 816 checks, including the 19 header checks
   (`NatsTest/Client/Headers.lean`) covering `HeaderBlock.fromPairs`, the
-  exact-byte merge helpers and canonical encoding. The transport package's
+  exact-byte merge helpers and canonical encoding, and the 115 system-plane
+  checks in `NatsTest/Sys/`. The transport package's
   `connection-handle`, `client-handle` and `service-handle` selectors run in
   `scripts/check.sh`'s default client and service loops.
 - A check names the property it establishes, not the function it calls:

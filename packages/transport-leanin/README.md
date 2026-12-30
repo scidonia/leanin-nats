@@ -33,11 +33,11 @@ caller's `close`/`drain` stays terminal.
 |---|---|
 | `NatsTransport/LeanIn/Channel.lean` | the one socket value: `Endpoint`, `connect`, `read?`, the cancelable `readCancelable?`, `write`, `close` and the negotiated-TLS-facts accessor `tlsFacts?` over the pinned LeanIn TCP client, this package's verified TLS stream and the WebSocket adapter backed by `WebSocketLeanin` |
 | `NatsTransport/LeanIn/WebSocket.lean` | the thin adapter over `WebSocketLeanin.Client` and its `Socket` view: maps the endpoint/TLS configuration (including the W3 `writeQueue`, `outboundFragmentBytes`, `maxOutboundMessageBytes`, `socketWriteChunkBytes` and `closeTimeout` knobs) and the worker's hooks, clock and stop onto `TransportLeanin.Controls`, builds one connection with one `SendMailbox` for writes and flushes, keeps `Http.WebSocket.RetainedBuffer` for its retained read suffix, refuses text frames on the binary route, and exposes the whole-message (`recv`, `recv?`, `sendBinary`) and Socket-pattern (`read?`, `readWith?`, `write`, `flush`, `close`, `peerCloseInfo?`, `stream`) surfaces; it contains no RFC 6455 codec |
-| `NatsTransport/LeanIn/Connection.lean` | the public worker connection owner: `Connection.Config` (including `seeds`), `ConnectionError`, `ReconnectStatus`/`ReconnectEvent`, `startOn`, lifecycle operations, the lane-free `tlsFacts?`, `serverPool` and `currentEndpoint?` accessors, `Connection.Testing`, the program-owned registry (`closeAll`/`drainAll`), the internal `fetch` route carrying an optional `ApiPrefix`, and the transport-internal bridge for the handles |
-| `NatsTransport/LeanIn/Client.lean` | the short-lived worker-bound client handle: `Client.Config` defaults (including `apiPrefix`), `Connection.client`, the sealed `Client` and `Subscription` types, forwarded operations with default merge/prefix/timeout/options, `fetch` deriving `CONSUMER.MSG.NEXT` from the handle's `apiPrefix`, and per-handle close isolation |
+| `NatsTransport/LeanIn/Connection.lean` | the public worker connection owner: `Connection.Config` (including `seeds`), `ConnectionError`, `ReconnectStatus`/`ReconnectEvent`, `startOn`, lifecycle operations, the lane-free `tlsFacts?`, `serverPool` and `currentEndpoint?` accessors, `Connection.Testing`, the program-owned registry (`closeAll`/`drainAll`), the internal `fetch` route carrying an optional `ApiPrefix`, the internal `collect` bounded collection route, and the transport-internal bridge for the handles |
+| `NatsTransport/LeanIn/Client.lean` | the short-lived worker-bound client handle: `Client.Config` defaults (including `apiPrefix`), `Connection.client`, the sealed `Client` and `Subscription` types, forwarded operations with default merge/prefix/timeout/options, `fetch` deriving `CONSUMER.MSG.NEXT` from the handle's `apiPrefix`, `collect` publishing with a `COLLECT.<inboxId>.<counter>` reply inbox and collecting replies until its deadline or empty terminator, and per-handle close isolation |
 | `NatsTransport/LeanIn/Service.lean` | the short-lived worker-bound service handle: `Service.Config`, `Connection.service`, the five routes taking a `Service`, registration and queued-publication defaults, `Service.capability`, `Service.drain`/`Service.close`, and the sealed `Responder` |
 | `NatsTransport/LeanIn/Handler.lean` | the service handler values: `Reply`/`ioHandler`, the opaque `Capability` environment with read-only accessors `push`/`client`/`http`/`clock` and awaitable lane-bound operations `publish`/`request`/`httpSend`/`currentOwnerLane?`, the supplied `HttpPool` seam and typed `HttpExchangeError`, and the compiled-machine adapter `Machine`/`MachineHandler`/`machineHandler` |
-| `NatsTransport/LeanIn/Dispatch.lean` | the worker connection engine: one connection per worker, with `tcp`/`tls` episodes run as the compiled `PinnedConn`-carried `connectionBody`/`connectionReader` machines over `Runtime.connectPinned` and `ws`/`wss` episodes run as compiled non-`PinnedConn` `wsConnectionBody`/`wsConnectionReader` machines spawned on the worker lane with `DispatchRoute` awaits and a pinned `WebSocketLeanin` dial; compiled local-dispatch `async def` machines, session state, the server pool (configured seeds plus latest advertised `connect_urls`, route slot, pool observation and next-server failover selection), reconnect and handler runtime; the retained bounded `Handoff` primitive; and the `Episode`/`PullSubscription` facade with read-only subscription observation |
+| `NatsTransport/LeanIn/Dispatch.lean` | the worker connection engine: one connection per worker, with `tcp`/`tls` episodes run as the compiled `PinnedConn`-carried `connectionBody`/`connectionReader` machines over `Runtime.connectPinned` and `ws`/`wss` episodes run as compiled non-`PinnedConn` `wsConnectionBody`/`wsConnectionReader` machines spawned on the worker lane with `DispatchRoute` awaits and a pinned `WebSocketLeanin` dial; compiled local-dispatch `async def` machines, the bounded `collect` command (a separate `COLLECT.<inboxId>.<counter>` inbox counter, subscribe-before-publish in one owner transition, a monotone-deadline receive loop with a `stopOnEmpty` terminator and deadline drain, and inbox withdrawal on every path), session state, the server pool (configured seeds plus latest advertised `connect_urls`, route slot, pool observation and next-server failover selection), reconnect and handler runtime; the retained bounded `Handoff` primitive; and the `Episode`/`PullSubscription` facade with read-only subscription observation |
 | `NatsTransportLeanInTest/` | the loopback TCP smoke, the controlled peers and fixtures, and the six non-default contract drivers: channel, client, service, dispatch, JetStream and standalone cluster |
 | `tests/` | the channel, client, service, dispatch, JetStream and cluster contracts, one file per carrier or lifecycle family where it applies |
 
@@ -194,7 +194,7 @@ node carries `rev`/`original.rev` `fa1034d25435b1f7f0cae1ead1d8fc0f149908b0`
 with `narHash` `sha256-Tb9Czu7LKYEnuCSYSQvHR42IAsfdhQ7m2JH//vRpAnU=` and
 `lastModified` `1798588924`; the three Lake `require` lines and
 `lake-manifest.json` entries carry the same commit as `rev`/`inputRev` with
-their sub-directories, and all eleven `examples/*/lake-manifest.json` carry
+their sub-directories, and all twelve `examples/*/lake-manifest.json` carry
 the same three inherited entries with the same `leanin`, `sc_tls` v0.9.0 and
 `«leanin-core»` pins as the package manifest.
 
@@ -210,7 +210,7 @@ response-head parsing and the `Http.WebSocket.CloseInfo` type used by the test
 peers and `peerCloseInfo?`. The dependency contract
 `tests/L0-pin-migration.contract.md` M7 pins these five git requirements (the
 three sc-http-lean packages at the pinned rev and sub-directories, plus `leanin`
-and `sc_tls`), the package and eleven example manifests, both `flake.nix`
+and `sc_tls`), the package and twelve example manifests, both `flake.nix`
 `package-overrides.json` blocks and the `stage_leanin_deps` destinations;
 M2–M5 remain unchanged, and the focused `ws3`/`ws18`–`ws25` selectors (`ws23`,
 `ws24` and `ws25` are focused non-default Config-knob, closeTimeout and
@@ -626,7 +626,7 @@ canonical writer. The pure core module `Nats/Headers/Builder.lean` (exported by
 
 The builder module is pure and performs no IO. The core suite carries 19 header
 checks in `NatsTest/Client/Headers.lean`, five of them for the builder and merge
-surface, inside the 664 registered `nats-test` checks.
+surface, inside the 816 registered `nats-test` checks.
 
 ## The connection, Client and Service handles
 
@@ -982,6 +982,21 @@ remains open. The handle's public operations are:
   inbox on every completion, refusal and deadline path. A deadline keeps the
   partial prefix; an inbox this open client refuses to withdraw is returned as
   that refusal rather than the batch.
+- `Client.collect client subject payload (timeoutMs : Nat := 5000)
+  (stopOnEmpty : Bool := false)` — one bounded broadcast collection: applies
+  the application `subjectPrefix` to `subject` and publishes it with a reply
+  inbox in the handle's own `COLLECT.<inboxId>.<counter>` namespace (never
+  prefixed, distinct from the `INBOX.` request and `FETCH.` namespaces), then
+  returns every message delivered to that inbox in arrival order until
+  `timeoutMs` elapses on the client's fetch clock, or — when `stopOnEmpty` is
+  set — until the first empty-payload message, returned as the last entry. The
+  deadline drains messages already handed over; idle receive sleeps in bounded
+  quanta on the same clock and blocks no carrier step. The inbox is subscribed
+  before publication and withdrawn on every completion, refusal and deadline
+  path; a withdrawn-inbox refusal is returned as that failure rather than as
+  the replies, and a client that ends under the collect reports its terminal
+  cause. `Connection.Internal.collect` forwards the same command to the worker
+  engine on the worker lane. The request and fetch paths are unchanged.
 - `Client.registerHandler client subject
   (handler : WorkerEngine.HandlerCallback) (queueGroup : Option String := none)
   (options : Option Nats.Options := none)` and `Client.unregisterHandler client
@@ -1473,8 +1488,14 @@ loopback `nats-server` 2.15.3 with JetStream. The `object` contract stores a
 300,000-byte object as chunks of 131,072, 131,072 and 37,856 bytes and reads it
 back intact. Those
 hosts and brokers live in the test tree and are not package APIs. The current
-package carries ordinary publish, subscribe, request, flush, drain and close,
-plus the four channel carriers.
+package carries ordinary publish, subscribe, request, `collect`, flush, drain
+and close, plus the four channel carriers. `Client.collect` is exercised live
+by `examples/sys-plane` through `SysPlaneSupport.host` and
+`TransportBridge.Client.collect`: the SP5–SP9 contracts drive the
+transport-neutral `Nats.Sys` client over this host against loopback
+`nats-server` v2.15.3 brokers, including the bounded `collectionTimeout` on an
+excluded server filter and the `stopOnEmpty` pack stream (see
+`examples/sys-plane/README.md`).
 
 ## Contract commands
 
@@ -1613,7 +1634,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 ```
 
 The driver is built in the package build step (`scripts/check.sh:94`) and its
-`cluster` selector runs in the slow block (`scripts/check.sh:383`,
+`cluster` selector runs in the slow block (`scripts/check.sh:404`,
 sandbox-skipped); the default selector loops are unchanged.
 
 The service driver's selectors are `service`, `machine`, `drain`, `failure`,

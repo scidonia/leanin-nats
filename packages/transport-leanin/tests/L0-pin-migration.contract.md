@@ -346,20 +346,20 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 
 - **Actor:** a package maintainer invoking the repository dev shell's Lake for
   each example package.
-- **Boundary:** the eleven example packages' `examples/<name>/lake-manifest.json`
+- **Boundary:** the twelve example packages' `examples/<name>/lake-manifest.json`
   dependency declarations and their `lake build` invocations.
-- **Given:** the repository checkout with the eleven example packages —
+- **Given:** the repository checkout with the twelve example packages —
   `auth-nkey`, `echo`, `jetstream-admin`, `jetstream-dlq`, `jetstream-echo`,
   `jetstream-kv`, `jetstream-object`, `jetstream-push-window`,
-  `jetstream-queue`, `jetstream-service` and `service-micro` — each with its
-  manifest and lakefile, and the dev shell providing the Lean toolchain and
-  system libraries.
-- **When:** for each of the eleven example packages, the maintainer reads back
+  `jetstream-queue`, `jetstream-service`, `service-micro` and `sys-plane` —
+  each with its manifest and lakefile, and the dev shell providing the Lean
+  toolchain and system libraries.
+- **When:** for each of the twelve example packages, the maintainer reads back
   its manifest dependency declarations and then builds the example through the
   repository dev shell:
 
   ```sh
-  for name in auth-nkey echo jetstream-admin jetstream-dlq jetstream-echo jetstream-kv jetstream-object jetstream-push-window jetstream-queue jetstream-service service-micro; do
+  for name in auth-nkey echo jetstream-admin jetstream-dlq jetstream-echo jetstream-kv jetstream-object jetstream-push-window jetstream-queue jetstream-service service-micro sys-plane; do
     jq -e '
       ([.packages[] | select(.name == "leanin")] |
          length == 1 and
@@ -387,7 +387,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
     ' "examples/$name/lake-manifest.json"
   done
 
-  for name in auth-nkey echo jetstream-admin jetstream-dlq jetstream-echo jetstream-kv jetstream-object jetstream-push-window jetstream-queue jetstream-service service-micro; do
+  for name in auth-nkey echo jetstream-admin jetstream-dlq jetstream-echo jetstream-kv jetstream-object jetstream-push-window jetstream-queue jetstream-service service-micro sys-plane; do
     nix develop -c bash -c "cd examples/$name && lake build"
   done
   ```
@@ -414,7 +414,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   failure is involved.
 - **Focused command:** the manifest read-back loop above against an isolated
   `git archive 9a03ebb6b53f9208dde100b549c06894ae55a31b` copy (red) and
-  against the worktree root (green); the eleven example
+  against the worktree root (green); the twelve example
   builds run after the compile cone on final bytes. Light read-back; no heavy
   lock needed.
 - **Why:** the example packages are downstream consumers of the pinned
@@ -427,17 +427,17 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   dependency declarations, materialized manifests and offline staging
   declarations from the checkout.
 - **Boundary:** the repository files `packages/transport-leanin/lakefile.lean`,
-  `packages/transport-leanin/lake-manifest.json`, the eleven
+  `packages/transport-leanin/lake-manifest.json`, the twelve
   `examples/<name>/lake-manifest.json` manifests, and the offline staging and
   `package-overrides.json` blocks in `flake.nix`, with the `flake.lock` pinned
   nodes read back as a control. No Lake build, network, broker, clock or
   runtime service is driven; the read-back only parses the checked-out files
   and JSON.
 - **Given:** a checkout containing the package lakefile and manifest, the
-  eleven example manifests (`auth-nkey`, `echo`, `jetstream-admin`,
+  twelve example manifests (`auth-nkey`, `echo`, `jetstream-admin`,
   `jetstream-dlq`, `jetstream-echo`, `jetstream-kv`, `jetstream-object`,
-  `jetstream-push-window`, `jetstream-queue`, `jetstream-service` and
-  `service-micro`), `flake.nix` and `flake.lock`.
+  `jetstream-push-window`, `jetstream-queue`, `jetstream-service`,
+  `service-micro` and `sys-plane`), `flake.nix` and `flake.lock`.
 - **When:** the maintainer runs a read-back over the declarations, manifests,
   staging blocks and lock nodes:
 
@@ -490,7 +490,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
        .[0].inherited == true)
   ' packages/transport-leanin/lake-manifest.json
 
-  for name in auth-nkey echo jetstream-admin jetstream-dlq jetstream-echo jetstream-kv jetstream-object jetstream-push-window jetstream-queue jetstream-service service-micro; do
+  for name in auth-nkey echo jetstream-admin jetstream-dlq jetstream-echo jetstream-kv jetstream-object jetstream-push-window jetstream-queue jetstream-service service-micro sys-plane; do
     jq -e '
       ([.packages[] | select(.name == "leanin")] |
          length == 1 and
@@ -572,7 +572,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 
   expected_examples=$(printf '%s\n' auth-nkey echo jetstream-admin jetstream-dlq \
     jetstream-echo jetstream-kv jetstream-object jetstream-push-window \
-    jetstream-queue jetstream-service service-micro | sort | tr '\n' ' ')
+    jetstream-queue jetstream-service service-micro sys-plane | sort | tr '\n' ' ')
   example_loop=$(awk '
     /^[[:space:]]*for example in / { inloop = 1 }
     inloop { print }
@@ -613,13 +613,13 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   entries with the stated `rev`/`inputRev`/`subDir`/`inherited: false`, plus
   one `«leanin-core»` path entry dir `.lake/packages/leanin/leanin-core` with
   `inherited: true` (transitively required by LeanIn, not declared directly);
-  each of the eleven example manifests carries the same
+  each of the twelve example manifests carries the same
   git entries with `inherited: true` and one inherited `«leanin-core»` path
   entry dir `.lake/packages/leanin/leanin-core`; both `flake.nix` override
   blocks parse to the five-entry name→dir mapping and stage
   `${sc-tls-lean-v09}` into package and example roots; `flake.nix` copies all
   three source inputs to both package and example roots; the example loop
-  names exactly the eleven examples and calls `stage_leanin_deps`;
+  names exactly the twelve examples and calls `stage_leanin_deps`;
   `lakefile.lean` declares the five exact git requirements (with
   `require leanin` last, so LeanIn's own manifest entry supplies the inherited
   `«leanin-core»` path resolution; order itself is not otherwise asserted); and
@@ -793,13 +793,15 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   folded_contains AGENTS.md 'M2–M5 retain their selector accounting'
   grep -qF 'Tls.Handshake' AGENTS.md
   grep -q 'ws23' AGENTS.md && grep -q 'ws24' AGENTS.md && grep -q 'ws25' AGENTS.md
-  grep -qF '664' AGENTS.md
+  grep -qF '816' AGENTS.md
+  if grep -qF '779' AGENTS.md; then exit 1; fi
   folded_contains README.md 'M2–M5 retain their selector accounting'
   grep -qF '`failure` 25' README.md
   for t in '`ar` 6' '`ha` 5' '`hc` 2' '`hb` 3' '`hw` 4' '`hf` 5' '`hq` 4' '`hd` 3' '`ec` 4'; do grep -qF "$t" README.md; done
   grep -q 'ws23' README.md && grep -q 'ws24' README.md && grep -q 'ws25' README.md
   grep -qF 'Tls.Handshake' README.md
-  grep -qF '318' README.md
+  grep -qF '355' README.md
+  if grep -qF '318' README.md; then exit 1; fi
   grep -qF 'Tls.Handshake' packages/README.md
   grep -qF '(with M2–M5 retained)' packages/README.md
   grep -qF 'Tls.Handshake' packages/transport-leanin/README.md
@@ -819,7 +821,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   folded_contains code_map/boundaries.md '(selector counts are PASS rows, relations plus the result row)'
 
   for f in AGENTS.md README.md packages/README.md code_map/overview.md docs/architecture.md; do
-    grep -qF 'scripts/check.sh:86-137,363-395' "$f"
+    grep -qF 'scripts/check.sh:86-137,384-416' "$f"
+    if grep -qF 'scripts/check.sh:86-137,376-408' "$f"; then exit 1; fi
     if grep -qF 'scripts/check.sh:86-137,355-387' "$f"; then exit 1; fi
     if grep -qF 'scripts/check.sh:86-137,335-367' "$f"; then exit 1; fi
     if grep -qF 'scripts/check.sh:85-136,324-351' "$f"; then exit 1; fi
@@ -827,7 +830,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
     if grep -qF 'scripts/check.sh:85-136,314-345' "$f"; then exit 1; fi
     if grep -qF 'scripts/check.sh:79-130,307-330' "$f"; then exit 1; fi
   done
-  grep -qF 'scripts/check.sh:187-361' code_map/overview.md
+  grep -qF 'scripts/check.sh:187-382' code_map/overview.md
+  if grep -qF 'scripts/check.sh:187-374' code_map/overview.md; then exit 1; fi
   if grep -qF 'scripts/check.sh:187-353' code_map/overview.md; then exit 1; fi
   if grep -qF 'scripts/check.sh:187-333' code_map/overview.md; then exit 1; fi
   if grep -qF 'scripts/check.sh:186-322' code_map/overview.md; then exit 1; fi
@@ -843,7 +847,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   for f in code_map/boundaries.md code_map/modules.md packages/transport-leanin/README.md; do
     grep -qF 'scripts/check.sh:94' "$f"
     if grep -qF 'scripts/check.sh:93' "$f"; then exit 1; fi
-    grep -qF 'scripts/check.sh:383' "$f"
+    grep -qF 'scripts/check.sh:404' "$f"
+    if grep -qF 'scripts/check.sh:396' "$f"; then exit 1; fi
     if grep -qF 'scripts/check.sh:375' "$f"; then exit 1; fi
     if grep -qF 'scripts/check.sh:355' "$f"; then exit 1; fi
     if grep -qF 'scripts/check.sh:344' "$f"; then exit 1; fi
@@ -940,10 +945,10 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   contain the annotated tag object
   `2b4cad14c54c363a599429e3ad9f8c34c8ca9c3c`; the retained selector accounting holds: `AGENTS.md` keeps
   `Tls.Handshake`, `M2–M5 retain their selector accounting`, the focused
-  `ws23`/`ws24`/`ws25` selectors and the `664` check count; `README.md` keeps
+  `ws23`/`ws24`/`ws25` selectors and the `816` check count; `README.md` keeps
   `M2–M5 retain their selector accounting`, `` `failure` 25 ``, the dispatch
   counts `ar` 6 / `ha` 5 / `hc` 2 / `hb` 3 / `hw` 4 / `hf` 5 / `hq` 4 / `hd` 3
-  / `ec` 4, `ws23`/`ws24`/`ws25`, `Tls.Handshake` and the `318` figure;
+  / `ec` 4, `ws23`/`ws24`/`ws25`, `Tls.Handshake` and the `355` figure;
   `packages/README.md` keeps `Tls.Handshake` and `(with M2–M5 retained)`;
   `packages/transport-leanin/README.md` keeps `public import Tls.Server`,
   `M2–M5 remain unchanged` and its W3/adapter tokens; `docs/architecture.md`
@@ -952,12 +957,12 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   `openMailbox` and `RetainedBuffer` tokens; the line-range reconciliation
   assertions hold: `AGENTS.md`, `README.md`, `packages/README.md`,
   `code_map/overview.md` and `docs/architecture.md` carry
-  `scripts/check.sh:86-137,363-395` and not `scripts/check.sh:86-137,355-387`,
-  `scripts/check.sh:86-137,335-367`, `scripts/check.sh:85-136,324-351`,
-  `scripts/check.sh:86-137,325-357`, `scripts/check.sh:85-136,314-345` or
-  `scripts/check.sh:79-130,307-330`;
-  `code_map/overview.md` carries `scripts/check.sh:187-361` and not
-  `scripts/check.sh:187-353`, `scripts/check.sh:187-333`,
+  `scripts/check.sh:86-137,384-416` and not `scripts/check.sh:86-137,376-408`,
+  `scripts/check.sh:86-137,355-387`, `scripts/check.sh:86-137,335-367`,
+  `scripts/check.sh:85-136,324-351`, `scripts/check.sh:86-137,325-357`,
+  `scripts/check.sh:85-136,314-345` or `scripts/check.sh:79-130,307-330`;
+  `code_map/overview.md` carries `scripts/check.sh:187-382` and not
+  `scripts/check.sh:187-374`, `scripts/check.sh:187-353`, `scripts/check.sh:187-333`,
   `scripts/check.sh:186-322`, `scripts/check.sh:187-323`,
   `scripts/check.sh:186-312` or `scripts/check.sh:179-305`;
   `examples/jetstream-object/README.md` carries
@@ -966,10 +971,10 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   `scripts/check.sh:205-229` or `scripts/check.sh:179-203`;
   `code_map/boundaries.md`, `code_map/modules.md` and
   `packages/transport-leanin/README.md` carry `scripts/check.sh:94` and not
-  `scripts/check.sh:93`, and `scripts/check.sh:383` and not
-  `scripts/check.sh:375`, `scripts/check.sh:355`, `scripts/check.sh:344`,
-  `scripts/check.sh:345`, `scripts/check.sh:334` or `scripts/check.sh:331`
-  (the `:94` build line remains valid); and the three
+  `scripts/check.sh:93`, and `scripts/check.sh:404` and not
+  `scripts/check.sh:396`, `scripts/check.sh:375`, `scripts/check.sh:355`,
+  `scripts/check.sh:344`, `scripts/check.sh:345`, `scripts/check.sh:334` or
+  `scripts/check.sh:331` (the `:94` build line remains valid); and the three
   source comments carry no stale literal: `Channel.lean` states `sc_tls` v0.9.0
   in its `over` comment, `Tls.lean` states it drives `sc_tls` v0.9.0 directly,
   and `WebSocket.lean` states `WebSocketLeanin` v0.36.0 in its `over` comment.

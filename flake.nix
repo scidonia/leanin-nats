@@ -272,7 +272,7 @@
             for example in auth-nkey echo jetstream-admin jetstream-dlq \
                            jetstream-echo jetstream-kv jetstream-object \
                            jetstream-push-window jetstream-queue \
-                           jetstream-service service-micro; do
+                           jetstream-service service-micro sys-plane; do
               stage_leanin_deps "src/examples/$example"
             done
             cd src

@@ -1,0 +1,55 @@
+name = "examples-sys-plane"
+version = "0.1.0"
+license = "Apache-2.0"
+licenseFiles = ["../../LICENSE"]
+defaultTargets = ["SysPlane"]
+
+# The example uses the packages from outside: the core for the transport-neutral
+# system-plane client and the LeanIn transport for the socket.  It imports only
+# published modules, and the transport stays in the example rather than in the
+# core client.
+[[require]]
+name = "leanin-nats"
+path = "../.."
+
+[[require]]
+name = "leanin-nats-transport"
+path = "../../packages/transport-leanin"
+
+[[require]]
+name = "leanin-nats-auth-nkey"
+path = "../../packages/auth-nkey"
+
+[[lean_lib]]
+name = "TransportBridge"
+
+# The library target is `SysPlane`; its root module is the adapter
+# `SysPlaneSupport`, and the default glob for that root builds it. The scenario
+# drivers are native non-default executables built by `scripts/test.sh`.
+[[lean_lib]]
+name = "SysPlane"
+roots = ["SysPlaneSupport"]
+
+# The scenario drivers are native executables because they reach the LeanIn
+# transport's native runtime. They are not default targets; scripts/test.sh
+# builds the selected one by name.
+[[lean_exe]]
+name = "sys-plane-sp5-contract"
+root = "SysPlaneSP5Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "sys-plane-sp6-contract"
+root = "SysPlaneSP6Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "sys-plane-sp7-contract"
+root = "SysPlaneSP7Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "sys-plane-sp8-contract"
+root = "SysPlaneSP8Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "sys-plane-sp9-contract"
+root = "SysPlaneSP9Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]

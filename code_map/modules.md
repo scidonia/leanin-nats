@@ -334,15 +334,15 @@ adds `Connection.Config.seeds` (`:267`) after `endpoint` and exposes the lane-fr
 `Connection.serverPool` (`:395`) and `Connection.currentEndpoint?` (`:404`).
 `Dispatch.lean` keeps `WorkerEngine.Config.seeds` (`:528`), resolves effective
 seed endpoints (`:1862`), known endpoints (`:1869`) and one endpoint per address
-(`:2014`), publishes the known list and attached endpoint through `RouteState`
-(`:1919`) behind a mutex slot (`:2300`), observes the advertised list at
-`:2511`, and selects the cyclic next known server (`:2028`) from initial retry
-(`:5035`), established recovery (`:3866`) and failed replacement attempts
-(`:3840`); caller close/drain stay terminal. The standalone driver
+(`:2018`), publishes the known list and attached endpoint through `RouteState`
+(`:1919`) behind a mutex slot (`:2304`), observes the advertised list at
+`:2515`, and selects the cyclic next known server (`:2032`) from initial retry
+(`:5039`), established recovery (`:3870`) and failed replacement attempts
+(`:3844`); caller close/drain stay terminal. The standalone driver
 `NatsTransportLeanInTest/ContractCluster.lean` (`runClusterAll`, `:2068`;
 selectors at `:2097-2101`) and its contract
 `packages/transport-leanin/tests/L8-client-cluster-failover.contract.md` carry
-CD1–CD5; `scripts/check.sh:94` builds the driver and `scripts/check.sh:383` runs
+CD1–CD5; `scripts/check.sh:94` builds the driver and `scripts/check.sh:404` runs
 the `cluster` selector in the slow block (sandbox-skipped).
 
 ## `Nats.Headers` — the `HMSG` header block, as views
@@ -1780,6 +1780,148 @@ ADR-32 defines no standard member. The module imports `Nats.Service.Session`,
 `Std.Sync.Mutex` and `Std.Time`, is not imported by `Nats.lean`, and states no
 gated result.
 
+## The system-account layer
+
+### `Nats.Sys.Common` — shared typed layer, errors, context and client
+
+`Nats/Sys/Common.lean` holds the shared typed layer for nats-server v2.15.3's
+system-account request/reply plane. `ServerError` is the
+`Nats.JetStream.ApiError` alias (`:61`), and the `Decode` helpers (`:65-285`)
+enforce a strict JSON policy: required modelled members are required with
+their exact JSON type, optional modelled members default only when absent,
+unknown members are ignored whole, and a present wrong-typed or `null` member
+is refused. `ServerID` (`:288`), `ServerInfo` (`:325`), `MsgBytes` (`:403`) and
+`DataStats` (`:434`) decode with that policy. `Error transportError` (`:483`)
+keeps `invalidRequest`, `permissionDenied`, `transport`, `noResponders`,
+`timeout`, `collectionTimeout windowMs`, `closed`, `serverError` and
+`malformed` distinct; `Error.ofRequestError` (`:510`) maps the core request
+errors into it. `Context` (`:525`) is `.systemAccount account`, `.account
+account` or `.unspecified`, with `requireSystem` (`:540`) refusing a declared
+`.account` as `permissionDenied` before any exchange; `.unspecified` proceeds
+and the server answer is authoritative. `Exchange` (`:553`) and
+`CollectExchange` (`:569`) carry subject, payload, deadline and the
+`stopOnEmpty` flag. `Host` (`:585`) has the two `IO` callbacks `request` and
+`collect`; `Client` (`:600`) holds the host, the default request deadline,
+collection window and declared context; `Responder` (`:612`) binds a
+responder's `serverId` to its decoded response. `ServerEnvelope` (`:624`),
+`decodeEnvelopeErrorFirst` (`:638`) and `decodeEnvelope` (`:654`) decode the
+`server`/`data`/`error` envelope with an error member deciding first; a success
+requires typed `server` and `data`. `requireToken` (`:686`) validates a single
+subject token; `Client.requireSystem` (`:711`), `requestRaw` (`:725`),
+`requestJson` (`:744`), `broadcastRaw` (`:850`) and `broadcast` (`:879`) are
+the client operations. Broadcast publishes once with its reply inbox and
+collects every reply in the window: zero replies are `.collectionTimeout
+windowMs`, a status-503 header is `.noResponders`, and a malformed or error
+reply is named by responder. The module imports `Lean.Data.Json`,
+`Nats.Request`, `Nats.Headers`, `Nats.Subject` and
+`Nats.JetStream.Api.Error`; it imports no transport and opens no socket.
+
+### `Nats.Sys.Server.Monitor` — server monitoring endpoints and helpers
+
+`Nats/Sys/Server/Monitor.lean` models the fifteen nats-server v2.15.3 server
+endpoints. `ServerEndpoint` (`:148`) has `IDZ`, `STATSZ`, `VARZ`, `SUBSZ`,
+`CONNZ`, `ROUTEZ`, `GATEWAYZ`, `LEAFZ`, `ACCOUNTZ`, `JSZ`, `HEALTHZ`,
+`EXPVARZ`, `IPQUEUESZ`, `RAFTZ` and `PROFILEZ`; `wire`, `ofWire?`, `all`
+(`:185-229`), `broadcastSubject` (`:231`) and the legacy subject
+`legacyStatszSubject` (`:236`) build `$SYS.REQ.SERVER.PING.<WIRE>` and
+`$SYS.REQ.SERVER.PING`; `targetedSubject?` (`:244`) validates the server id as
+one subject token and builds `$SYS.REQ.SERVER.<id>.<WIRE>`. Every endpoint has
+its option record and exact `toJson` writer (`EventFilterOptions` `:259` through
+`ProfilezOptions` `:732`), including the closed `ConnSort` strings (`:312`) and
+`ConnState` numeric codes (`:368`), the `HealthzOptions` hyphenated keys
+(`:635`) and `ProfilezOptions` nanosecond duration (`:732`). Response records
+and strict `ofJson?`/`ofJsonString?` decoders cover `ServerStatsMsg` (`:998`)
+and the bare `IDZ` `ServerID`, `Varz` (`:1029`), `Subsz` (`:1316`), `Connz`
+(`:1550`), `Routez` (`:1745`), `Gatewayz` (`:1796`), `Leafz` (`:1935`),
+`Accountz` (`:2082`), `JSInfo` (`:2271`), `HealthStatus` (`:2415`),
+`ExpvarzStatus` (`:2452`), `IpqueueszStatus` (`:2506`), `RaftzStatus` (`:2668`)
+and `ProfilezStatus` (`:2709`). `targetEnvelope` (`:2789`) is the public raw
+targeted-envelope request; `serverBroadcastIdz`/`serverTargetIdz`
+(`:2811`,`:2818`), `serverBroadcastStatsz`/`serverBroadcastLegacyStatsz`/
+`serverTargetStatsz` (`:2837`,`:2845`,`:2855`) and the per-endpoint broadcast
+and targeted helpers (`:2876-3045`) enforce the system guard and decode each
+responder. `IDZ` and `STATSZ` decode their bare reply shapes; `STATSZ` also
+classifies a malformed-request error envelope first; the other thirteen decode
+the `ServerEnvelope`. No transport is imported.
+
+### `Nats.Sys.Account.Monitor` — account monitoring, PING and NSUBS
+
+`Nats/Sys/Account/Monitor.lean` models the account monitoring endpoints.
+`AccountEndpoint` (`:87`) has `INFO`, `SUBSZ`, `CONNZ`, `LEAFZ`, `JSZ` and
+`STATZ`; `targetedSubject?` (`:140`) builds
+`$SYS.REQ.ACCOUNT.<account>.<WIRE>` and rejects a non-token account;
+`accountPingStatzSubject` (`:152`), `accountPingConnzSubject` (`:160`) and
+`accountNsubsSubject` (`:163`) are the three fixed subjects.
+`AccountStatzOptions.toJson` (`:187`) and `NsubsRequest.toJson`/`validate`
+(`:216`,`:226`) write the exact request bodies — the NSUBS body carries `acc`
+and `subject` and omits the server's base64 `queue` member. `AccountStat`
+(`:240`), `AccountStatz` (`:297`) and `AccountDetail` (`:336`, the
+`<account>.JSZ` reply rather than `JSInfo`) decode strictly; `NsubsResult`
+(`:352`) decodes the bare nonnegative integer reply. The direct helpers
+`accountInfo` (`:402`), `accountSubsz` (`:412`), `accountConnz` (`:422`),
+`accountLeafz` (`:431`), `accountJsz` (`:444`) and `accountStatz` (`:456`)
+require the system context; the account-imported `accountPingStatz` (`:482`)
+and `accountPingConnz` (`:497`) are allowed from every context, and
+`accountNsubs` (`:514`) requires the system context and decodes the raw count.
+Direct helpers reuse the server reply models where they match; the module
+imports `Lean.Data.Json`, `Nats.JetStream.Api.Error`, `Nats.Sys.Common` and
+`Nats.Sys.Server.Monitor` and no transport.
+
+### `Nats.Sys.Server.Control` — KICK, LDM and RELOAD
+
+`Nats/Sys/Server/Control.lean` supplies `kickSubject?` (`:49`), `ldmSubject?`
+(`:53`) and `reloadSubject?` (`:58`) with server-id token validation;
+`KickRequest.toJson` (`:73`) and `LdmRequest.toJson` (`:90`) encode `{"cid":n}`
+and `ReloadRequest` (`:100`) is the filter-only `EventFilterOptions`.
+`ControlResult` (`:110`) with `decode`/`ofJson?`/`ofJsonString?` (`:125-139`)
+accepts the success envelope with absent `data` and classifies a present error
+first; `kick` (`:178`), `ldm` (`:189`) and `reload` (`:202`) carry the system
+guard and return the answering server or the whole typed error. The module
+imports `Lean.Data.Json`, `Nats.Sys.Common` and `Nats.Sys.Server.Monitor`.
+
+### `Nats.Sys.Claims` — account claims requests and responses
+
+`Nats/Sys/Claims.lean` defines `claimsUpdateSubject` (`:66`),
+`claimsListSubject` (`:70`), `claimsDeleteSubject` (`:74`) and
+`claimsPackSubject` (`:78`), plus the token-validated
+`accountClaimsLookupSubject?` (`:89`) and `accountClaimsUpdateSubject?` (`:94`).
+`ClaimUpdateStatus` (`:102`), `ClaimUpdateError` (`:134`),
+`ClaimUpdateResult` (`:165`), `ClaimUpdateResponse` (`:174`),
+`ClaimListResponse` (`:218`) and `ClaimDeleteRequest` (`:267`) model the typed
+claim replies and raw request payloads; `ClaimUpdateResponse` decodes accepted
+status or rejected error with error-first classification. `PackEntry` (`:274`)
+and `ofLine?`/`ofPayload?` (`:288`,`:302`) parse `<account>|<jwt>` entries with
+UTF-8 and separator checks. `updateClaim` (`:345`), `accountUpdateClaim`
+(`:360`), `listClaims` (`:376`), `lookupClaim` (`:404`, empty payload `none`,
+nonempty valid three-segment JWT `some`), `deleteClaimsRaw` (`:439`, raw
+caller-supplied signed generic JWT) and `packClaims` (`:493`, collects until
+the empty-payload terminator, missing terminator `timeout`) all carry the
+system guard. The module imports `Lean.Data.Json`, `Nats.Auth` and
+`Nats.Sys.Common`; no JSON is built around the raw claim payloads.
+
+### `Nats.Sys.User` — user info and targeted subject form
+
+`Nats/Sys/User.lean` defines `userInfoSubject` (`$SYS.REQ.USER.INFO`, `:54`)
+and `userInfoForSubject?` (token-validated `$SYS.REQ.USER.<user>.INFO`, `:63`).
+`SubjectPermission` (`:75`), `ResponsePermission` (`:104`), `Permissions`
+(`:134`) and `UserInfo` (`:171`) decode strictly with optional permissions,
+names and nanosecond `expires`; `UserInfoResponse` (`:218`) is the
+`ServerEnvelope` with error-first classification. `userInfo` (`:266`) and
+`userInfoFor` (`:282`) send the empty body from every declared context. The
+module documents the observed nats-server v2.15.3 behaviour of the direct
+targeted form: the identity arrives in the `Nats-Request-Info` header injected
+by the `$SYS.REQ.USER.INFO` account service import, so a direct wildcard
+publish from the system account answers empty `user`/`account` and a
+non-system account has no interest (`.noResponders`). The module imports
+`Lean.Data.Json` and `Nats.Sys.Common`.
+
+### `Nats.Sys` — the umbrella
+
+`Nats/Sys.lean` imports the shared layer, server monitoring, account
+monitoring, server control, claims and user info as the single `Nats.Sys`
+surface; `Nats.lean:38` imports it. It adds no definitions, no theorem and no
+transport dependency.
+
 ## `Nats.Service.Handler` — the handler and its typed answer
 
 `Nats/Service/Handler.lean` is the vocabulary of a service subject: what a
@@ -2018,7 +2160,7 @@ parser and error path: name/SemVer/prefix/queue-group validation and refusal
 order, default and configured `queue_group` encoding, `parseServiceError`
 positive and negative controls, `formatErrorHeaders`/`serviceErrorResponse`/
 `errorResponse` binding, and error-tolerant counters at handler return including
-the `respondWithPublish` path — inside the ten-group, 664-check `nats-test`
+the `respondWithPublish` path — inside the eleven-group, 816-check `nats-test`
 tally. The LeanIn package's `service` checks exercise its own service routes
 over that model against a broker or a loopback peer (see
 [boundaries](boundaries.md)).
@@ -2172,10 +2314,10 @@ the same read (`DecodeSliceMsgOwnership.lean:525`,
 
 `NatsTest/Harness.lean` is the whole harness: `Result` (`:8`), `check` (`:18`) and
 `checkEq` (`:26`) print one line per check, and `summarize` (`:30`) prints the tally
-and decides the exit status. `NatsTest/Main.lean:23-34` runs the ten groups in order —
+and decides the exit status. `NatsTest/Main.lean:23-36` runs the eleven groups in order —
 wire, `INFO`, auth, the machine, the cluster pool, the client model, recovery,
-JetStream, the JWT handshake and the service model — and returns 0 only when every
-check passed.
+JetStream, the JWT handshake, the service model and the system-plane group —
+and returns 0 only when every check passed.
 
 | module | checks | registered at | subject |
 | --- | --- | --- | --- |
@@ -2216,19 +2358,26 @@ check passed.
 | `NatsTest/JetStream/RuntimeFlow.lean` | 11 | `:1325` | flow-control and idle-heartbeat replies, the control reply withheld until accepted work finishes, the deferred retry's ticket, the liveness stall, ordered mode's gap refusal, a reply batch not overlapped by a later one, and the `flow_control` acknowledgement policy withholding the reply |
 | `NatsTest/JetStream/RuntimePull.lean` | 19 | `:1287` | the bounded window's fill and free-capacity fetch, the window slot held through the settlement, deadline and transport-end draining, a raising handler's negative acknowledgement, a redelivery after a negative acknowledgement starting a fresh handler, and an in-flight redelivery republished on its refreshed subject |
 | `NatsTest/JetStream/Service.lean` | 16 | `:1011` | grouped explicit-ack push binding subscriptions and settlements, the no-group control, forwarding a `.working` outcome as one working settlement without a terminal ack or term, grouped non-explicit refusals, ungrouped `.none` dispatch and refusal, `.flowControl` and `.all` finite-`maxAckPending` refusals, ungrouped `.all` cumulative settlement, pull non-explicit refusal before fetch, `.working` exposure and withholding under `.all` and refusal under `.none`, and the delivery policy's explicit-binding validation before transport |
+| `NatsTest/Sys/Common.lean` | 23 | `:1012` | shared strict decoders (`ServerInfo`/`ServerID`/`DataStats`/`MsgBytes`), unknown-member tolerance, error-first envelopes, token refusals, context guard, request mapping, and bounded broadcast collection with partial responders, zero-reply `collectionTimeout`, 503 `noResponders`, server error and malformed responders |
+| `NatsTest/Sys/ServerMonitor.lean` | 44 | `:1969` | all fifteen server endpoint wires/subjects, server-id token refusals, exact option JSON keys and omissions, strict decoders for every reply shape with required/optional/wrong-typed/null checks, bare IDZ/STATSZ versus envelopes, filtered/malformed/error classification, and targeted/broadcast helpers |
+| `NatsTest/Sys/AccountMonitor.lean` | 28 | `:1334` | all six account endpoints and subjects, account-token and subject refusals, `AccountStatzOptions` and `NsubsRequest` bodies, strict `AccountInfo`/`AccountStat`/`AccountStatz`/`AccountDetail`/`NsubsResult` decoding (JSZ as `AccountDetail` not `JSInfo`), direct helpers, account-imported PING partial/bounded outcomes, raw `NSUBS`, and context guards |
+| `NatsTest/Sys/ControlClaimsUser.lean` | 20 | `:1252` | control subjects and request JSON, control success/error decoding and helpers, claim subjects and strict update/list/delete/pack/lookup models, raw payload helpers, pack entry/terminator/bounded outcomes, user permission/UserInfo decoders, both user-info subject forms and context guards |
 | `NatsTest/Service.lean` | 22 | `:961` | exact and wildcard requests copying inbound headers into their pending entries, the handler callback receiving them, `completeWith` projecting the answer's response, no-answer completion, a response relation's positive and negative controls, wildcard fulfillment and completion preserving every typed response, the service error formatter binding exactly its two fields with no status line and no other field, name/SemVer/prefix/queue-group build validation and refusal order, default and configured `queue_group` encoding, `parseServiceError` positive and negative controls, `formatErrorHeaders`/`serviceErrorResponse`/`errorResponse` binding, and error-tolerant counters at handler return including the `respondWithPublish` path |
 
-664 checks are registered in total, 318 of them in the JetStream group's
-twenty-two check modules (twenty-three imports including the compile-only
+816 checks are registered in total, 355 of them in the JetStream group's
+twenty-four check modules (twenty-five imports including the compile-only
 `Umbrellas`) — 21 stream config, 19 consumer config, 19 API prefix, 14 acknowledgement, 23
 stream administration, 17 consumer administration, 12 consumer transitions, 13
 pull request and status, 7 fetch receive, 6 message get, 7 stream message delete,
-8 account info, 28 administration client, 7 direct get, 21 KV, 15 object, 14
+8 account info, 28 administration client, 16 snapshot/restore wire, 21
+snapshot/restore client, 7 direct get, 21 KV, 15 object, 14
 delivery, 7 submit, 14 runtime push, 11 runtime flow, 19 runtime pull and 16
 service binding. The per-group entries in the table above are their registered
 counts: 31 wire, 32 `INFO`, 66 auth, 87 machine, 13 cluster, 65 client-model,
-28 recovery, 318 JetStream, 2 JWT handshake and 22 service, totaling 664 in ten
-groups, including the `NatsTest.Recovery` group's 28 checks. The live
+28 recovery, 355 JetStream, 2 JWT handshake, 22 service and 115 system-plane,
+totaling 816 in eleven groups, including the `NatsTest.Recovery` group's 28
+checks. The system-plane group's 115 checks are 23 shared, 44 server
+monitoring, 28 account monitoring and 20 control/claims/user. The live
 domain/prefix evidence is scoped to `nats-server` v2.15.3: the mapped-prefix
 case uses static explicit accounts only (no operator/JWT/resolver plane), a
 domain-configured server also accepts `$JS.API` on its default account so the
