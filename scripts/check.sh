@@ -285,6 +285,8 @@ live "examples/jetstream-admin: snapshot and restore typed errors for unknown st
 
 live "examples/jetstream-admin: domain-configured snapshot and restore API prefix, server-returned chunk subjects and default-prefix control (AD21)" bash examples/jetstream-admin/scripts/test.sh AD21
 
+live "examples/jetstream-admin: default-window snapshot in-flight delivery and bounded read (AD22)" bash examples/jetstream-admin/scripts/test.sh AD22
+
 step "examples/jetstream-service: build"
 (cd examples/jetstream-service && lake build)
 

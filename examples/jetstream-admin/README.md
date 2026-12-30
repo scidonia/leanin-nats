@@ -3,10 +3,11 @@
 A transport-neutral client for JetStream stream, consumer, message and account
 administration, the direct-get request/response model, and stream snapshot and
 restore, one adapter that runs the administration and snapshot/restore clients
-over the LeanIn transport, and twenty-one live scenarios that state what the
+over the LeanIn transport, and twenty-two live scenarios that state what the
 administration, direct-get and snapshot/restore operations do, including a
-domain-configured round trip, an account-local mapped/imported prefix and a
-domain-configured snapshot/restore round trip.
+domain-configured round trip, an account-local mapped/imported prefix, a
+domain-configured snapshot/restore round trip and a default-window snapshot
+in-flight delivery and bounded subscription read.
 
 `Nats/JetStream/Admin/Client.lean` is the administration client. It builds each
 administration request over the existing leaf shapes, performs one bounded
@@ -155,6 +156,21 @@ Protocol facts on `nats-server` v2.15.3:
   server-reported `500`) becomes `.protocolStatus code description`.
   `snapshotStream` reports the direct response's config and state with the
   received chunk count and byte total.
+- **Delivery subscription capacity.** On `nats-server` v2.15.3 the snapshot
+  server clamps `chunk_size` to 1 KiB..1 MiB (default 128 KiB) and
+  `window_size` to 1 KiB..32 MiB (default 8 MiB); it sets its in-flight window
+  `wndSize` to `max(window_size, chunk_size)` and `maxInflight` to
+  `wndSize / chunk_size` (default 64, at most `32 MiB / 1 KiB = 32768`), sends
+  at most `maxInflight` data chunks without acknowledgements including a
+  reply-less trailing partial chunk on a slot, and sends the empty terminal
+  message without a slot. A complete snapshot can therefore offer up to
+  `maxInflight + 1` messages before the caller acknowledges them. Every host
+  must size a snapshot delivery subscription's queue to at least
+  `Nats.JetStream.Snapshot.maxSubscriptionCapacity` (32769 messages, the worst
+  case over the v2.15.3 clamps) or otherwise guarantee no drop, because a
+  queue drop is invisible to `nextWithin`. The bound is scoped to
+  `nats-server` v2.15.3's clamps; if those clamps change, that constant and
+  its documentation are the single place to update.
 - **Checksums are server-reported.** `jsck` is accepted and forwarded;
   `nats-server` v2.15.3's v2 snapshot verifies each record's checksum while
   reading and aborts on a corrupt record, so a checksum or abort failure arrives
@@ -218,7 +234,11 @@ Protocol facts on `nats-server` v2.15.3:
   `tryNext` facades are unchanged.
 - `snapshotHost tcp` maps each snapshot/restore exchange to one bridge request,
   acknowledgements to empty bridge publishes, and delivery subscriptions onto
-  the bridge's bounded `nextWithin` and `unsubscribe`. `snapshotClient tcp`
+  the bridge's bounded `nextWithin` and `unsubscribe`. Its snapshot delivery
+  subscription is sized to `Snapshot.maxSubscriptionCapacity` (32769) with the
+  default drop policy, so the server's worst-case offered burst plus the
+  terminal message fits without a silent queue drop; the capacity is only a
+  bound over the bridge's growable FIFO. `snapshotClient tcp`
   builds a `Snapshot.Client` over that host with the default 5000 ms deadline
   and an optional trailing
   `(apiPrefix : Nats.JetStream.ApiPrefix := .default)`; a caller that needs
@@ -237,7 +257,7 @@ imports it or depends on the transport.
 
 The example is its own Lake package. It requires the core package at `../..`
 and the LeanIn transport at `../../packages/transport-leanin`; its library
-`JetStreamAdmin` has the adapter as its only root, and its twenty-one scenario
+`JetStreamAdmin` has the adapter as its only root, and its twenty-two scenario
 drivers are native non-default targets built by the scenario script. From the
 repository root:
 
@@ -263,7 +283,7 @@ The broker, its log and the store are removed on exit; the broker listens on
 loopback only, and the driver has a 120 s timeout. The script prints the broker
 version it observed; the development shell provides `nats-server`, and the runs
 verified for this page printed `nats-server: v2.15.3`. No argument runs AD1;
-`AD2`–`AD21` select the other twenty, and any other selector exits `2`. From the
+`AD2`–`AD22` select the other twenty-one, and any other selector exits `2`. From the
 repository root:
 
 ```bash
@@ -288,6 +308,7 @@ nix develop -c bash examples/jetstream-admin/scripts/test.sh AD18   # AD18
 nix develop -c bash examples/jetstream-admin/scripts/test.sh AD19   # AD19
 nix develop -c bash examples/jetstream-admin/scripts/test.sh AD20   # AD20
 nix develop -c bash examples/jetstream-admin/scripts/test.sh AD21   # AD21
+nix develop -c bash examples/jetstream-admin/scripts/test.sh AD22   # AD22
 ```
 
 A passing run prints one `PASS` line and exits `0`; a failed relation prints
@@ -295,7 +316,7 @@ A passing run prints one `PASS` line and exits `0`; a failed relation prints
 when the selected driver is absent, so an advertised route cannot pass as a
 build-only success.
 
-## The twenty-one scenarios
+## The twenty-two scenarios
 
 Each administration scenario's actor is a Lean application using the public
 `Nats.JetStream.Admin.Client`; AD4 and AD5 also exercise the public
@@ -313,16 +334,24 @@ public `ConsumerConfig`/`ConsumerInfo` JSON boundary and live consumer
 operations; AD17 exercises the public `Nats.JetStream.Ttl`/`Submit` publish
 header boundary, the LeanIn acknowledged publish path and live stream expiry;
 AD18 exercises the public `StreamConfig` JSON boundary and live transformed
-storage. AD19–AD21's actor is a Lean application using the public
+storage. AD19–AD22's actor is a Lean application using the public
 `Nats.JetStream.Snapshot.Client` (`snapshotStream`, `restoreStream`) beside
 `Nats.JetStream.Admin.Client`, reached through `JetStreamAdmin.withClient`,
 `client`, `snapshotHost` and `snapshotClient`; their snapshot delivery reads go
 through `TransportBridge.Subscription.nextWithin`, and AD20 also drives the
-client over a deterministic local fake `Snapshot.Host String`. The boundary is
+client over a deterministic local fake `Snapshot.Host String`. AD22 runs the
+snapshot with `chunk_size` 1024 and `window_size` omitted (the server's default
+8 MiB window) over more than 64 chunks, with `snapshotHost` sizing the delivery
+subscription to `Snapshot.maxSubscriptionCapacity` (32769), and exercises the
+bridge's bounded read on `ad22-watch` with the subscription on the main bridge
+connection while a short-lived second bridge connection publishes the watch
+payload — the LeanIn transport's CONNECT sends `echo:false` with protocol 1
+(`Nats/Connection.lean:303`), so a connection does not receive its own
+publications. The boundary is
 the loopback broker. For AD1–AD5 the broker's own leaf `STREAM.INFO` or
 `CONSUMER.INFO` answer, read through the leaf request builder on the same
 connection, is the state observer; the lifecycle and listing actions are the
-public administration client's. For AD7–AD12 and AD15–AD21 the state observers
+public administration client's. For AD7–AD12 and AD15–AD22 the state observers
 are the public client's own reads — `getMessage`, `infoStream`, `infoConsumer`
 — and, for AD11, a raw `$JS.API.INFO` exchange through the bridge. AD13, AD14
 and AD21 parse the
@@ -360,6 +389,7 @@ error is a setup failure rather than an assertion.
 | AD19, snapshot and restore round trip | `JetStreamAdminAD19Contract.lean` | a multi-chunk snapshot of a file-storage stream with header-bearing messages, `chunk_size`/`window_size` 1024 and `jsck: true` reports its config/state, chunk count and byte total; restoring the received chunks into a fresh stream preserves the messages, subjects, headers, stored times and sequence state; the server's archive is its s2-compressed custom `NATSARC1` archive, so the chunk byte total is not the stream's stored byte count |
 | AD20, snapshot and restore errors | `JetStreamAdminAD20Contract.lean` | snapshot of an unknown stream returns `.apiError` 404/10059 and releases the delivery subscription so the same subject serves a control snapshot; restore into an existing stream returns `.apiError` 400/10130 before chunks; a corrupt or truncated chunk source returns `.apiError` 500/10062 with no stream created and a complete control succeeds; fake-host controls bind `.protocolStatus` 408/500/400, `.incomplete` timeout versus ended, `.malformed` shapes, `.transport`/`.request` separation and exactly-once subscription release |
 | AD21, snapshot and restore domain prefix | `JetStreamAdminAD21Contract.lean` | against `jetstream { domain: AD21DOM }` with `-DV`, snapshot and restore requests are on `$JS.AD21DOM.API.STREAM.SNAPSHOT.<stream>` and `$JS.AD21DOM.API.STREAM.RESTORE.<stream>` with server `MAPPING` lines to `$JS.API.STREAM.*`; the server-attached `$JS.SNAPSHOT.ACK...` reply subjects and `$JS.SNAPSHOT.RESTORE...` deliver subject carry no domain prefix and are used verbatim; a same-run default-prefix control on its own connection stays on `$JS.API.STREAM.*` with no mapping |
+| AD22, snapshot in-flight window and bounded read | `JetStreamAdminAD22Contract.lean` | a snapshot with `chunk_size` 1024 and `window_size` omitted (the server's default 8 MiB window, `maxInflight` 8192) over a file-storage stream spanning more than 64 chunks completes with every chunk and the terminal message delivered (captured chunk count equals `completion.chunks` and is at least 65, summed captured bytes equal `completion.bytes`, config/state match the source, host subscribed and released once) and restores faithfully into a fresh stream with matching config, state and stored records; on `ad22-watch`, `Subscription.nextWithin 100` observes `silent`, a short-lived second bridge connection publishes a known payload, and `nextWithin 2000` observes that exact payload before unsubscribing |
 
 The contract documents behind the scenarios are in `tests/`; each driver
 compares parsed values — typed constructors and their fields, or parsed JSON
@@ -388,7 +418,7 @@ tokens.
   `../../Nats/JetStream/Config/Consumer.lean` for the configuration records and
   their JSON instances.
 - `../../Nats/JetStream/Ttl.lean` for the shared `Nats-TTL` encoder.
-- `tests/` for the AD1–AD21 contract documents
+- `tests/` for the AD1–AD22 contract documents
   (`AD1-jetstream-admin-stream-lifecycle.contract.md`,
   `AD2-jetstream-admin-consumer-lifecycle.contract.md`,
   `AD3-jetstream-admin-list-and-names.contract.md`,
@@ -408,7 +438,8 @@ tokens.
   `AD17-jetstream-admin-publish-ttl.contract.md`,
   `AD18-jetstream-admin-subject-transforms.contract.md`,
   `AD19-jetstream-admin-snapshot-restore-roundtrip.contract.md`,
-  `AD20-jetstream-admin-snapshot-restore-errors.contract.md` and
-  `AD21-jetstream-admin-snapshot-restore-domain-prefix.contract.md`), and
+  `AD20-jetstream-admin-snapshot-restore-errors.contract.md`,
+  `AD21-jetstream-admin-snapshot-restore-domain-prefix.contract.md` and
+  `AD22-jetstream-admin-snapshot-inflight-window.contract.md`), and
   `JetStreamAdminSupport.lean` for the LeanIn administration and
   snapshot/restore hosts and its `withClient` helper.

@@ -275,7 +275,7 @@ cases — unsupported-response refusal and listed-prefix control — run over a
 caller-supplied fake broker
 (`examples/jetstream-object/README.md`);
 `examples/jetstream-admin/` supplies the LeanIn hosts for the core administration
-and snapshot/restore clients and twenty-one contracts (AD1–AD21) over a stream
+and snapshot/restore clients and twenty-two contracts (AD1–AD22) over a stream
 lifecycle, a consumer lifecycle, the list/names pages, stream and consumer
 configuration breadth, direct get, message get and delete, stream purge by
 bounds and by subject filter,
@@ -286,7 +286,8 @@ typed consumer priority-group info state AD16, general-publish `Nats-TTL` expiry
 live transformed storage AD18, the multi-chunk snapshot and restore round trip
 AD19, the typed snapshot/restore errors and subscription release AD20, the
 domain-configured snapshot/restore prefix with verbatim server-returned chunk
-subjects AD21, the domain-configured admin/direct-get/publish
+subjects AD21, the default-window snapshot in-flight delivery and bounded-read
+scenario AD22, the domain-configured admin/direct-get/publish
 round trip AD13 and the static explicit-accounts mapped/imported prefix AD14 (no
 operator-plane/JWT/resolver management), each against an isolated `nats-server`
 v2.15.3 with JetStream enabled (AD11 with an explicit account-limits
@@ -341,7 +342,14 @@ subscribe returning a `Subscription` with a bounded `nextWithin` and an
 `unsubscribe`, acknowledging each reply-bearing snapshot chunk on the exact
 server reply subject, treating a reply-less trailing partial chunk as valid and
 unacknowledged, and streaming restore chunks and the terminator to the
-server-returned deliver subject. Each
+server-returned deliver subject. A host must size a snapshot delivery
+subscription to at least `Nats.JetStream.Snapshot.maxSubscriptionCapacity`
+(`32769` messages), the worst-case `maxInflight + 1` offered by nats-server
+v2.15.3's clamps (`chunk_size` 1 KiB..1 MiB, `window_size` 1 KiB..32 MiB,
+`maxInflight = wndSize / chunk_size ≤ 32768`, including the reply-less trailing
+partial chunk on a slot and the terminal message without a slot), or otherwise
+guarantee no drop; the example `snapshotHost` sizes each snapshot delivery
+subscription to it. Each
 client carries `apiPrefix : ApiPrefix := .default` (the object client's
 `create` takes that trailing parameter), and the LeanIn `Client.Config` carries
 the same field for `Client.fetch`; configured prefixes move only JetStream
@@ -446,11 +454,12 @@ a caller-supplied fake; JO12's three broker cases — missing-prefix refusal,
 stored-prefix-at-index-0 refusal with its index-1 control, and the
 untouched-prefix control — and its two fake-`Broker` cases —
 unsupported-response refusal and listed-prefix control), the administration
-example's build and twenty-one contracts (AD1–AD21, including domain-configured
+example's build and twenty-two contracts (AD1–AD22, including domain-configured
 AD13 and AD21, static explicit-accounts mapped/imported prefix AD14, the
 priority/pause configuration, priority-group info, general publish `Nats-TTL`
-and stream subject-transform scenarios AD15–AD18, and the snapshot/restore
-round-trip, typed-error and domain-prefix scenarios AD19–AD21), the service
+and stream subject-transform scenarios AD15–AD18, the snapshot/restore
+round-trip, typed-error, domain-prefix and default-window in-flight/bounded-read
+scenarios AD19–AD22), the service
 example's build and nine live scenarios (JS1 push
 completion and acknowledgement, JS2 pull bounded window, JS3 failed-handler
 redelivery, JS4 pull failure exit, JS5 domain-configured service setup and

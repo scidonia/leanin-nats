@@ -19,6 +19,7 @@
 -/
 import Nats.JetStream.Snapshot
 import Nats.JetStream.Admin.Client
+import Nats.Subscription
 import Nats.Wire
 import NatsTest.Harness
 
@@ -1419,6 +1420,24 @@ def existingSurfacesControl : IO Result := do
     s!"subject {subjectOk}, outcome {outcomeOk}, exchange {exchangeOk}, \
       recorded {recorded.length}"
 
+/-- The snapshot delivery subscription capacity bound is the server's
+worst-case offered burst `maxInflight + 1`: nats-server v2.15.3 clamps
+`window_size` to at most 32 MiB and `chunk_size` to at least 1 KiB, so
+`maxInflight = wndSize / chunk_size ≤ 32768`, plus the empty terminal message;
+a queue of that capacity accepts the burst and is a valid `Nats.Options`. -/
+def subscriptionCapacityBound : IO Result := do
+  let name :=
+    "the snapshot delivery subscription capacity bound is 32769 messages: the server's worst-case 32768 in-flight chunks plus the terminal message"
+  let bound := Nats.JetStream.Snapshot.maxSubscriptionCapacity
+  let serverMaxInflight := 32768
+  let serverWorstCaseBurst := serverMaxInflight + 1
+  let options : Nats.Options := { queueCapacity := bound }
+  let fits : Bool := decide (options.queueCapacity ≥ serverWorstCaseBurst)
+  let valid := options.valid && options.queuePolicy == .dropNewest
+  check name (bound == 32769 && bound == serverWorstCaseBurst && fits && valid)
+    s!"bound {bound}, expected 32769, worst-case burst {serverWorstCaseBurst}, \
+      fits {fits}, valid {options.valid}, policy {repr options.queuePolicy}"
+
 /-- Every snapshot client check. -/
 def run : IO (List Result) := do
   let receive ← snapshotReceiveAcksAndCompletes
@@ -1441,10 +1460,11 @@ def run : IO (List Result) := do
   let restoreChunkFailures ← restoreChunkTransportAndRequestFailures
   let restoreFinal ← restoreFinalReplyErrors
   let existing ← existingSurfacesControl
+  let capacity ← subscriptionCapacityBound
   return [receive, prefixes, terminals, statuses, malformedChunks, directErrors,
     directFailures, receiveFailures, ackFailure, release, restoreSuccess,
     restoreZero, restorePrefixes, restoreValidation, restoreDirect,
     restoreDirectFailures, restoreChunkErrors, restoreChunkFailures,
-    restoreFinal, existing]
+    restoreFinal, existing, capacity]
 
 end NatsTest.JetStream.SnapshotClient

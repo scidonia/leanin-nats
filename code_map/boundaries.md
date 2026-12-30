@@ -721,7 +721,14 @@ The core library does not provide these, and no theorem is about them:
   exchange, a publish and a subscribe returning a `Subscription` with a bounded
   `nextWithin` and an `unsubscribe`, with its request, acknowledgement, restore,
   bounded-receive, error-separation and exactly-once-release paths checked over a
-  deterministic fake `Snapshot.Host` and its live outcomes carried by AD19–AD21.
+  deterministic fake `Snapshot.Host` and its live outcomes carried by AD19–AD22.
+  A host must size a snapshot delivery subscription to at least
+  `Snapshot.maxSubscriptionCapacity` (`32769` messages: on nats-server v2.15.3
+  `chunk_size` is clamped to 1 KiB..1 MiB and `window_size` to 1 KiB..32 MiB,
+  `maxInflight = wndSize / chunk_size ≤ 32768`, and the server sends at most
+  `maxInflight` data chunks including a reply-less trailing partial chunk on a
+  slot plus the terminal message without a slot), or otherwise guarantee no
+  drop; the example LeanIn host sizes each snapshot subscription to it.
   Each of the four clients carries `apiPrefix : ApiPrefix := .default`
   (the object client's `create` takes that trailing parameter), and the LeanIn
   `Client.Config` carries the same field for `Client.fetch`; configured prefixes
@@ -770,7 +777,7 @@ The core library does not provide these, and no theorem is about them:
   fake-`Broker` cases — unsupported-response refusal and listed-prefix control;
   object resume over generic filtered `STREAM.INFO` and `STREAM.MSG.GET` since
   the observed server has no dedicated object-store resume endpoint), the
-  administration example's twenty-one contracts (AD1–AD21: stream and consumer
+  administration example's twenty-two contracts (AD1–AD22: stream and consumer
   lifecycle, list and names, stream and consumer configuration breadth, direct
   get, message get and delete, stream purge by bounds and by subject filter,
   account info and limits, consumer pause/resume with structured consumer info,
@@ -779,8 +786,9 @@ The core library does not provide these, and no theorem is about them:
   `Nats-TTL` expiry, `max_age` and refusal observations AD17, stream subject
   transforms with live transformed storage AD18, the multi-chunk snapshot and
   restore round trip AD19, the typed snapshot/restore errors and subscription
-  release AD20, and the domain-configured snapshot/restore prefix with
-  verbatim server-returned chunk subjects AD21, the domain-configured round
+  release AD20, the domain-configured snapshot/restore prefix with
+  verbatim server-returned chunk subjects AD21, the default-window snapshot
+  in-flight delivery and bounded-read scenario AD22, the domain-configured round
   trip AD13 and the static explicit-accounts mapped/imported prefix AD14 — no
   operator-plane, JWT or resolver management is claimed), the service example's
   five command-line scenarios (JS1 push

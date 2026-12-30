@@ -1,4 +1,4 @@
-# AD19: Multi-chunk stream snapshot/restore round-trip through the snapshot and recovery clients over the LeanIn bridge
+# AD19: Multi-chunk stream snapshot/restore round-trip through the snapshot and restore clients over the LeanIn bridge
 
 ### AD19 — stream snapshot and restore round-trip with headers, stored times and sequence state
 

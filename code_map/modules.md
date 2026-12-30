@@ -1400,18 +1400,30 @@ than a loop that never ends. The client stays outside `Nats.lean`'s imports, and
 ### `Nats.JetStream.Snapshot` — stream snapshot and restore client
 
 `Nats/JetStream/Snapshot.lean` is the transport-neutral snapshot/restore client
-and is imported by `Nats.lean` at `:31`. `Arrival` (`:93`) reports `message`,
-`silent` or `ended` from a bounded receive; `Exchange` (`:108`) is one bounded
-request/reply exchange; `Subscription transportError` (`:123`) pairs a bounded
-`nextWithin` with an `unsubscribe`; `Host transportError` (`:138`) supplies
-`request`, `publish` and `subscribe`; and `Client transportError` (`:160`) holds
-the host, `timeoutMs := 5000` and `apiPrefix := .default`. `Error transportError`
-(`:184`) keeps `invalidRequest`, `request`, `transport`, `malformed`, `apiError`,
-`protocolStatus` and `incomplete` distinct, with `Incomplete` (`:171`) naming
-`.timedOut timeoutMs` or `.ended`. `SnapshotOptions` (`:203`),
-`SnapshotCompletion` (`:218`), `RestoreOptions` (`:234`) and `RestoreCompletion`
-(`:245`) carry the options and results, and `snapshotStream` (`:371`) and
-`restoreStream` (`:452`) run the two protocols.
+and is imported by `Nats.lean` at `:31`. `maxSubscriptionCapacity` (`:119`) is
+`32769`, the worst-case number of messages a host's snapshot delivery
+subscription must be able to queue without dropping any: on nats-server
+v2.15.3 the server clamps `chunk_size` to 1 KiB..1 MiB (default 128 KiB) and
+`window_size` to 1 KiB..32 MiB (default 8 MiB), sets `wndSize` to
+`max(window_size, chunk_size)` and `maxInflight = wndSize / chunk_size` (at
+most `32 MiB / 1 KiB = 32768`), sends at most `maxInflight` data chunks before
+acknowledgements including a reply-less trailing partial chunk on a slot, and
+sends the empty terminal message without a slot, so `maxInflight + 1` messages
+can be offered; the bound is scoped to those clamps and the example LeanIn host
+sizes each snapshot subscription to it. `Arrival` (`:122`) reports `message`,
+`silent` or `ended` from a bounded receive; `Exchange` (`:137`) is one bounded
+request/reply exchange; `Subscription transportError` (`:158`) pairs a bounded
+`nextWithin` with an `unsubscribe`; `Host transportError` (`:173`) supplies
+`request`, `publish` and `subscribe`, whose subscription must be sized to at
+least `maxSubscriptionCapacity` messages (or otherwise guarantee no drop); and
+`Client transportError` (`:201`) holds the host, `timeoutMs := 5000` and
+`apiPrefix := .default`. `Error transportError` (`:225`) keeps `invalidRequest`,
+`request`, `transport`, `malformed`, `apiError`, `protocolStatus` and
+`incomplete` distinct, with `Incomplete` (`:212`) naming `.timedOut timeoutMs`
+or `.ended`. `SnapshotOptions` (`:244`), `SnapshotCompletion` (`:259`),
+`RestoreOptions` (`:275`) and `RestoreCompletion` (`:286`) carry the options and
+results, and `snapshotStream` (`:414`) and `restoreStream` (`:495`) run the two
+protocols.
 
 The protocol follows nats-server v2.15.3. `snapshotStream` subscribes to the
 caller's validated delivery subject before sending one snapshot request under
@@ -2194,7 +2206,7 @@ check passed.
 | `NatsTest/JetStream/Account.lean` | 8 | `:433` | the `$JS.API.INFO` subject and empty `{}` request body, literal 2.15.3 responses with `-1` limits and optional domain/inflight, required-member and wrong-type refusals paired with valid decodes, error-first envelopes, success type and malformed refusals |
 | `NatsTest/JetStream/Admin.lean` | 28 | `:1619` | deterministic fake-`Host` checks for every new client operation: exact subjects and bodies for message get/delete, purge, account info/limits and pause/resume, selector and name refusals before any exchange, `notDeleted` on `success: false`, `apiError` retaining the whole error, `malformed`/`request`/`transport` separation, `infoConsumer`'s extended structured view, and every operation's exact configured `$JS.X.API` route with byte-identical default `$JS.API` subjects, payloads and deadlines, plus the omitted-`apiPrefix` default |
 | `NatsTest/JetStream/SnapshotApi.lean` | 16 | `:548` | stream snapshot and restore subjects under default, domain and remapped prefixes with non-token refusals, the exact compressed snapshot request body with each option present or omitted and non-publish deliver-subject refusals, the restore request body and stream/config-name refusal, snapshot and restore response decoding with error-first precedence, wrong type and malformed refusals, `StreamState.empty`/`toJson` round trip, and existing purge/create/info controls |
-| `NatsTest/JetStream/SnapshotClient.lean` | 20 | `:1423` | deterministic fake-`Snapshot.Host` checks for the snapshot request, subscribe-before-request order, acknowledgement on the exact server reply subject with an empty payload while the reply-less trailing chunk is unacked, absent/204 terminal success and non-204 protocol statuses, malformed chunk and reply shapes, bounded receive timeout/ended distinct from error and malformed, direct/chunk/final error classification and stop-before-send, verbatim server deliver subject and prefixed request routes, exactly-once subscription release with primary-failure precedence, zero-chunk restore, and an existing admin purge control |
+| `NatsTest/JetStream/SnapshotClient.lean` | 21 | `:1442` | deterministic fake-`Snapshot.Host` checks for the snapshot request, subscribe-before-request order, acknowledgement on the exact server reply subject with an empty payload while the reply-less trailing chunk is unacked, absent/204 terminal success and non-204 protocol statuses, malformed chunk and reply shapes, bounded receive timeout/ended distinct from error and malformed, direct/chunk/final error classification and stop-before-send, verbatim server deliver subject and prefixed request routes, exactly-once subscription release with primary-failure precedence, zero-chunk restore, the snapshot delivery subscription capacity bound (`maxSubscriptionCapacity` 32769 and a valid `Nats.Options` queue that holds the server's worst-case 32768 in-flight chunks plus the terminal message), and an existing admin purge control |
 | `NatsTest/JetStream/Direct.lean` | 7 | `:441` | the direct-get subject, selector/body combinations and their refusals, a literal success response decode with optional metadata headers and retained headers, duplicate-key last-occurrence binding, malformed-message refusals, and the 404/408/204/other status outcomes |
 | `NatsTest/JetStream/Kv.lean` | 21 | `:1584` | the key grammar's refusals beside valid keys and the wildcard filter grammar, the bucket's stream mapping including `allow_msg_ttl`, the exact header block a create, update, delete and purge carries beside the `Nats-TTL` encoding from the shared `Ttl` module and its combination, the mutation's subject, the bucket-purge request, response decode and client outcomes, the bucket-status projection, the entry key reduction and key-state fold, the key-existence and key-revision mappings, and the configured-prefix client route set with unchanged `$KV` data subjects, payloads, headers, deadlines and pulls plus the omitted-`apiPrefix` default |
 | `NatsTest/JetStream/Object.lean` | 15 | `:1146` | the metadata round trip and its encodings, the zero-time placeholder beside a nonzero in-memory value, omitted optionals, refusals paired with an accepted document, metadata and chunk subjects across the padding boundaries, the chunk boundary, an assembled-content digest over two chunks, and NIST's digest vectors; incremental SHA-256 over split shapes beside the one-shot digest with reordered/dropped-byte controls; streaming chunk framing sizes, reconstruction and buffer bound with wrong-size and missing-`finish` controls; upload chunk records, rejected out-of-order/oversized/empty chunks and derived metadata; resume selection by index and per-chunk digest with unknown/mispositioned/mismatched refusals; chunk-info validation accepting a valid listing and an empty object while refusing wrong count, subject, non-increasing sequences, indices and sizes; and the configured-prefix client routes and request payloads/deadlines with unchanged `$O` data subjects, payloads and headers, plus the omitted-`apiPrefix` default |

@@ -30,7 +30,14 @@
     defaults to 8 MiB and clamps to 1 KiB..32 MiB) and `jsck` ("check all
     message's checksums prior to snapshot").  The server answers the request
     with a `stream_snapshot_response` carrying `config` and `state`, or an
-    `error` envelope, and then streams chunks on the delivery subject.
+    `error` envelope, and then streams chunks on the delivery subject.  The
+    server sizes its in-flight window to `max(window_size, chunk_size)` and
+    sends at most `maxInflight = wndSize / chunk_size` data chunks without
+    waiting for acknowledgements, including a reply-less trailing partial chunk
+    on a slot, followed by the empty terminal message without a slot.  A host's
+    delivery subscription must therefore be able to queue at least
+    `maxInflight + 1` messages; `maxSubscriptionCapacity` (`32769`, the worst
+    case over the v2.15.3 clamps `32 MiB / 1 KiB + 1`) is that bound.
   * Snapshot data chunks are core messages on the delivery subject.  A chunk on
     the normal read path carries the reply subject
     `$JS.SNAPSHOT.ACK.<stream>.<nuid>.<len>.<index>` and is acknowledged by
@@ -89,6 +96,28 @@ open Lean
 
 /-! ## Transport surface -/
 
+/-- The number of messages a snapshot delivery subscription must be able to
+queue without dropping any of the server's worst-case offered burst.
+
+On nats-server v2.15.3 a snapshot request's `chunk_size` is clamped to
+1 KiB..1 MiB and `window_size` to 1 KiB..32 MiB, with server defaults of
+128 KiB and 8 MiB.  The server sets its in-flight window `wndSize` to
+`max(window_size, chunk_size)` and its `maxInflight` to
+`wndSize / chunk_size`, which is at most `32 MiB / 1 KiB = 32768`.  It then
+sends at most `maxInflight` data chunks without waiting for an
+acknowledgement, including a reply-less trailing partial chunk on a slot,
+followed by the empty terminal message sent without a slot: `maxInflight + 1`
+messages in all.  The worst case over the offered option space is therefore
+`32768 + 1 = 32769` messages, which is this constant's value.
+
+A host must size a snapshot delivery subscription's queue to at least
+`maxSubscriptionCapacity` messages, or otherwise guarantee that no delivered
+message is dropped: the client's default 64-message queue is far smaller and
+drops silently.  The bound is scoped to nats-server v2.15.3's clamps; if those
+clamps change, this constant and its documentation are the single place to
+update. -/
+def maxSubscriptionCapacity : Nat := 32769
+
 /-- What one bounded receive produced. -/
 inductive Arrival where
   /-- A message arrived within the bound. -/
@@ -119,7 +148,13 @@ structure Exchange where
 `nextWithin` waits at most the given milliseconds for the next message and
 reports a message, `silent` when the bound elapsed, or `ended` when the
 subscription ended.  `unsubscribe` releases the subscription and reports the
-transport's error when the release fails. -/
+transport's error when the release fails.
+
+A snapshot delivery subscription must be able to hold at least
+`maxSubscriptionCapacity` messages without dropping any: a snapshot can offer
+the whole worst-case in-flight burst plus the terminal message before the
+caller drains or acknowledges them, and a queue drop is invisible to
+`nextWithin`. -/
 structure Subscription (transportError : Type) where
   /-- Read the next delivery, giving up after the given milliseconds. -/
   nextWithin : Nat → IO (Except transportError Arrival)
@@ -140,7 +175,13 @@ structure Host (transportError : Type) where
   request : Exchange → IO (Except transportError Nats.RequestResult)
   /-- Publish a payload on a subject. -/
   publish : String → ByteArray → IO (Except transportError Unit)
-  /-- Subscribe to a subject and return the bounded subscription. -/
+  /-- Subscribe to a subject and return the bounded subscription.
+
+  The host must size a snapshot delivery subscription's queue to at least
+  `maxSubscriptionCapacity` messages (or otherwise guarantee that no delivered
+  message is dropped), because a snapshot can offer up to `maxInflight + 1`
+  messages before the caller acknowledges them and queue drops are invisible
+  to `nextWithin`. -/
   subscribe : String → IO (Except transportError (Subscription transportError))
 
 /-- A snapshot and restore client: the host it runs over, the deadline every
@@ -364,8 +405,10 @@ The request is one `$JS.API.STREAM.SNAPSHOT.{stream}` exchange by default (or
 the same route under `client.apiPrefix`) whose body carries the checked
 `SnapshotOptions`; an invalid stream name or delivery subject is refused as
 `invalidRequest` before any host call.  The subscription to the delivery
-subject is created before the request is sent.  After a successful subscribe,
-the subscription is released exactly once on every exit path: the primary error
+subject is created before the request is sent, and the host must size its
+queue to at least `maxSubscriptionCapacity` messages (or otherwise guarantee
+no drop).  After a successful subscribe, the subscription is released exactly
+once on every exit path: the primary error
 is preserved when one exists, and a release failure after the snapshot
 completed is reported as `.transport`. -/
 def snapshotStream (client : Client transportError) (stream : String)

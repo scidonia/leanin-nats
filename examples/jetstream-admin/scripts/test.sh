@@ -24,6 +24,7 @@
 #   AD19               multi-chunk snapshot/restore round-trip: JetStreamAdminAD19Contract.lean
 #   AD20               snapshot/restore typed errors and subscription release: JetStreamAdminAD20Contract.lean
 #   AD21               domain-configured snapshot/restore API prefix and trace: JetStreamAdminAD21Contract.lean
+#   AD22               default-window snapshot in-flight delivery and bounded read: JetStreamAdminAD22Contract.lean
 #
 # The broker is `nats-server -js` with a store directory under this run's
 # temporary directory, listening on a kernel-chosen loopback port.  The script
@@ -46,7 +47,7 @@
 #
 # Run from the flake's shell:
 #
-#   nix develop -c bash examples/jetstream-admin/scripts/test.sh [AD2|AD3|AD4|AD5|AD6|AD7|AD8|AD9|AD10|AD11|AD12|AD13|AD14|AD15|AD16|AD17|AD18|AD19|AD20|AD21]
+#   nix develop -c bash examples/jetstream-admin/scripts/test.sh [AD2|AD3|AD4|AD5|AD6|AD7|AD8|AD9|AD10|AD11|AD12|AD13|AD14|AD15|AD16|AD17|AD18|AD19|AD20|AD21|AD22]
 set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -76,8 +77,9 @@ case "$selector" in
   AD19) driver="JetStreamAdminAD19Contract.lean"; target="jetstream-admin-ad19-contract" ;;
   AD20) driver="JetStreamAdminAD20Contract.lean"; target="jetstream-admin-ad20-contract" ;;
   AD21) driver="JetStreamAdminAD21Contract.lean"; target="jetstream-admin-ad21-contract" ;;
+  AD22) driver="JetStreamAdminAD22Contract.lean"; target="jetstream-admin-ad22-contract" ;;
   *)
-    echo "unknown scenario selector '$selector': expected AD1, AD2, AD3, AD4, AD5, AD6, AD7, AD8, AD9, AD10, AD11, AD12, AD13, AD14, AD15, AD16, AD17, AD18, AD19, AD20 or AD21" >&2
+    echo "unknown scenario selector '$selector': expected AD1, AD2, AD3, AD4, AD5, AD6, AD7, AD8, AD9, AD10, AD11, AD12, AD13, AD14, AD15, AD16, AD17, AD18, AD19, AD20, AD21 or AD22" >&2
     exit 2
     ;;
 esac

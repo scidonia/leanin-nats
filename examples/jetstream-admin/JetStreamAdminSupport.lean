@@ -43,7 +43,12 @@ Requests go through `TransportBridge.Client.request` with the exchange's
 subject, payload and timeout and no header block; acknowledgements are empty
 publishes; the delivery subscription's bounded read maps the bridge's
 `ReadOutcome` onto the core's `Arrival` and its release withdraws the bridge
-subscription.  The bridge's `ClientError` alias is returned unchanged. -/
+subscription.  The delivery subscription is sized to
+`Snapshot.maxSubscriptionCapacity` (32769) messages with the default drop
+policy, so the server's worst-case in-flight snapshot burst plus terminal
+message fits without a silent queue drop; the capacity is only a bound over
+the bridge's growable FIFO.  The bridge's `ClientError` alias is returned
+unchanged. -/
 def snapshotHost (tcp : TransportBridge.Client) :
     Nats.JetStream.Snapshot.Host TransportBridge.ClientError :=
   { request := fun exchange =>
@@ -52,7 +57,8 @@ def snapshotHost (tcp : TransportBridge.Client) :
     publish := fun subject payload =>
       TransportBridge.Client.publish tcp subject payload none
     subscribe := fun subject => do
-      match ← TransportBridge.Client.subscribe tcp subject with
+      match ← TransportBridge.Client.subscribe tcp subject
+          { queueCapacity := Nats.JetStream.Snapshot.maxSubscriptionCapacity } with
       | .error error => pure (.error error)
       | .ok subscription =>
         pure (.ok {

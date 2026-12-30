@@ -27,11 +27,12 @@ domain-configured; JO2 over a caller-supplied fake; JO12's three broker cases �
 missing-prefix refusal, stored-prefix-at-index-0 refusal with its index-1
 control, and the untouched-prefix control — and its two fake-`Broker` cases —
 unsupported-response refusal and listed-prefix control), the administration
-example's build and twenty-one contracts (AD1–AD21, including the
+example's build and twenty-two contracts (AD1–AD22, including the
 domain-configured AD13, the static explicit-accounts mapped/imported prefix
 AD14, the priority/pause configuration, priority-group info, general publish
-`Nats-TTL` and stream subject-transform scenarios AD15–AD18, and the
-snapshot/restore round-trip, typed-error and domain-prefix scenarios AD19–AD21),
+`Nats-TTL` and stream subject-transform scenarios AD15–AD18, the
+snapshot/restore round-trip, typed-error, domain-prefix and default-window
+in-flight/bounded-read scenarios AD19–AD22),
 the
 service example's build and nine live scenarios (JS1 push completion
 and acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4
@@ -499,6 +500,19 @@ says which instrument produced it.
   and restore requests on `$JS.AD21DOM.API.STREAM.SNAPSHOT.<stream>` and
   `$JS.AD21DOM.API.STREAM.RESTORE.<stream>` mapped to `$JS.API.STREAM.*` with
   unprefixed `$JS.SNAPSHOT.*` chunk subjects.
+- **Snapshot delivery subscription capacity.** `Nats.JetStream.Snapshot.maxSubscriptionCapacity`
+  is `32769`: on nats-server v2.15.3 the snapshot server clamps `chunk_size` to
+  1 KiB..1 MiB and `window_size` to 1 KiB..32 MiB, sets
+  `wndSize = max(window_size, chunk_size)` and
+  `maxInflight = wndSize / chunk_size` (at most `32 MiB / 1 KiB = 32768`),
+  sends at most `maxInflight` data chunks before acknowledgements including the
+  reply-less trailing partial chunk on a slot, and sends the terminal message
+  without a slot, so `maxInflight + 1` messages can be offered; a host's
+  snapshot delivery subscription must hold at least that many (or otherwise
+  guarantee no drop), and the example `snapshotHost` sizes each subscription to
+  it. The bound is scoped to nats-server v2.15.3's clamps; AD22 is its live
+  evidence (default window over more than 64 chunks and the bounded-read
+  timeout/recheck leg) beside AD19–AD21.
 - The core suite has 664 checks, including the 19 header checks
   (`NatsTest/Client/Headers.lean`) covering `HeaderBlock.fromPairs`, the
   exact-byte merge helpers and canonical encoding. The transport package's
