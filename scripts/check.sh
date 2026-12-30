@@ -4,18 +4,18 @@
 # selectors, the auth-nkey pure, flow and live checks, and every example
 # package's build and live scenarios: echo; jetstream-echo (JE1–JE3); the
 # fourteen JetStream KV scenarios (KV1–KV14); the fourteen JetStream object
-# scenarios (JO1–JO14); the fourteen JetStream administration scenarios
-# (AD1–AD14); the JetStream service scenarios (JS1–JS5 and JSB3–JSB6; JSB1 and
+# scenarios (JO1–JO14); the eighteen JetStream administration scenarios
+# (AD1–AD18); the JetStream service scenarios (JS1–JS5 and JSB3–JSB6; JSB1 and
 # JSB2 are focused non-gate selectors); the queue scenario (JQ1); the push-window
-# scenarios (PW1 and PW1-CAP); the service-micro scenarios (SM1–SM17); and the
-# dead-letter scenarios (JDP1–JDP4). In the slow set it runs the
-# transport-leanin channel and client TLS and `wss://` selectors — including the
-# client certificate/key and server-name configuration, insecure-skip-verify
-# refusal, negotiated TLS facts, certificate reload and the `tls_required`
-# plaintext refusal — the client cluster discovery and failover selector
-# (`cluster`: pool contents and current server, later-INFO pool update and
-# seed ordering, and failover to another known server), the service `tls`
-# selector and the channel `wsf` framing probe.
+# scenarios (PW1 and PW1-CAP); the service-micro scenarios (SM1–SM17); the
+# dead-letter scenarios (JDP1–JDP4), and the sys-plane example's scenarios (SP5–SP9).
+# In the slow set it runs the transport-leanin channel and client TLS and
+# `wss://` selectors — including the client certificate/key and server-name
+# configuration, insecure-skip-verify refusal, negotiated TLS facts, certificate
+# reload and the `tls_required` plaintext refusal — the client cluster
+# discovery and failover selector (`cluster`: pool contents and current server,
+# later-INFO pool update and seed ordering, and failover to another known server),
+# the service `tls` selector and the channel `wsf` framing probe.
 #
 # The auth-nkey live script generates its own operator and account credentials
 # with `nats auth` and starts its own brokers, so the gate needs `natscli` but
@@ -278,6 +278,19 @@ live "examples/jetstream-admin: typed consumer priority-group info state (AD16)"
 live "examples/jetstream-admin: general publish Nats-TTL expiry, max_age bound and typed refusals (AD17)" bash examples/jetstream-admin/scripts/test.sh AD17
 
 live "examples/jetstream-admin: stream subject transforms config and live transformed storage (AD18)" bash examples/jetstream-admin/scripts/test.sh AD18
+
+step "examples/sys-plane: build"
+(cd examples/sys-plane && lake build)
+
+live "examples/sys-plane: live server monitoring against a loopback system-account broker (SP5)" bash examples/sys-plane/scripts/test.sh SP5
+
+live "examples/sys-plane: live account monitoring against a loopback system-account broker (SP6)" bash examples/sys-plane/scripts/test.sh SP6
+
+live "examples/sys-plane: live server control against a loopback system-account broker (SP7)" bash examples/sys-plane/scripts/test.sh SP7
+
+live "examples/sys-plane: live account claims against an operator and full resolver broker (SP8)" bash examples/sys-plane/scripts/test.sh SP8
+
+live "examples/sys-plane: live user info against a loopback system-account broker (SP9)" bash examples/sys-plane/scripts/test.sh SP9
 
 step "examples/jetstream-service: build"
 (cd examples/jetstream-service && lake build)

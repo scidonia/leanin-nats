@@ -1940,6 +1940,10 @@ private structure Engine where
   from. It is separate from the request tracker's own counter, so a fetch's
   inbox never collides with a request's. -/
   fetchCounter : Nat := 0
+  /-- The counter a collect takes its `COLLECT.<inboxId>.<counter>` reply inbox
+  from. It is separate from the request tracker's and fetch's counters, so a
+  collect's inbox never collides with either. -/
+  collectCounter : Nat := 0
   /-- The public drain call waiting for a clean session end, when one is live. -/
   drain : Option (ResultCell (Except ClientError Unit)) := none
   /-- Whether the client has ended; no transition runs once it has. -/
@@ -6240,6 +6244,233 @@ def fetch (client : Client) (stream consumer : String)
         match cleanup with
         | .error error => throw error
         | .ok () => pure batch
+
+/-! ## Collecting replies bounded by a deadline -/
+
+/-- Take every message already handed over to a collect's reply inbox and
+append it to the accumulated list. The read does not wait, so a message
+already available is never discarded by the deadline. -/
+private async def collectDrain (subscription : Subscription)
+    (route : DispatchRoute) (messages0 : Array Nats.Msg) :
+    Array Nats.Msg := do
+  let push : DispatchRoute := route
+  let messages : Array Nats.Msg := messages0
+  let running : Bool := true
+  while running do
+    let taken : MailboxTake Nats.Msg :=
+      await (LeanIn.Async.Machine.awaitOp push
+        (LeanIn.Task.Async.ofIO (Mailbox.tryTake subscription.mailbox)))
+    match taken with
+    | .value rawMessage =>
+      let message : Nats.Msg := rawMessage
+      let messages := messages.push message
+    | .ended =>
+      let running := false
+    | .empty =>
+      let running := false
+  return messages
+
+/-- How one collect receive ended: the messages it accumulated, or the client
+ending under it before the local deadline. -/
+private inductive CollectReceiveOutcome where
+  | collected (messages : Array Nats.Msg)
+  | ended
+
+/-- Receive on a collect's reply inbox until its local deadline or, when
+`stopOnEmpty` is set, the first empty-payload message.
+
+One message is taken without waiting per turn; an empty open mailbox sleeps for
+at most the remaining budget in whole milliseconds and at least one, then
+re-reads the absolute deadline, so an idle collect never busy-spins and the
+deadline never discards a value already handed over. With `stopOnEmpty`, an
+empty-payload message ends the collection and is returned as its last entry.
+The deadline and the sleep are both read from the client's fetch clock, so a
+production collect uses one monotone source. A mailbox that ended before the
+deadline is the client's end; an end observed at or past the deadline loses to
+the deadline and drains the prefix already handed over. -/
+private async def collectReceive (client : Client)
+    (route : DispatchRoute) (subscription : Subscription)
+    (deadline : Nat) (stopOnEmpty : Bool) (messages0 : Array Nats.Msg) :
+    CollectReceiveOutcome := do
+  let push : DispatchRoute := route
+  let messages : Array Nats.Msg := messages0
+  let outcome : CollectReceiveOutcome := .collected messages
+  let running : Bool := true
+  while running do
+    let now : Nat :=
+      await (LeanIn.Async.Machine.awaitOp push
+        (LeanIn.Task.Async.ofIO client.fetchClock.now))
+    if now ≥ deadline then
+      let drained : Array Nats.Msg :=
+        await (collectDrain.run subscription push messages)
+      let outcome := .collected drained
+      let running := false
+    else
+      let taken : MailboxTake Nats.Msg :=
+        await (LeanIn.Async.Machine.awaitOp push
+          (LeanIn.Task.Async.ofIO (Mailbox.tryTake subscription.mailbox)))
+      match taken with
+      | .value rawMessage =>
+        let message : Nats.Msg := rawMessage
+        let messages := messages.push message
+        if stopOnEmpty && message.payload.size == 0 then
+          let outcome := .collected messages
+          let running := false
+        else
+          pure ()
+      | .ended =>
+        let endedAt : Nat :=
+          await (LeanIn.Async.Machine.awaitOp push
+            (LeanIn.Task.Async.ofIO client.fetchClock.now))
+        if endedAt ≥ deadline then
+          let drained : Array Nats.Msg :=
+            await (collectDrain.run subscription push messages)
+          let outcome := .collected drained
+          let running := false
+        else
+          let outcome := .ended
+          let running := false
+      | .empty =>
+        let remaining := deadline - now
+        let whole := remaining / nanosecondsPerMillisecond
+        let roundedUp :=
+          if remaining % nanosecondsPerMillisecond == 0 then whole else whole + 1
+        let quantum :=
+          if roundedUp < fetchPollQuantumMs then roundedUp else fetchPollQuantumMs
+        await (LeanIn.Async.Machine.awaitOp push
+          (LeanIn.Runtime.Time.sleep client.fetchClock
+            (Std.Time.Millisecond.Offset.ofNat quantum)))
+  return outcome
+
+/-- Run the compiled collect receive loop on the client's error channel,
+reading the terminal refusal on the owner when the client ended before the
+deadline. -/
+private def collectReceiveMessages (client : Client) (subscription : Subscription)
+    (deadline : Nat) (stopOnEmpty : Bool) (messages : Array Nats.Msg) :
+    LeanIn.Task.EAsync ClientError (Array Nats.Msg) := do
+  let push ← LeanIn.Task.EAsync.ofAsync DispatchRoute.capture
+  let received ← LeanIn.Task.EAsync.ofAsync
+    (unwrapTask (collectReceive client push subscription deadline stopOnEmpty messages))
+  match received with
+  | .collected messages => pure messages
+  | .ended => throw (← fetchEndedError client)
+
+/-- How one collect request transition opened its inbox and published its
+request. -/
+private inductive CollectOpenOutcome where
+  | subscribeFailed (error : ClientError)
+  | subscribed (inbox : String) (subscription : Subscription)
+      (publishError? : Option ClientError)
+
+/-- Allocate the next collect inbox counter, subscribe its reply inbox and
+publish the request in one owner transition. -/
+private def collectOpenTransition (client : Client) (subject : String)
+    (mailbox : Mailbox Nats.Msg) (payload : ByteArray) (coalesce : Bool)
+    (engine : Engine) :
+    Except Nats.Client.Session.CommandError
+      (CollectOpenOutcome × Engine × List Nats.Client.Session.Effect) :=
+  let inbox := s!"COLLECT.{client.inboxId}.{engine.collectCounter}"
+  let advanced := { engine with collectCounter := engine.collectCounter + 1 }
+  if !advanced.closed && advanced.reconnecting then
+    match Nats.Client.Session.subscribeWhileReconnecting advanced.session inbox none {} with
+    | .error error => .ok (.subscribeFailed (commandError error), advanced, [])
+    | .ok (sid, replay) =>
+      let subscription : Subscription :=
+        (Subscription.spec).ofImpl
+          { subject := inbox, sid := sid, mailbox := mailbox,
+            lane := clientLane client }
+      let nextEngine :=
+        { advanced with
+            session := replay.state,
+            mailboxes := { sid := sid, mailbox := mailbox } :: advanced.mailboxes }
+      match Nats.Client.Session.publish nextEngine.session subject
+          (some inbox) payload with
+      | .error error =>
+        .ok (.subscribed inbox subscription (some (.command error)), nextEngine, [])
+      | .ok pubOutcome =>
+        .ok (.subscribed inbox subscription none,
+          { nextEngine with session := pubOutcome.state }, pubOutcome.effects)
+  else
+    match Nats.Client.Session.subscribe advanced.session inbox none {} with
+    | .error error => .ok (.subscribeFailed (.command error), advanced, [])
+    | .ok (sid, subOutcome) =>
+      let subscription : Subscription :=
+        (Subscription.spec).ofImpl
+          { subject := inbox, sid := sid, mailbox := mailbox,
+            lane := clientLane client }
+      let nextEngine :=
+        { advanced with
+            session := subOutcome.state,
+            mailboxes := { sid := sid, mailbox := mailbox } :: advanced.mailboxes }
+      match Nats.Client.Session.publish nextEngine.session subject
+          (some inbox) payload with
+      | .error error =>
+        .ok (.subscribed inbox subscription (some (.command error)),
+          nextEngine, subOutcome.effects)
+      | .ok pubOutcome =>
+        .ok (.subscribed inbox subscription none,
+          { nextEngine with session := pubOutcome.state },
+          combineFetchEffects coalesce subOutcome.effects pubOutcome.effects)
+
+/-- Publish one request on `subject` with a reply inbox and collect every
+reply delivered to that inbox for up to `timeoutMs`.
+
+The request's reply inbox comes from this client's collect namespace:
+`COLLECT.<inboxId>.<counter>`, where the counter is allocated by the client
+owner per command. It is a namespace of its own, so a collect's inbox never
+collides with the request tracker's `INBOX.<inboxId>.<counter>` or a fetch's
+`FETCH.<inboxId>.<counter>`, and concurrent collects on one client answer on
+distinct inboxes. The inbox is subscribed before the request is published, so
+no reply can arrive before the subscription exists.
+
+Every message delivered to the inbox is collected in arrival order until
+`timeoutMs` elapses on the client's fetch clock, or — when `stopOnEmpty` is set
+— until the first empty-payload message, which is returned as the last entry.
+The deadline drains every message already handed over, so a delivered reply is
+never discarded by the bound, and the idle receive sleeps in bounded quanta on
+the same clock, so no carrier step blocks. A request the session refuses to
+publish is reported with its own command error after the inbox is withdrawn.
+
+The call fails in two cases: a client that ends under the collect before the
+deadline, with the client's first terminal cause (or a clean end's completion
+refusal), and a collect inbox this open client refuses to withdraw, which is
+that refusal itself rather than the replies it would have reported. A deadline
+that is due at the same moment as the end wins and returns the replies
+collected so far instead, and an earlier publish or receive failure stays the
+failure the call returns even when its cleanup also fails.
+
+The inbox is withdrawn on every completion, refusal and deadline path. This is
+a one-shot bounded collection primitive, and a caller that wants another
+collection calls `collect` again once the current replies have been processed. -/
+def collect (client : Client) (subject : String) (payload : ByteArray)
+    (timeoutMs : Nat := 5000) (stopOnEmpty : Bool := false) :
+    LeanIn.Task.EAsync ClientError (Array Nats.Msg) := do
+  ensureLane client
+  let mailbox ← (liftIO (Mailbox.new Nats.Msg) :
+    LeanIn.Task.EAsync ClientError (Mailbox Nats.Msg))
+  let opened ← submitCommand (callerResultRoute := true) client fun engine => do
+    let batching ← C4Seam.batching
+    applyTransition client engine
+      (collectOpenTransition client subject mailbox payload !batching)
+  match opened with
+  | .subscribeFailed error => throw error
+  | .subscribed inbox subscription publishError? =>
+    match publishError? with
+    | some error => do
+      let _ ← captureAs (withdrawFetchInbox client subscription)
+      throw error
+    | none =>
+      let started ← (liftIO client.fetchClock.now : LeanIn.Task.EAsync ClientError Nat)
+      let received ← captureAs
+        (collectReceiveMessages client subscription
+          (started + timeoutMs * nanosecondsPerMillisecond) stopOnEmpty #[])
+      let cleanup ← captureAs (withdrawFetchInbox client subscription)
+      match received with
+      | .error error => throw error
+      | .ok messages =>
+        match cleanup with
+        | .error error => throw error
+        | .ok () => pure messages
 
 /-! ## Durable handler registrations on the worker connection -/
 

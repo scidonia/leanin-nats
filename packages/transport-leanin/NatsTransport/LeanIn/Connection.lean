@@ -714,6 +714,15 @@ def fetch (connection : Connection) (stream consumer : String)
   liftEngine (WorkerEngine.Client.fetch (core connection) stream consumer request
     timeoutMs apiPrefix)
 
+/-- Publish one request on a subject with a reply inbox and collect every reply
+delivered to that inbox for up to `timeoutMs`, stopping at the first
+empty-payload reply when `stopOnEmpty` is set. -/
+def collect (connection : Connection) (subject : String) (payload : ByteArray)
+    (timeoutMs : Nat := 5000) (stopOnEmpty : Bool := false) :
+    LeanIn.Task.EAsync ConnectionError (Array Nats.Msg) :=
+  liftEngine (WorkerEngine.Client.collect (core connection) subject payload
+    timeoutMs stopOnEmpty)
+
 /-- Register one durable handler through this connection's engine. -/
 def registerHandler (connection : Connection) (subject : String)
     (handler : WorkerEngine.HandlerCallback)
