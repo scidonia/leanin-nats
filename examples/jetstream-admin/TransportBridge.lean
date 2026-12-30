@@ -194,6 +194,16 @@ private def runClient (runtime : RuntimeHandle) {α : Type}
 
 /-! ## The client and subscription facade -/
 
+/-- What one bounded subscription read produced. -/
+inductive ReadOutcome where
+  /-- A message arrived within the bound. -/
+  | message (message : Nats.Msg)
+  /-- The bound elapsed with no message. -/
+  | silent
+  /-- The subscription ended before the bound elapsed. -/
+  | ended
+  deriving Repr
+
 /-- One client subscription, bound to the runtime of the client that made it. -/
 structure Subscription where
   inner : Nats.Transport.LeanIn.Subscription
@@ -219,6 +229,34 @@ def tryNext (subscription : Subscription) : IO (Option Nats.Msg) := do
   | .ok .ended => pure none
   | .error error =>
     throw (IO.userError s!"the subscription read failed: {error.message}")
+
+/-- Wait at most `timeoutMs` for the next delivery and report whether a
+message arrived, the bound elapsed, or the subscription ended.
+
+The wait races the subscription's `next` against a live clock on the
+subscription's own runtime.  A timeout that cancels the take leaves any
+delivery already handed to the mailbox queued, so the mailbox is rechecked with
+`tryNext` before reporting `silent`: an open mailbox with nothing queued is
+silent, an ended mailbox is ended, and a queued delivery is returned rather
+than lost.  A transport failure is returned as the bridge's typed error. -/
+def nextWithin (subscription : Subscription) (timeoutMs : Nat) :
+    IO (Except ClientError ReadOutcome) := do
+  let clock := Runtime.Clock.live (← Runtime.Hooks.new)
+  let bounded : LeanIn.Task.Async (Option (Except ClientError (Option Nats.Msg))) :=
+    Runtime.Time.withTimeout clock
+      (Std.Time.Millisecond.Offset.ofNat timeoutMs)
+      (Nats.Transport.LeanIn.Subscription.next subscription.inner)
+  match ← runAsync subscription.runtime bounded with
+  | none =>
+    match ← runClient subscription.runtime
+        (Nats.Transport.LeanIn.Subscription.tryNext subscription.inner) with
+    | .ok (.message message) => pure (.ok (.message message))
+    | .ok .ended => pure (.ok .ended)
+    | .ok .empty => pure (.ok .silent)
+    | .error error => pure (.error error)
+  | some (.ok (some message)) => pure (.ok (.message message))
+  | some (.ok none) => pure (.ok .ended)
+  | some (.error error) => pure (.error error)
 
 end Subscription
 

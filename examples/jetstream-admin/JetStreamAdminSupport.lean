@@ -11,6 +11,7 @@
 -/
 import TransportBridge
 import Nats.JetStream.Admin.Client
+import Nats.JetStream.Snapshot
 
 namespace JetStreamAdmin
 
@@ -35,6 +36,47 @@ def client (tcp : TransportBridge.Client)
     (apiPrefix : Nats.JetStream.ApiPrefix := .default) :
     Nats.JetStream.Admin.Client TransportBridge.ClientError :=
   { host := host tcp, apiPrefix := apiPrefix }
+
+/-- The snapshot/restore host over the LeanIn transport.
+
+Requests go through `TransportBridge.Client.request` with the exchange's
+subject, payload and timeout and no header block; acknowledgements are empty
+publishes; the delivery subscription's bounded read maps the bridge's
+`ReadOutcome` onto the core's `Arrival` and its release withdraws the bridge
+subscription.  The bridge's `ClientError` alias is returned unchanged. -/
+def snapshotHost (tcp : TransportBridge.Client) :
+    Nats.JetStream.Snapshot.Host TransportBridge.ClientError :=
+  { request := fun exchange =>
+      TransportBridge.Client.request tcp exchange.subject exchange.payload
+        exchange.timeoutMs none
+    publish := fun subject payload =>
+      TransportBridge.Client.publish tcp subject payload none
+    subscribe := fun subject => do
+      match ← TransportBridge.Client.subscribe tcp subject with
+      | .error error => pure (.error error)
+      | .ok subscription =>
+        pure (.ok {
+          nextWithin := fun timeoutMs => do
+            match ← TransportBridge.Subscription.nextWithin subscription timeoutMs with
+            | .ok (.message message) => pure (.ok (.message message))
+            | .ok .silent => pure (.ok .silent)
+            | .ok .ended => pure (.ok .ended)
+            | .error error => pure (.error error)
+          unsubscribe :=
+            TransportBridge.Client.unsubscribe tcp subscription
+        })
+  }
+
+/-- A snapshot/restore client whose exchanges, publishes and delivery
+subscription go through this LeanIn transport.
+
+The client addresses API requests under `apiPrefix` (`$JS.API` by default)
+and keeps its default 5000 ms deadline; a caller that needs another bound
+builds one with `{ snapshotClient tcp with timeoutMs := ... }`. -/
+def snapshotClient (tcp : TransportBridge.Client)
+    (apiPrefix : Nats.JetStream.ApiPrefix := .default) :
+    Nats.JetStream.Snapshot.Client TransportBridge.ClientError :=
+  { host := snapshotHost tcp, timeoutMs := 5000, apiPrefix := apiPrefix }
 
 /-- Connect to `127.0.0.1:<port>`, run `action`, and always close the client.
 
