@@ -7,6 +7,7 @@
 import NatsTest.Sys.Common
 import NatsTest.Sys.ServerMonitor
 import NatsTest.Sys.AccountMonitor
+import NatsTest.Sys.ControlClaimsUser
 
 namespace NatsTest.Sys
 
@@ -15,6 +16,7 @@ def run : IO (List Result) := do
   let common ← Common.run
   let serverMonitor ← ServerMonitor.run
   let accountMonitor ← AccountMonitor.run
-  return common ++ serverMonitor ++ accountMonitor
+  let controlClaimsUser ← ControlClaimsUser.run
+  return common ++ serverMonitor ++ accountMonitor ++ controlClaimsUser
 
 end NatsTest.Sys
