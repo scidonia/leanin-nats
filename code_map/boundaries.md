@@ -274,18 +274,20 @@ the theorem state the property a reader had in mind.
 
 ## 2. What is checked
 
-779 checks are registered across eleven groups and run by `nats-test`
+816 checks are registered across eleven groups and run by `nats-test`
 (`NatsTest/Main.lean:23-36`): 31 wire (`NatsTest/Wire.lean:303`), 32 `INFO`
 (`NatsTest/Info.lean:202`), 66 credentials (`NatsTest/Auth.lean:694`), 87 machine
 (`NatsTest/Connection.lean:1161`), 13 cluster (`NatsTest/Cluster.lean:157`),
 65 client-model checks
 (`NatsTest/Client.lean:17-24`) — 19 headers, 3 inbound, 5 subject, 6 queue, 8 request
-and 24 session — 28 recovery checks (`NatsTest/Recovery.lean:194`) — 318 JetStream
-checks (`NatsTest/JetStream.lean:7-59`) — 21 stream config, 19 consumer config, 19
+and 24 session — 28 recovery checks (`NatsTest/Recovery.lean:194`) — 355 JetStream
+checks (`NatsTest/JetStream.lean:7-64`) — 21 stream config, 19 consumer config, 19
 API prefix, 14 acknowledgement, 23 stream administration, 17 consumer
 administration, 12 consumer transitions, 13 pull request and status, 7 fetch
 receive, 6 message get, 7 stream message delete, 8 account info, 28 administration
-client, 7 direct get, 21 KV, 15 object, 14 delivery, 7 submit, 14
+client, the snapshot/restore wire checks `SnapshotApi` (16), the snapshot/restore
+client's fake-host checks `SnapshotClient` (21), 7 direct get, 21 KV, 15 object,
+14 delivery, 7 submit, 14
 runtime push, 11 runtime flow, 19 runtime pull and 16 service binding — 2 JWT
 handshake checks (`NatsTest/JwtHandshake.lean:98`), 22 service checks
 (`NatsTest/Service.lean:961`) and 115 system-plane checks
@@ -295,7 +297,7 @@ Each drives a public function with literal bytes, JSON or a scripted state and
 asserts on the exact value or the ordered effects; none opens a socket, reads a
 file or consults a wall clock, and the runtime checks use check-supplied operations,
 fakes and clocks rather than a broker. The per-group entries above are their
-registered counts, totaling 779 in eleven groups, including the `NatsTest.Recovery`
+registered counts, totaling 816 in eleven groups, including the `NatsTest.Recovery`
 group's 28 checks and the system-plane group's 115.
 
 The service model now has its own group. `NatsTest/Service.lean` drives the pure
@@ -641,7 +643,7 @@ The core library does not provide these, and no theorem is about them:
   (`packages/transport-leanin/tests/L8-client-cluster-failover.contract.md`,
   `cluster` selector over a two-node `nats-server` 2.15.3 cluster and controlled
   loopback peers, `tcp` only) are the boundary evidence; `scripts/check.sh:94`
-  builds the standalone cluster driver and `scripts/check.sh:396` runs its
+  builds the standalone cluster driver and `scripts/check.sh:404` runs its
   `cluster` selector in the slow block.
 - **Request/reply through a connection.** The `Nats.Connection` caller commands are
   exactly `publish`, `subscribe`, `unsubscribe`, `flush` and `close`
@@ -713,7 +715,10 @@ The core library does not provide these, and no theorem is about them:
   with `ConsumerInfo`'s optional `paused`/`pause_remaining` fields and typed
   `priority_groups` entries, `STREAM.MSG.DELETE`, and the
   `$JS.API.INFO` account-info exchange (2.15.3 has no `$JS.API.ACCOUNT.INFO` or
-  `$JS.API.ACCOUNT.LIMITS` subject) — the direct-get request subject,
+  `$JS.API.ACCOUNT.LIMITS` subject), the stream snapshot and restore exchanges —
+  `StreamSubject.snapshot?`/`restore?`, `SnapshotRequest`/`RestoreRequest`,
+  `SnapshotResult`/`RestoreResult` and `StreamState.empty`/`toJson` — the
+  direct-get request subject,
   selector/body and raw response decoder, the
   acknowledgement subject parser and acknowledgement bodies, the shared
   `Nats.JetStream.Ttl` encoder, the publish acknowledgement, the consumer's
@@ -727,24 +732,40 @@ The core library does not provide these, and no theorem is about them:
   resume-selection and chunk-info rules. The runtime modules `Runtime/Push.lean`,
   `Flow.lean` and `Pull.lean` are transport-neutral IO loops over caller-supplied
   operations; they name no concrete transport, and `Nats.lean` does not import
-  them. The three clients — `Kv.Client`, `Object.Client` and `Admin.Client` —
-  sequence an operation into caller-supplied callbacks and import no transport;
+  them. The four clients — `Kv.Client`, `Object.Client`, `Admin.Client` and
+  `Snapshot.Client` — sequence an operation into caller-supplied callbacks and
+  import no transport;
   the KV client covers the bucket lifecycle and status, per-entry TTL writes,
   wildcard pattern watches, bucket purge, key existence and key revisions beside
   enumeration and history; the object client's `Broker` seam is a request, a
   publish, an acknowledged `publishAck` and a bounded `pullBatch` (with its
-  streaming `Source`/`Sink` callbacks beside it), and the
+  streaming `Source`/`Sink` callbacks beside it); the
   administration client's `Host` is one bounded request/reply exchange per
   request, with a listing's pages
-  aggregated from the server-reported `offset + limit`; its operation subjects,
+  aggregated from the server-reported `offset + limit`, and its operation subjects,
   bodies, response mappings and error separation are checked in the group over a
-  deterministic fake `Host`, and its live outcomes are carried by the example
-  contracts. Each of the three clients carries `apiPrefix : ApiPrefix := .default`
+  deterministic fake `Host`, with its live outcomes carried by the example
+  contracts; and the snapshot/restore client's `Host` is a bounded request/reply
+  exchange, a publish and a subscribe returning a `Subscription` with a bounded
+  `nextWithin` and an `unsubscribe`, with its request, acknowledgement, restore,
+  bounded-receive, error-separation and exactly-once-release paths checked over a
+  deterministic fake `Snapshot.Host` and its live outcomes carried by AD19–AD22.
+  A host must size a snapshot delivery subscription to at least
+  `Snapshot.maxSubscriptionCapacity` (`32769` messages: on nats-server v2.15.3
+  `chunk_size` is clamped to 1 KiB..1 MiB and `window_size` to 1 KiB..32 MiB,
+  `maxInflight = wndSize / chunk_size ≤ 32768`, and the server sends at most
+  `maxInflight` data chunks including a reply-less trailing partial chunk on a
+  slot plus the terminal message without a slot), or otherwise guarantee no
+  drop; the example LeanIn host sizes each snapshot subscription to it.
+  Each of the four clients carries `apiPrefix : ApiPrefix := .default`
   (the object client's `create` takes that trailing parameter), and the LeanIn
   `Client.Config` carries the same field for `Client.fetch`; configured prefixes
   change only JetStream API/fetch request subjects, while KV `$KV...`/object
-  `$O...` data subjects, payloads, headers and acknowledgement handling stay
-  unchanged. The runtime's checks drive scripted operations and fakes rather
+  `$O...` data subjects, payloads, headers, acknowledgement handling and
+  server-returned snapshot ack/restore-deliver subjects stay unchanged. The
+  snapshot/restore client and its example adapter add no change to
+  `packages/transport-leanin`: the bounded receive runs on the example bridge's
+  existing subscription runtime. The runtime's checks drive scripted operations and fakes rather
   than a broker, and no theorem establishes its IO completion or settlement;
   `Submit` has no theorem. No check in the group contacts a broker; the LeanIn
   package carries `Client.fetch`, `publishWithAck` and the submit adapter
@@ -784,14 +805,18 @@ The core library does not provide these, and no theorem is about them:
   fake-`Broker` cases — unsupported-response refusal and listed-prefix control;
   object resume over generic filtered `STREAM.INFO` and `STREAM.MSG.GET` since
   the observed server has no dedicated object-store resume endpoint), the
-  administration example's eighteen contracts (AD1–AD18: stream and consumer
+  administration example's twenty-two contracts (AD1–AD22: stream and consumer
   lifecycle, list and names, stream and consumer configuration breadth, direct
   get, message get and delete, stream purge by bounds and by subject filter,
   account info and limits, consumer pause/resume with structured consumer info,
   the consumer priority/pause configuration round trip AD15 with typed broker
   refusals, the typed priority-group info state AD16, the general-publish
-  `Nats-TTL` expiry, `max_age` and refusal observations AD17, and stream subject
-  transforms with live transformed storage AD18, the domain-configured round
+  `Nats-TTL` expiry, `max_age` and refusal observations AD17, stream subject
+  transforms with live transformed storage AD18, the multi-chunk snapshot and
+  restore round trip AD19, the typed snapshot/restore errors and subscription
+  release AD20, the domain-configured snapshot/restore prefix with
+  verbatim server-returned chunk subjects AD21, the default-window snapshot
+  in-flight delivery and bounded-read scenario AD22, the domain-configured round
   trip AD13 and the static explicit-accounts mapped/imported prefix AD14 — no
   operator-plane, JWT or resolver management is claimed), the service example's
   five command-line scenarios (JS1 push
@@ -1039,18 +1064,19 @@ model-to-runtime composition.
   (`Nats/JetStream/Invariants/Delivery.lean:983-984`), so the four-file count names
   it once while a build reports it twice. The
   check counts are the registered checks under `NatsTest/`: 31 wire, 32 `INFO`,
-  66 credentials, 87 machine, 13 cluster, 65 client-model, 28 recovery, 318
-  JetStream, 2 JWT handshake, 22 service and 115 system-plane, totaling 779
+  66 credentials, 87 machine, 13 cluster, 65 client-model, 28 recovery, 355
+  JetStream, 2 JWT handshake, 22 service and 115 system-plane, totaling 816
   across eleven groups (the 115 split 23 shared, 44 server monitoring, 28
   account monitoring and 20 control/claims/user)
   (`nix develop -c lake build nats-test`, then `nix develop -c
   .lake/build/bin/nats-test` prints one line per check); the
-  JetStream subtotal of 318 is the number the twenty-two run modules under
-  `NatsTest/JetStream/` register (twenty-three imports including the compile-only
+  JetStream subtotal of 355 is the number the twenty-four run modules under
+  `NatsTest/JetStream/` register (twenty-five imports including the compile-only
   `Umbrellas`) — `ApiPrefix` contributes 19 and the original eleven contribute 21,
-  19, 14, 23, 17, 12, 13, 7, 6, 21 and 15, `Msg`, `Account`, `Admin`, `Direct`,
-  `Delivery`, `Submit`, `RuntimePush`, `RuntimeFlow` and `RuntimePull` contribute
-  7, 8, 28, 7, 14, 7, 14, 11 and 19, and `Service` contributes 16 —
+  19, 14, 23, 17, 12, 13, 7, 6, 21 and 15, `SnapshotApi` and `SnapshotClient`
+  contribute 16 and 21, `Msg`, `Account`, `Admin`, `Direct`, `Delivery`,
+  `Submit`, `RuntimePush`, `RuntimeFlow` and `RuntimePull` contribute 7, 8, 28,
+  7, 14, 7, 14, 11 and 19, and `Service` contributes 16 —
   and it matches the contiguous JetStream block of that run's output.
 - Rows in section 3 are re-checked by searching for the identifier's declaration and for
   an `example` beside it; a new witness would make a row stale.

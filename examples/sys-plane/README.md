@@ -206,8 +206,8 @@ and assertions for each checked outcome:
   `USER.INFO` identity, targeted-form limitation and typed refusals.
 
 The `Sys` group in `nats-test` carries 115 pure checks — 23 shared, 44 server
-monitoring, 28 account monitoring and 20 control/claims/user — inside the 779
-registered checks (664 existing + 115). `scripts/check.sh` builds this example
+monitoring, 28 account monitoring and 20 control/claims/user — inside the 816
+registered checks (701 existing + 115). `scripts/check.sh` builds this example
 and runs `SP5`–`SP9` as live steps; `nix flake check` performs the build step
 and skips each live step with `skipped`.
 

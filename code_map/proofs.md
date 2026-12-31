@@ -487,7 +487,7 @@ the command directly, but the default build does not import it: its block
    `throwError`, so the module — and therefore `lake build` — fails (`:70-81`).
 
 Because it is an elaborator command, it runs when a module listing names is elaborated,
-and `Nats.lean:14`, `Nats.lean:26`, `Nats.lean:28` and `Nats.lean:31` import the four
+and `Nats.lean:14`, `Nats.lean:26`, `Nats.lean:28` and `Nats.lean:32` import the four
 gate modules, so the default library build cannot skip any of them. A gate that no
 default target imported would be inert; this one is in the default target. The command
 takes names, not a module, so each audited theorem is listed explicitly in one of the
@@ -656,7 +656,7 @@ No theorem in this repository bridges to a LeanIn axiom or states a LeanIn
 model result, so `#assert_core_axioms` is not extended: the core package
 declares no LeanIn dependency (`lakefile.toml`; `lake-manifest.json` packages
 list empty), `Nats` and `NatsTest` import no LeanIn module, and the gate modules
-are imported at `Nats.lean:14`, `:26`, `:28` and `:31`. The transport package's
+are imported at `Nats.lean:14`, `:26`, `:28` and `:32`. The transport package's
 only theorems are two private helpers, `lookupBundle_subject` and
 `wildcard_mem_handlers_of_handlersFor`
 (`packages/transport-leanin/NatsTransport/LeanIn/Service.lean:666-678,794-799`),
@@ -694,10 +694,12 @@ C31's other half is structural: the three separate sample-assertion modules are 
 and the suite is one entry point over one harness. `NatsTest/Main.lean:8-19` imports
 the eleven check groups — wire, `INFO`, auth, the machine, the cluster pool, the client
 model, recovery, JetStream, the JWT handshake, the service model and the
-system-plane group — and `NatsTest/Main.lean:23-36` runs them.
-`NatsTest.JetStream` imports twenty-three check modules — twenty-two that run and
-the compile-only umbrella (`NatsTest/JetStream.lean:7-29`) — and its `run` calls
-each run module's checks (`:34-60`); the client model is six modules under
+system-plane group — and `NatsTest/Main.lean:23-36` runs them. `Nats.lean:31`
+imports the snapshot/restore client and `Nats.lean:38` imports the `Nats.Sys`
+umbrella.
+`NatsTest.JetStream` imports twenty-five check modules — twenty-four that run and
+the compile-only umbrella (`NatsTest/JetStream.lean:7-31`) — and its `run` calls
+each run module's checks (`:36-64`); the client model is six modules under
 `NatsTest.Client`.
 
 ## The fixed `INFO` object and the credentials payload (C35–C36)

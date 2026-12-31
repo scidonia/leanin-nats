@@ -170,5 +170,5 @@
 
   The `Sys` group contains the 115 pure checks (23 shared, 44 server
   monitoring, 28 account monitoring, 20 control/claims/user); a passing run
-  prints each check and exits 0 with 779 checks in total (664 existing + 115).
+  prints each check and exits 0 with 816 checks in total (701 existing + 115).
   Both commands are expected green on the final bytes with nats-server v2.15.3.

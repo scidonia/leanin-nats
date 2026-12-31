@@ -51,7 +51,9 @@ jobs:
   # dependencies.
   live:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    # The unsandboxed workspace gate now runs for over three hours on the
+    # hosted runner, so 240 minutes leaves headroom.
+    timeout-minutes: 240
     env:
       # Match the local workspace gate's LEAN_NUM_THREADS=8 so default-priority
       # example-driver Lean tasks do not starve the shared task pool on the

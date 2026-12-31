@@ -4,8 +4,8 @@
 # selectors, the auth-nkey pure, flow and live checks, and every example
 # package's build and live scenarios: echo; jetstream-echo (JE1–JE3); the
 # fourteen JetStream KV scenarios (KV1–KV14); the fourteen JetStream object
-# scenarios (JO1–JO14); the eighteen JetStream administration scenarios
-# (AD1–AD18); the JetStream service scenarios (JS1–JS5 and JSB3–JSB6; JSB1 and
+# scenarios (JO1–JO14); the twenty-two JetStream administration scenarios
+# (AD1–AD22); the JetStream service scenarios (JS1–JS5 and JSB3–JSB6; JSB1 and
 # JSB2 are focused non-gate selectors); the queue scenario (JQ1); the push-window
 # scenarios (PW1 and PW1-CAP); the service-micro scenarios (SM1–SM17); the
 # dead-letter scenarios (JDP1–JDP4), and the sys-plane example's scenarios (SP5–SP9).
@@ -278,6 +278,14 @@ live "examples/jetstream-admin: typed consumer priority-group info state (AD16)"
 live "examples/jetstream-admin: general publish Nats-TTL expiry, max_age bound and typed refusals (AD17)" bash examples/jetstream-admin/scripts/test.sh AD17
 
 live "examples/jetstream-admin: stream subject transforms config and live transformed storage (AD18)" bash examples/jetstream-admin/scripts/test.sh AD18
+
+live "examples/jetstream-admin: multi-chunk stream snapshot and restore round trip (AD19)" bash examples/jetstream-admin/scripts/test.sh AD19
+
+live "examples/jetstream-admin: snapshot and restore typed errors for unknown streams, existing streams and corrupt or truncated chunk sources (AD20)" bash examples/jetstream-admin/scripts/test.sh AD20
+
+live "examples/jetstream-admin: domain-configured snapshot and restore API prefix, server-returned chunk subjects and default-prefix control (AD21)" bash examples/jetstream-admin/scripts/test.sh AD21
+
+live "examples/jetstream-admin: default-window snapshot in-flight delivery and bounded read (AD22)" bash examples/jetstream-admin/scripts/test.sh AD22
 
 step "examples/sys-plane: build"
 (cd examples/sys-plane && lake build)

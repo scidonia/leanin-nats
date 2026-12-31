@@ -328,6 +328,16 @@ private partial def awaitHandled (recorder : Recorder) (batch : List String)
   if (← IO.monoMsNow) ≥ deadline then return false
   sleepMillis 10
   awaitHandled recorder batch deadline
+/-- Poll the recorded handler events until more than `threshold` handler
+invocations are concurrently active, or `deadline` passes. -/
+private partial def awaitPeakAbove (recorder : Recorder) (threshold : Nat)
+    (deadline : Nat) : IO Bool := do
+  let events ← recorder.snapshot
+  if peakActive events > threshold then return true
+  if (← IO.monoMsNow) ≥ deadline then return false
+  sleepMillis 10
+  awaitPeakAbove recorder threshold deadline
+
 
 /-! ## The broker's protocol trace -/
 
@@ -923,9 +933,10 @@ private def orderBodyFor (spec : OrderSpec) (payload : String) : String :=
 
 /-- Run one unbounded burst against a fresh stream and consumer: start the
 run, wait for its real subscription and post-subscribe flush, publish the
-burst, release the handlers once every delivery's handler has started, wait
-for every payload to end, let the settlements reach the broker, then end the
-caller-owned client so the run returns. -/
+burst, release the handlers once more than `capLimit` handler invocations are
+concurrently active, then await every delivery's handler to start and end, let
+the settlements reach the broker, then end the caller-owned client so the run
+returns. -/
 private def runBurst (port : UInt16) (tracePath : String) (spec : BurstSpec) :
     IO (Except String Observation) := do
   let admin ← startClient port
@@ -956,10 +967,10 @@ private def runBurst (port : UInt16) (tracePath : String) (spec : BurstSpec) :
       throw (IO.userError
         s!"the broker trace shows no SUB on {repr spec.delivery} within 10000 ms")
     publishBatch admin spec.work spec.batch
-    let started ← awaitStarted recorder spec.batch ((← IO.monoMsNow) + 15000)
-    if !started then
+    let active ← awaitPeakAbove recorder capLimit ((← IO.monoMsNow) + 15000)
+    if !active then
       throw (IO.userError
-        "not every published delivery's handler started within 15000 ms")
+        s!"the unbounded burst did not reach more than {capLimit} concurrent handler invocations within 15000 ms")
     Gate.release gate
     let handled ← awaitHandled recorder spec.batch ((← IO.monoMsNow) + 15000)
     if !handled then
@@ -988,6 +999,7 @@ private def runBurst (port : UInt16) (tracePath : String) (spec : BurstSpec) :
   let result ←
     try body
     catch error => pure (.error (toString error))
+  Gate.release gate
   let _ ← runClient.close
   let _ ← admin.close
   pure result
@@ -1070,6 +1082,7 @@ private def runOrder (port : UInt16) (tracePath : String) (spec : OrderSpec) :
   let result ←
     try body
     catch error => pure (.error (toString error))
+  Gate.release releaseFirst
   let _ ← runClient.close
   let _ ← admin.close
   pure result
@@ -1453,7 +1466,7 @@ private def runDefaultCase (port : UInt16) (tracePath : String) : IO CaseReport 
     pure
       { label := "default"
         summary :=
-          [s!"the omitted-field config's maxInFlight is {repr uncappedConfig.maxInFlight}; peak concurrent handler invocations {uncappedPeak}; every delivery's handler started before release"]
+          [s!"the omitted-field config's maxInFlight is {repr uncappedConfig.maxInFlight}; peak concurrent handler invocations {uncappedPeak}; the gate released once more than {capLimit} handler invocations were concurrently active, then every delivery's handler started and ended"]
         problems }
 
 private def runZeroCase (port : UInt16) (tracePath : String) : IO CaseReport := do

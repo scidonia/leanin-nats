@@ -77,10 +77,14 @@ payload, and by the parsed `$JS.ACK` fields; consumer sequences label their
 relative order, which may start above 1 and have gaps, and stream sequence is
 never the order key.
 
-The default case gates every handler, releases the gate only once every
-published delivery's handler has started, then waits for every payload's
-`START` and `END` and for the settlements to reach the broker before ending
-the caller-owned client.  This selector makes no finite-cap peak assertion.
+The default case gates every handler and releases the gate once more than
+the cap-sized threshold (`capLimit = 2`, so three) handler invocations are
+concurrently active, so the unbounded run's observed peak exceeds the
+cap-sized threshold 2 without needing more simultaneous gated handler tasks
+than the shared Lean task pool can run; it then awaits every published
+payload's `START` and `END` and the settlements to reach the broker before
+ending the caller-owned client.  This selector makes no finite-cap peak
+assertion.
 
 The zero case first runs a positive-config `Push.run` on
 `pw1.zero.control.deliver` until its traced `SUB` and flush establish that the

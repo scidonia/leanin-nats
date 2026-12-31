@@ -27,10 +27,13 @@ domain-configured; JO2 over a caller-supplied fake; JO12's three broker cases �
 missing-prefix refusal, stored-prefix-at-index-0 refusal with its index-1
 control, and the untouched-prefix control — and its two fake-`Broker` cases —
 unsupported-response refusal and listed-prefix control), the administration
-example's build and eighteen contracts (AD1–AD18, including the
+example's build and twenty-two contracts (AD1–AD22, including the
 domain-configured AD13, the static explicit-accounts mapped/imported prefix
-AD14, and the priority/pause configuration, priority-group info, general
-publish `Nats-TTL` and stream subject-transform scenarios AD15–AD18), the
+AD14, the priority/pause configuration, priority-group info, general publish
+`Nats-TTL` and stream subject-transform scenarios AD15–AD18, the
+snapshot/restore round-trip, typed-error, domain-prefix and default-window
+in-flight/bounded-read scenarios AD19–AD22),
+the
 service example's build and nine live scenarios (JS1 push completion
 and acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4
 pull failure exit, JS5 domain-configured service setup and push/pull fetch
@@ -282,7 +285,7 @@ into. When a package adds a dependency, that dependency belongs in the flake's
 check inputs and in that package's manifest, never in the core.
 
 `packages/transport-leanin` runs in that gate: `scripts/check.sh` builds its six contract drivers and runs a partial selector
-list (full list: `scripts/check.sh:86-137,376-408`); its TLS and `wss://`
+list (full list: `scripts/check.sh:86-137,384-416`); its TLS and `wss://`
 selectors (including `tls-mtls`, `tls-server-name`, `tls-insecure-refused`,
 `tls-facts`, `tls-reload`, `wss-server-name`, `wss-mtls`, `tls-required`,
 `connection-tls-facts`, `client-tls-config` and `client-wss-config`), the client
@@ -485,16 +488,36 @@ says which instrument produced it.
 - **JetStream API addressing.** `Nats.JetStream.ApiPrefix` is the checked API
   root (`default` `$JS.API`, `ofDomain?` `$JS.<domain>.API` for one subject
   token, `ofPrefix?` for any dotted-token root); `Admin.Client`, `Kv.Client`,
-  `Object.Client` (and `Object.Client.create`) and the LeanIn `Client.Config`
+  `Object.Client` (and `Object.Client.create`), `Snapshot.Client` and the LeanIn
+  `Client.Config`
   carry `apiPrefix : ApiPrefix := .default`, and every API subject builder takes
   an optional trailing `apiPrefix`. The LeanIn `Client.Config.apiPrefix` addresses
   `CONSUMER.MSG.NEXT` fetch requests while the application `subjectPrefix` stays
   application-only; KV `$KV...`/object `$O...` data subjects, payloads, headers
-  and acknowledgement parsing stay unchanged. Live domain/prefix evidence is
+  and acknowledgement parsing stay unchanged, and the snapshot/restore client's
+  server-returned `$JS.SNAPSHOT.ACK...` reply subjects and
+  `$JS.SNAPSHOT.RESTORE...` deliver subject are used verbatim rather than rebuilt
+  from the prefix. Live domain/prefix evidence is
   scoped to `nats-server` v2.15.3; the mapped-prefix scenario uses static
-  explicit accounts only (no operator-plane/JWT/resolver management), and
-  observed domain ACK replies parsed as the 9-token v1 form so no domain-token
-  ACK shape is claimed.
+  explicit accounts only (no operator-plane/JWT/resolver management), observed
+  domain `$JS.ACK` replies parsed as the 9-token v1 form so no domain-token
+  `$JS.ACK` shape is claimed, and AD21 observes the domain-configured snapshot
+  and restore requests on `$JS.AD21DOM.API.STREAM.SNAPSHOT.<stream>` and
+  `$JS.AD21DOM.API.STREAM.RESTORE.<stream>` mapped to `$JS.API.STREAM.*` with
+  unprefixed `$JS.SNAPSHOT.*` chunk subjects.
+- **Snapshot delivery subscription capacity.** `Nats.JetStream.Snapshot.maxSubscriptionCapacity`
+  is `32769`: on nats-server v2.15.3 the snapshot server clamps `chunk_size` to
+  1 KiB..1 MiB and `window_size` to 1 KiB..32 MiB, sets
+  `wndSize = max(window_size, chunk_size)` and
+  `maxInflight = wndSize / chunk_size` (at most `32 MiB / 1 KiB = 32768`),
+  sends at most `maxInflight` data chunks before acknowledgements including the
+  reply-less trailing partial chunk on a slot, and sends the terminal message
+  without a slot, so `maxInflight + 1` messages can be offered; a host's
+  snapshot delivery subscription must hold at least that many (or otherwise
+  guarantee no drop), and the example `snapshotHost` sizes each subscription to
+  it. The bound is scoped to nats-server v2.15.3's clamps; AD22 is its live
+  evidence (default window over more than 64 chunks and the bounded-read
+  timeout/recheck leg) beside AD19–AD21.
 - **System-plane layer.** `Nats/Sys/` is transport-neutral: typed server and
   account monitoring, server control, account claims and user info models and
   strict decoders are pure, its `Host`/`Client` take caller-supplied `IO`
@@ -506,7 +529,7 @@ says which instrument produced it.
   (pure-only `ROUTEZ`/`GATEWAYZ`/`LEAFZ` and nonzero-duration `PROFILEZ`,
   empty `Connz` `connections: null`, `CLAIMS.DELETE` and valid-absent-key
   lookup, and the targeted `$SYS.REQ.USER.<user>.INFO` empty identity).
-- The core suite has 779 checks, including the 19 header checks
+- The core suite has 816 checks, including the 19 header checks
   (`NatsTest/Client/Headers.lean`) covering `HeaderBlock.fromPairs`, the
   exact-byte merge helpers and canonical encoding, and the 115 system-plane
   checks in `NatsTest/Sys/`. The transport package's

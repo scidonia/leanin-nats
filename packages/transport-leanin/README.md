@@ -626,7 +626,7 @@ canonical writer. The pure core module `Nats/Headers/Builder.lean` (exported by
 
 The builder module is pure and performs no IO. The core suite carries 19 header
 checks in `NatsTest/Client/Headers.lean`, five of them for the builder and merge
-surface, inside the 779 registered `nats-test` checks.
+surface, inside the 816 registered `nats-test` checks.
 
 ## The connection, Client and Service handles
 
@@ -1634,7 +1634,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 ```
 
 The driver is built in the package build step (`scripts/check.sh:94`) and its
-`cluster` selector runs in the slow block (`scripts/check.sh:396`,
+`cluster` selector runs in the slow block (`scripts/check.sh:404`,
 sandbox-skipped); the default selector loops are unchanged.
 
 The service driver's selectors are `service`, `machine`, `drain`, `failure`,

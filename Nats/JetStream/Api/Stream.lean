@@ -47,6 +47,19 @@
   `type`, without paging members and without `did_create`; the list response
   carries the paging totals once.  `StreamState` carries the message counts and
   first/last timestamps.
+
+  `STREAM.SNAPSHOT` and `STREAM.RESTORE` address one stream each, derive
+  their subject from `ApiPrefix`, and reuse the same response envelope: a
+  present `error` decides the outcome whatever the `type` says, while a
+  success requires the operation's own `type` literal.  A snapshot request
+  carries the caller's delivery subject and optional chunking preferences; the
+  server validates the delivery subject (including reserved destinations this
+  layer leaves to the server), then answers the request with the stream's
+  `config` and `state` before streaming chunks on the delivery subject.  A
+  restore request carries `config` and `state`, requires the stream token to
+  match `config.name`, and answers with the server-created restore
+  `deliver_subject`.  `StreamState.toJson` encodes the seven modeled state
+  members so a state can be submitted back in a restore request.
 -/
 import Lean.Data.Json
 import Nats.Subject
@@ -107,6 +120,20 @@ under `apiPrefix`. -/
 def purge? (stream : String) (apiPrefix : ApiPrefix := .default) :
     Except String String :=
   subject? "PURGE" stream apiPrefix
+
+/-- The `$JS.API.STREAM.SNAPSHOT.{stream}` subject by default, or the same
+route under `apiPrefix`.  The server takes a snapshot of the stream and
+streams its chunks to the delivery subject the request names. -/
+def snapshot? (stream : String) (apiPrefix : ApiPrefix := .default) :
+    Except String String :=
+  subject? "SNAPSHOT" stream apiPrefix
+
+/-- The `$JS.API.STREAM.RESTORE.{stream}` subject by default, or the same
+route under `apiPrefix`.  The server creates the stream and accepts the
+restore chunks on the delivery subject its response names. -/
+def restore? (stream : String) (apiPrefix : ApiPrefix := .default) :
+    Except String String :=
+  subject? "RESTORE" stream apiPrefix
 
 /-- The account-wide `$JS.API.STREAM.LIST` subject by default, or the same
 route under `apiPrefix`.  It has no stream token and cannot fail, but returns
@@ -518,9 +545,143 @@ def ofJson? (json : Json) : Except String StreamState := do
 def ofJsonString? (text : String) : Except String StreamState :=
   Json.parse text >>= ofJson?
 
+/-- The zero state the server reports for a stream with no stored messages.
+The first and last timestamps are Go's zero `time.Time` in RFC 3339 form,
+`0001-01-01T00:00:00Z`. -/
+def empty : StreamState :=
+  { messages := 0
+    bytes := 0
+    first_seq := 0
+    last_seq := 0
+    consumer_count := 0
+    first_ts := "0001-01-01T00:00:00Z"
+    last_ts := "0001-01-01T00:00:00Z" }
+
+/-- Encode the seven modeled state members as a JSON object.  Members the
+server sends but this layer does not model are not written; the output
+decodes back through `ofJson?` to the same state. -/
+def toJson (state : StreamState) : Json :=
+  Json.mkObj
+    [ ("messages", Lean.toJson state.messages),
+      ("bytes", Lean.toJson state.bytes),
+      ("first_seq", Lean.toJson state.first_seq),
+      ("last_seq", Lean.toJson state.last_seq),
+      ("consumer_count", Lean.toJson state.consumer_count),
+      ("first_ts", Lean.toJson state.first_ts),
+      ("last_ts", Lean.toJson state.last_ts) ]
+
+instance : ToJson StreamState := ⟨toJson⟩
+
 instance : FromJson StreamState := ⟨ofJson?⟩
 
 end StreamState
+
+/-! ## Snapshot and restore exchanges -/
+
+/-- A `STREAM.SNAPSHOT` exchange: the request subject, the delivery subject
+the stream's chunks are published to, and the server's optional snapshot
+preferences.
+
+The request mirrors the server's `JSApiStreamSnapshotRequest` (nats-server
+v2.15.3): `deliver_subject` is required and must be a publish subject; the
+server refuses an empty, wildcard or reserved delivery destination with an
+API error, while `make?` refuses a non-publish subject and leaves reserved
+destinations to the server.  `no_consumers` excludes the stream's consumers
+from the snapshot.  `chunk_size` is a preference the server defaults to
+128 KiB and clamps to 1 KiB..1 MiB; `window_size` is a preference the server
+defaults to 8 MiB and clamps to 1 KiB..32 MiB.  `jsck` is the server's "check
+all message's checksums prior to snapshot" flag: v2.15.3 accepts and forwards
+it, and its v2 snapshot verifies each record's checksum while reading.  Each
+optional member is omitted from the body when it is `false` or `none`,
+matching the server's `omitempty` JSON tags. -/
+structure SnapshotRequest where
+  /-- `$JS.API.STREAM.SNAPSHOT.{stream}` by default, or under the configured
+  API prefix. -/
+  subject : String
+  /-- The subject the server streams snapshot chunks to. -/
+  deliver_subject : String
+  /-- Exclude the stream's consumers from the snapshot. -/
+  no_consumers : Bool := false
+  /-- The preferred snapshot chunk size in bytes. -/
+  chunk_size : Option Nat := none
+  /-- The preferred in-flight snapshot window size in bytes. -/
+  window_size : Option Nat := none
+  /-- Ask the server to check message checksums before the snapshot. -/
+  jsck : Bool := false
+  deriving Repr, DecidableEq, BEq
+
+namespace SnapshotRequest
+
+/-- Build a snapshot request for `stream` under `apiPrefix`, refusing a name
+that is not a single subject token and a delivery subject that is not a
+publish subject.  A reserved delivery destination remains the server's
+refusal. -/
+def make? (stream : String) (deliver_subject : String)
+    (no_consumers : Bool := false) (chunk_size : Option Nat := none)
+    (window_size : Option Nat := none) (jsck : Bool := false)
+    (apiPrefix : ApiPrefix := .default) : Except String SnapshotRequest := do
+  let subject ← StreamSubject.snapshot? stream apiPrefix
+  if !isPublishSubject deliver_subject then
+    throw s!"{repr deliver_subject} is not a snapshot delivery subject: \
+      a delivery subject must be a publish subject with no wildcards"
+  pure { subject, deliver_subject, no_consumers, chunk_size, window_size, jsck }
+
+/-- The request body: `deliver_subject` always, and `no_consumers`, `jsck`
+only when true and `chunk_size`, `window_size` only when present. -/
+def body (request : SnapshotRequest) : Json :=
+  Json.mkObj <|
+    [("deliver_subject", Lean.toJson request.deliver_subject)] ++
+    (if request.no_consumers then [("no_consumers", Lean.toJson true)] else []) ++
+    (match request.chunk_size with
+     | some value => [("chunk_size", Lean.toJson value)]
+     | none => []) ++
+    (match request.window_size with
+     | some value => [("window_size", Lean.toJson value)]
+     | none => []) ++
+    (if request.jsck then [("jsck", Lean.toJson true)] else [])
+
+end SnapshotRequest
+
+/-- A `STREAM.RESTORE` exchange: the request subject, the configuration the
+restored stream is created with and the state it starts from.
+
+The request mirrors the server's `JSApiStreamRestoreRequest` (nats-server
+v2.15.3): the body carries `config` and `state`.  The server requires the
+request subject's stream token to match `config.name` (it fills an empty
+`config.name` from the token), refuses path separators in the name and an
+already existing stream with an API error, and validates the configuration
+before streaming.  `make?` refuses a non-token stream name and a
+configuration whose `name` is not the stream token, including an empty name. -/
+structure RestoreRequest where
+  /-- `$JS.API.STREAM.RESTORE.{stream}` by default, or under the configured
+  API prefix. -/
+  subject : String
+  /-- The configuration of the stream to restore; its `name` is the subject's
+  stream. -/
+  config : StreamConfig
+  /-- The state the restored stream starts from. -/
+  state : StreamState
+  deriving Repr, DecidableEq, BEq
+
+namespace RestoreRequest
+
+/-- Build a restore request for `stream` under `apiPrefix`, refusing a name
+that is not a single subject token and a configuration whose `name` is not
+the stream. -/
+def make? (stream : String) (config : StreamConfig) (state : StreamState)
+    (apiPrefix : ApiPrefix := .default) : Except String RestoreRequest := do
+  let subject ← StreamSubject.restore? stream apiPrefix
+  if config.name != stream then
+    throw s!"a restore request for stream {stream} carries a configuration naming {config.name}"
+  pure { subject, config, state }
+
+/-- The request body: the configuration and starting state as a JSON object. -/
+def body (request : RestoreRequest) : Json :=
+  Json.mkObj
+    [ ("config", StreamConfig.toJson request.config),
+      ("state", StreamState.toJson request.state) ]
+
+end RestoreRequest
 
 /-- A stream description: the configuration the server holds, when the stream
 was created, its state, and when the description was produced.
@@ -948,6 +1109,98 @@ def ofJsonString? (text : String) : Except String PurgeResult :=
   Json.parse text >>= ofJson?
 
 end PurgeResult
+
+/-- The direct `STREAM.SNAPSHOT` success: the stream's configuration and its
+state when the snapshot was taken.  The chunks follow on the request's
+delivery subject. -/
+structure SnapshotResponse where
+  /-- The configuration of the snapshotted stream. -/
+  config : StreamConfig
+  /-- The stream's state when the snapshot was taken. -/
+  state : StreamState
+  deriving Repr, DecidableEq, BEq
+
+/-- A stream-snapshot direct response, or the API error the server reported. -/
+inductive SnapshotResult where
+  /-- The server answered with the operation's success shape. -/
+  | ok (response : SnapshotResponse)
+  /-- The server refused the request or could not take the snapshot. -/
+  | error (error : ApiError)
+  deriving Repr, DecidableEq, BEq
+
+namespace SnapshotResult
+
+/-- The success `type` value this operation's responses carry. -/
+private def responseType : String :=
+  "io.nats.jetstream.api.v1.stream_snapshot_response"
+
+/-- Decode a stream-snapshot response.
+
+A present `error` decides the outcome whatever the `type` says.  Otherwise the
+`type` must be exactly this operation's success literal and the stream's
+`config` and `state` are decoded through their `FromJson` instances.  A
+snapshot creation failure — including a corrupt record the server detects
+before streaming — arrives in this envelope as an `ApiError`. -/
+def ofJson? (json : Json) : Except String SnapshotResult := do
+  let (type, error?) ← envelope "stream snapshot response" json
+  match error? with
+  | some apiError => pure (.error apiError)
+  | none => do
+    if type != responseType then
+      throw s!"stream snapshot response has type {repr type}, expected {repr responseType}"
+    let config : StreamConfig ← decodedMember "stream snapshot response" "config" json
+    let state : StreamState ← decodedMember "stream snapshot response" "state" json
+    pure (.ok { config, state })
+
+/-- Decode a stream-snapshot response from a JSON document. -/
+def ofJsonString? (text : String) : Except String SnapshotResult :=
+  Json.parse text >>= ofJson?
+
+end SnapshotResult
+
+/-- The direct `STREAM.RESTORE` success: the server-created subject the client
+streams restore chunks to.  The server generates
+`$JS.SNAPSHOT.RESTORE.<stream>.<nuid>` and subscribes on it internally. -/
+structure RestoreResponse where
+  /-- The subject the server listens for restore chunks on. -/
+  deliver_subject : String
+  deriving Repr, DecidableEq, BEq
+
+/-- A stream-restore direct response, or the API error the server reported. -/
+inductive RestoreResult where
+  /-- The server answered with the operation's success shape. -/
+  | ok (response : RestoreResponse)
+  /-- The server refused the request or could not start the restore. -/
+  | error (error : ApiError)
+  deriving Repr, DecidableEq, BEq
+
+namespace RestoreResult
+
+/-- The success `type` value this operation's responses carry. -/
+private def responseType : String :=
+  "io.nats.jetstream.api.v1.stream_restore_response"
+
+/-- Decode a stream-restore response.
+
+A present `error` decides the outcome whatever the `type` says.  Otherwise the
+`type` must be exactly this operation's success literal and `deliver_subject`
+must be a string.  The final response after the restore chunks instead
+carries the stream-create envelope, decoded by `CreateResult`. -/
+def ofJson? (json : Json) : Except String RestoreResult := do
+  let (type, error?) ← envelope "stream restore response" json
+  match error? with
+  | some apiError => pure (.error apiError)
+  | none => do
+    if type != responseType then
+      throw s!"stream restore response has type {repr type}, expected {repr responseType}"
+    let deliver_subject ← stringMember "stream restore response" "deliver_subject" json
+    pure (.ok { deliver_subject })
+
+/-- Decode a stream-restore response from a JSON document. -/
+def ofJsonString? (text : String) : Except String RestoreResult :=
+  Json.parse text >>= ofJson?
+
+end RestoreResult
 
 end Stream
 end Api

@@ -50,6 +50,7 @@ for dir in \
   examples/jetstream-kv \
   examples/jetstream-object \
   examples/jetstream-admin \
+  examples/sys-plane \
   examples/jetstream-service \
   examples/jetstream-queue \
   examples/jetstream-push-window \
@@ -86,6 +87,7 @@ for name in \
   jetstream-kv \
   jetstream-object \
   jetstream-admin \
+  sys-plane \
   jetstream-service \
   jetstream-queue \
   jetstream-push-window \
@@ -122,9 +124,14 @@ done
 for n in {1..14}; do
   expect_live "examples/jetstream-object/scripts/test.sh" "JO$n"
 done
-for n in {1..14}; do
+for n in {1..22}; do
   expect_live "examples/jetstream-admin/scripts/test.sh" "AD$n"
 done
+expect_live "examples/sys-plane/scripts/test.sh" "SP5"
+expect_live "examples/sys-plane/scripts/test.sh" "SP6"
+expect_live "examples/sys-plane/scripts/test.sh" "SP7"
+expect_live "examples/sys-plane/scripts/test.sh" "SP8"
+expect_live "examples/sys-plane/scripts/test.sh" "SP9"
 for selector in JS1 JS2 JS3 JS4 JS5 JSB3 JSB4 JSB5 JSB6; do
   expect_live "examples/jetstream-service/scripts/test.sh" "$selector"
 done

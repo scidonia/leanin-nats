@@ -28,6 +28,7 @@ import Nats.Client.Recovery
 import Nats.Service.Invariants
 import Nats.JetStream.Api.Stream
 import Nats.JetStream.Api.Consumer
+import Nats.JetStream.Snapshot
 import Nats.JetStream.Invariants
 import Nats.JetStream.Delivery
 import Nats.JetStream.Submit
